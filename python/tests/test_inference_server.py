@@ -107,46 +107,98 @@ def test_inference_server_hot_swap_and_unknown_model() -> None:
         server.stop()
 
 
+def _run_concurrent_clients(
+    server: InferenceServer,
+    model_ids: list[int],
+    positions_per_client: int,
+    *,
+    seed_base: int = 100,
+) -> tuple[list[list], list[BaseException]]:
+    clients = len(model_ids)
+    barrier = threading.Barrier(clients)
+    errors: list[BaseException] = []
+    results: list[list] = [None] * clients  # type: ignore[list-item]
+
+    def worker(index: int) -> None:
+        try:
+            request = EvalRequest(
+                model_id=model_ids[index],
+                positions=_encoded_positions(positions_per_client, seed=seed_base + index),
+                legal_indices=_legal_lists(positions_per_client),
+            )
+            with NeuralClient("127.0.0.1", server.port, timeout=20.0) as client:
+                client.connect()
+                barrier.wait(timeout=10.0)
+                results[index] = client.evaluate(request)
+        except BaseException as error:  # pragma: no cover - surfaced in assertion below
+            errors.append(error)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(clients)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+        assert not thread.is_alive()
+    return results, errors
+
+
 def test_inference_server_concurrent_clients_and_coalescing() -> None:
     model = _tiny_model(5)
-    server = InferenceServer(device="cpu", coalesce_seconds=0.05, max_forward_batch=64, models={0: model})
+    server = InferenceServer(device="cpu", coalesce_seconds=0.1, max_forward_batch=64, models={0: model})
     server.start()
     try:
         clients = 4
         per_client = 2
-        barrier = threading.Barrier(clients)
-        errors: list[BaseException] = []
-        results: list[list] = [None] * clients  # type: ignore[list-item]
-
-        def worker(index: int) -> None:
-            try:
-                with NeuralClient("127.0.0.1", server.port, timeout=20.0) as client:
-                    client.connect()
-                    barrier.wait(timeout=10.0)
-                    request = EvalRequest(
-                        model_id=0,
-                        positions=_encoded_positions(per_client, seed=100 + index),
-                        legal_indices=_legal_lists(per_client),
-                    )
-                    results[index] = client.evaluate(request)
-            except BaseException as error:  # pragma: no cover - surfaced in assertion below
-                errors.append(error)
-
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(clients)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30.0)
-            assert not thread.is_alive()
+        results, errors = _run_concurrent_clients(server, [0] * clients, per_client)
         assert not errors, errors
         assert all(result is not None and len(result) == per_client for result in results)
         stats = server.stats()
         assert stats["requests"] == clients
         assert stats["positions"] == clients * per_client
         assert stats["failures"] == 0
-        # Requests that reached the server together should usually share a batch.
-        assert 1 <= stats["batches"] <= clients
-        assert stats["max_batch_positions"] >= per_client
+        # All four clients released together share at least one forward pass, so
+        # the server must perform fewer batches than there were requests and at
+        # least one batch holds positions from more than one request.
+        assert stats["batches"] < clients
+        assert stats["max_batch_positions"] > per_client
+    finally:
+        server.stop()
+
+
+def test_inference_server_concurrent_mixed_models_stay_separate() -> None:
+    model_zero = _tiny_model(1)
+    model_two = _tiny_model(2)
+    with torch.no_grad():
+        model_zero.value_fc2.bias.zero_()
+        model_two.value_fc2.bias.copy_(torch.tensor([25.0, 0.0, 0.0]))  # ~ -1 value
+    server = InferenceServer(
+        device="cpu",
+        coalesce_seconds=0.05,
+        max_forward_batch=64,
+        models={0: model_zero, 2: model_two},
+    )
+    server.start()
+    try:
+        clients = 4
+        per_client = 2
+        model_ids = [0, 2, 0, 2]
+        results, errors = _run_concurrent_clients(server, model_ids, per_client, seed_base=200)
+        assert not errors, errors
+        for index, (model_id, responses) in enumerate(zip(model_ids, results)):
+            assert responses is not None and len(responses) == per_client
+            expected = 0.0 if model_id == 0 else -1.0
+            for response, moves in zip(responses, _legal_lists(per_client)):
+                assert response.value == pytest.approx(expected, abs=1e-4)
+                assert len(response.policy) == len(moves)
+                assert sum(response.policy) == pytest.approx(1.0, abs=1e-4)
+        stats = server.stats()
+        assert stats["requests"] == clients
+        assert stats["positions"] == clients * per_client
+        assert stats["failures"] == 0
+        # Requests for different model IDs must never share a forward pass:
+        # two requests per model, at most two positions each.
+        assert stats["batches"] >= 2
+        assert stats["max_batch_positions"] <= 2 * per_client
     finally:
         server.stop()
 

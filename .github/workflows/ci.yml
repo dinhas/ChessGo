@@ -50,7 +50,7 @@ jobs:
       - name: Build C++ binaries
         run: cmake --build build --parallel
 
-      - name: Python unit tests and real C++/Python end-to-end smoke
+      - name: Python unit tests and real C++/Python end-to-end + parallel self-play smoke
         env:
           CHESSGO_SELFPLAY: build/chessgo-selfplay
           CHESSGO_MATCH: build/chessgo-match

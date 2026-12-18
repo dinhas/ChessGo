@@ -74,19 +74,25 @@ repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.
   (targets, outcomes, determinism, adjudication, shard output), match and
   neural protocol; stdlib-only Python smoke scripts drive the real C++
   binaries (`test_neural_protocol_smoke.py`, `test_uci_smoke.py`).
-- Python unit tests plus a real-binary two-session end-to-end smoke
-  (`test_e2e_smoke.py`) covering self-play → train → publish → restore →
-  finalize → eval and loss decrease on a tiny CPU model.
+- Python unit tests plus two real-binary smoke tests: a two-session end-to-end
+  smoke (`test_e2e_smoke.py`: self-play → train → publish → restore →
+  finalize → eval on a tiny CPU model) and a parallel self-play smoke
+  (`test_parallel_selfplay_smoke.py`: three concurrent `chessgo-selfplay`
+  workers against one inference server, checking shard validity, distinct
+  worker/game IDs and coalesced multi-worker forward passes). The inference
+  server unit tests also drive four concurrent clients (single and mixed
+  model IDs) and assert that coalescing and per-model batch separation happen.
 - Local/CE checks on this Phase 2 tree: `python -m pytest python/tests -q
-  --ignore=python/tests/test_uci_smoke.py` → **22 passed, 1 skipped** (the
-  end-to-end test skips without local binaries); Compiler Explorer GCC 15.2
+  --ignore=python/tests/test_uci_smoke.py` → **23 passed, 2 skipped** (both
+  real-binary smoke tests skip without local binaries); Compiler Explorer GCC 15.2
   `-O0 -Wall -Wextra -Wpedantic` quick C++ suite → **68 passed, 0 failed,
   7 skipped**. GitHub Actions CI adds the authoritative matrix: Linux GCC
   Release (full tests + CTest incl. `neural_protocol_smoke`), Linux GCC
   ASan+UBSan (quick tests + UCI smoke), Windows MSVC Release (full tests +
   UCI + neural protocol smoke), and a `python-cpu` job that builds the C++
-  binaries and runs the entire pytest suite including the real-binary e2e
-  smoke. All four jobs passed on commit `6f72172` (run 50402224531).
+  binaries and runs the entire pytest suite including the real-binary e2e and
+  parallel self-play smokes. All four jobs passed on commit `6f72172` (run
+  50402224531).
 
 ### Phase 1 summary (complete, 2026-12-19)
 

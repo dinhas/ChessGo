@@ -1,6 +1,6 @@
 # Chessgo — From-Scratch Self-Play Chess RL Engine
 
-**Status:** Phase 1 implemented and verified via cloud builds 2026-12-19 (rules wrapper, PUCT MCTS core, evaluator abstraction, UCI shell, test suites green on GCC 15.2 and Clang 19.1; CMake + CI authored). Ready for Phase 2 once pushed to GitHub.
+**Status:** Phase 1 implemented and verified via cloud builds and GitHub Actions CI 2026-12-19 (rules wrapper, PUCT MCTS core, evaluator abstraction, UCI shell, test suites green on GCC 15.2, Clang 19.1 and MSVC; all three CI jobs passing on `7e273c5`). Ready for Phase 2.
 **Date:** 2026-12-19 (revised; first version 2026-12-18)
 **Workspace:** `C:\Users\Geeth\Desktop\Chessgo` (`PLAN.md`, `README.md`, `cpp/`, `third_party/chess-library/`, `tools/ce_runner.py`, `python/tests/`, `docs/`, `.github/workflows/ci.yml`)
 
@@ -184,10 +184,11 @@ Chessgo/
 └─ configs/                      ← planned: mini / kaggle_t4 / eval / benchmark YAML configs
 ```
 
-Files marked "planned" do not exist yet. The CI workflow is written but has not
-run on GitHub yet (no repository has been pushed); design notes for later
-phases (benchmark protocol, Kaggle runbook) will be added under `docs/` as those
-phases start.
+Files marked "planned" do not exist yet. The CI workflow is live at
+<https://github.com/dinhas/ChessGo> and passed all three jobs (Linux GCC
+Release full, Linux ASan/UBSan quick, Windows MSVC Release full) on commit
+`7e273c5`; design notes for later phases (benchmark protocol, Kaggle runbook)
+will be added under `docs/` as those phases start.
 
 ---
 
@@ -427,11 +428,10 @@ Calendar assumes part-time development (~8–12 h/week of coding/analysis, with 
 
 ### Phase 0 — Setup (partly done, no GPU quota)
 
-- **Done:** core decisions locked; repository skeleton created (`cpp/`, `third_party/chess-library/`, `tools/ce_runner.py`, `python/tests/`, `docs/`, `.github/workflows/ci.yml`, `README.md`, `.gitignore`); build environment chosen: cloud builds only — Compiler Explorer for iteration, GitHub Actions CI as the authoritative build/test matrix (ADR-002).
+- **Done:** core decisions locked; repository skeleton created (`cpp/`, `third_party/chess-library/`, `tools/ce_runner.py`, `python/tests/`, `docs/`, `.github/workflows/ci.yml`, `README.md`, `.gitignore`); build environment chosen: cloud builds only — Compiler Explorer for iteration, GitHub Actions CI as the authoritative build/test matrix (ADR-002); repository pushed to <https://github.com/dinhas/ChessGo> with CI green on all three jobs (Linux GCC Release, Linux ASan/UBSan, Windows MSVC Release).
 - **Remaining (user actions, non-blocking for authoring):**
-  - create a GitHub repository and push this workspace so CI runs on every push (no repo exists yet; `gh` is not installed on the laptop);
   - before the first Kaggle GPU run: confirm 2×T4 access and the weekly quota reset time, create the private Hugging Face Hub repo, store the write token in Kaggle Secrets.
-- **Exit:** repo pushed with green CI; Kaggle/HF ready by the Phase 2 Kaggle smoke run.
+- **Exit:** repo pushed with green CI ✓; Kaggle/HF ready by the Phase 2 Kaggle smoke run (pending).
 
 ### Phase 1 — Rules wrapper + search core (weeks 1–3, CPU / cloud builds) — implemented 2026-12-19
 
@@ -440,7 +440,7 @@ Calendar assumes part-time development (~8–12 h/week of coding/analysis, with 
 - Built the UCI shell (`cpp/src/uci_engine.cpp` + `uci_main.cpp`) with worker-thread search, `go` limits, `stop`, clean `quit`/EOF handling.
 - Built the test suites (perft standard + 14 edge positions; make/unmake invariants; 10k-game random stress; MCTS and UCI tests; Python UCI smoke) and ran them clean via Compiler Explorer on GCC 15.2 and Clang 19.1 with `-Wall -Wextra -Wpedantic -Werror`; heavy perft/stress all pass; UCI smoke verified against the real binary on Compiler Explorer.
 - Added `cpp/CMakeLists.txt`, `.github/workflows/ci.yml` (Linux GCC Release full; Linux ASan/UBSan quick; Windows MSVC full; UCI smoke), `python/tests/test_uci_smoke.py`, docs.
-- **Exit criteria status:** perft passes ✓; 10,000 random games with zero illegal/crashed games ✓; make/unmake invariants clean ✓; MCTS/UCI tests pass ✓; warning-free GCC + Clang builds ✓. **CI green:** pending first push to GitHub (user action) — the workflow has not yet run.
+- **Exit criteria status:** perft passes ✓; 10,000 random games with zero illegal/crashed games ✓; make/unmake invariants clean ✓; MCTS/UCI tests pass ✓; warning-free GCC + Clang builds ✓. **CI green:** yes — all three GitHub Actions jobs pass on `7e273c5` (Linux GCC Release full tests + UCI smoke, Linux GCC ASan/UBSan quick tests + UCI smoke, Windows MSVC Release full tests + UCI smoke). The first CI run caught a bug in the Python smoke test's transcript parsing; fixed in `7e273c5`.
 
 ### Phase 2 — End-to-end tiny RL loop + Kaggle harness (weeks 2–5, laptop + small Kaggle smoke runs)
 
@@ -536,7 +536,7 @@ For planning only, with 100-ply games and fresh-evaluation counts:
 
 ### 10.2 Remaining setup items (non-blocking; user actions)
 
-- **GitHub repo (needed for CI):** create an empty repository and push this workspace (`git init`, add remote, push). No repository exists yet and `gh` is not installed on the laptop; once pushed, `.github/workflows/ci.yml` runs the Linux GCC, Linux ASan/UBSan and Windows MSVC jobs automatically.
+- **GitHub repo (done):** pushed to <https://github.com/dinhas/ChessGo>; all three CI jobs are green on `7e273c5` and future pushes run the Linux GCC, Linux ASan/UBSan and Windows MSVC jobs automatically.
 - **Kaggle / Hugging Face (needed before the Phase 2 Kaggle smoke run):** confirm 2×T4 access and note the weekly quota reset time; create a private HF Hub repo for checkpoints/replay; store the HF write token in Kaggle Secrets. Never commit tokens.
 - **Your time:** rough hours/week available for running Kaggle sessions and reviewing results (calendar estimates assume ~8–12 h/week of development/analysis, most code written by the AI agent).
 - **Phase 2 go-ahead:** neural evaluator bridge + Mini network + batched self-play + trainer + Kaggle smoke session (see Phase 2).
@@ -559,4 +559,5 @@ For planning only, with 100-ply games and fresh-evaluation counts:
 ## Revision history
 
 - **2026-12-18:** Plan finalized; decisions locked; pre-implementation baseline.
-- **2026-12-19:** Rules layer revised to vendored MIT `Disservin/chess-library` v0.9.12 behind our own wrapper (ADR-001); build environment locked to cloud builds via Compiler Explorer + GitHub Actions CI (ADR-002); Phase 1 implemented and verified (rules wrapper, PUCT MCTS core, evaluator interface + placeholders, UCI shell, C++/Python tests, CMake, CI workflow, docs); roadmap, risks, decisions and references updated. Next: push to GitHub for CI, then Phase 2.
+- **2026-12-19:** Rules layer revised to vendored MIT `Disservin/chess-library` v0.9.12 behind our own wrapper (ADR-001); build environment locked to cloud builds via Compiler Explorer + GitHub Actions CI (ADR-002); Phase 1 implemented and verified (rules wrapper, PUCT MCTS core, evaluator interface + placeholders, UCI shell, C++/Python tests, CMake, CI workflow, docs); roadmap, risks, decisions and references updated.
+- **2026-12-19 (follow-up):** Repository pushed to GitHub; first CI run built cleanly on all three platforms and passed all C++ tests, caught a transcript-parsing bug in the Python UCI smoke test (fixed in `7e273c5`); all three CI jobs green. Next: Phase 2.

@@ -1,5 +1,7 @@
 # Chessgo
 
+[![CI](https://github.com/dinhas/ChessGo/actions/workflows/ci.yml/badge.svg)](https://github.com/dinhas/ChessGo/actions/workflows/ci.yml)
+
 A chess engine built from scratch around **AlphaZero-style reinforcement
 learning**: self-play with PUCT Monte-Carlo tree search generates its own games,
 a neural network learns policy and value from those games only, and better
@@ -44,8 +46,9 @@ Explorer with the real UCI binary:
 | MCTS tests (mate-in-one, terminal roots, value sign flips, invariants, noise, determinism, tree reuse, sanitization) | pass |
 | UCI smoke (handshake, mate-in-one `a1a8`, stalemate `bestmove 0000`, promotion `a7a8q`, illegal-move recovery, `go infinite` + `stop`, EOF) | pass |
 
-Not yet run: GitHub Actions CI (the workspace is not a git repository yet and
-has not been pushed to GitHub).
+GitHub Actions CI is green on commit `7e273c5`: Linux GCC Release (full tests
++ UCI smoke), Linux GCC ASan/UBSan (quick tests + UCI smoke) and Windows MSVC
+Release (full tests + UCI smoke).
 
 ## Purity boundary
 
@@ -91,8 +94,9 @@ runners.
 Builds and tests are done in the cloud — no local C++ toolchain is required
 (ADR-002).
 
-**GitHub Actions** (once pushed) runs the matrix automatically. Locally, where
-a C++20 compiler and CMake ≥ 3.20 exist:
+**GitHub Actions** runs the matrix (Linux GCC Release, Linux ASan/UBSan,
+Windows MSVC Release) automatically on every push and pull request. Locally,
+where a C++20 compiler and CMake ≥ 3.20 exist:
 
 ```sh
 cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release -DCHESSGO_WERROR=ON

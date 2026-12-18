@@ -109,9 +109,11 @@ for the real build matrix.
   a local build, so small focused compiles and cached bundles matter.
 - Public Compiler Explorer has rate/execution limits; it is a development
   convenience, not a dependency of the project.
-- CI requires the workspace to be pushed to a GitHub repository; until then, the
-  CI definitions are unverified by a live run (the C++ code paths are exercised
-  via Compiler Explorer meanwhile).
+- CI is live at <https://github.com/dinhas/ChessGo>. The first run built cleanly
+  on Linux GCC, Linux ASan/UBSan and Windows MSVC and passed all C++ tests; it
+  caught one bug in the Python UCI smoke test (it matched `id name` against
+  transcript lines carrying a `"<< "` prefix), fixed in `7e273c5`, after which
+  all three jobs passed.
 
 ---
 

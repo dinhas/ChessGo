@@ -30,6 +30,7 @@ class Engine:
     def __init__(self, binary: Path) -> None:
         self.binary = binary
         self.transcript: list[str] = []
+        self.received: list[str] = []  # raw engine output lines (no transcript prefix)
         self.lines: queue.Queue[str | None] = queue.Queue()
         self.proc = subprocess.Popen(
             [str(binary)],
@@ -74,6 +75,7 @@ class Engine:
             if line is None:
                 raise AssertionError(f"engine exited while waiting for {description}\n{self.tail()}")
             self.transcript.append(f"<< {line}")
+            self.received.append(line)
             if predicate(line):
                 return line
 
@@ -129,8 +131,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         engine.send("uci")
         engine.wait_for(lambda line: line == "uciok", "uciok")
-        expect(any(line.startswith("id name Chessgo") for line in engine.transcript), "missing id name", engine)
-        expect(any(line.startswith("id author ") for line in engine.transcript), "missing id author", engine)
+        expect(any(line.startswith("id name Chessgo") for line in engine.received), "missing id name", engine)
+        expect(any(line.startswith("id author ") for line in engine.received), "missing id author", engine)
         print("[ok] uci handshake")
 
         engine.send("isready")

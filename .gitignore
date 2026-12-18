@@ -1,0 +1,54 @@
+# Build output
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editors / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets and local runtime state — never commit tokens or engine state
+.env
+*.token
+kaggle.json
+secrets/
+state/
+runs/
+replay/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin
+
+# Downloaded external test-only binaries (e.g. Stockfish for the isolated
+# evaluation benchmark) must never be committed or enter the training repo.
+engines/
+third_party/bin/
+
+# Local compiled artifacts / caches
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+.tools_cache/

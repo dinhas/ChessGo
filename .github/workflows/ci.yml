@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux GCC (Release, full tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        run: cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release -DCHESSGO_WERROR=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest suite (quick + heavy perft/stress + UCI smoke)
+        run: ctest --test-dir build --output-on-failure
+
+  linux-sanitizers:
+    name: Linux GCC (Debug, ASan+UBSan, quick tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        run: >
+          cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Debug -DCHESSGO_WERROR=ON
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+          "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Quick tests under ASan/UBSan
+        run: ./build/chessgo-tests --quick
+
+      - name: UCI smoke test under ASan/UBSan
+        run: python python/tests/test_uci_smoke.py build/chessgo-uci
+
+  windows:
+    name: Windows MSVC (Release, full tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        run: cmake -S cpp -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Full C++ test suite
+        run: ./build/Release/chessgo-tests.exe
+
+      - name: UCI smoke test
+        run: python python/tests/test_uci_smoke.py build/Release/chessgo-uci.exe

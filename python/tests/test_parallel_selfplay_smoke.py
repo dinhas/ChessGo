@@ -99,18 +99,28 @@ def run_parallel_selfplay(selfplay: Path) -> dict:
             expected_pairs = {(w, g) for w in range(WORKERS) for g in range(GAMES_PER_WORKER)}
             entries = load_sidecar_entries(output_dir)
             assert len(entries) == WORKERS * GAMES_PER_WORKER
-            assert {(int(entry["worker"]), int(entry["game"])) for entry in entries} == expected_pairs
 
+            seen_pairs: set[tuple[int, int]] = set()
             total_records = 0
             for entry in entries:
+                worker = int(entry["worker"])
+                sidecar_game_id = int(entry["game"])  # combined worker<<24 | gameIndex
+                assert 0 <= worker < WORKERS
+                assert sidecar_game_id == ((worker & 0xFF) << 24) | (sidecar_game_id & 0xFFFFFF)
+                game_index = sidecar_game_id & 0xFFFFFF
+                assert game_index < GAMES_PER_WORKER
+                assert entry["file"] == f"shard_{GENERATION}_{worker}_{game_index}.cgr"
+                seen_pairs.add((worker, game_index))
+
                 shard_path = output_dir / str(entry["file"])
                 info, records = read_replay_shard(shard_path, verify_records=True)
                 assert info.record_count == int(entry["records"]) == len(records) > 0
                 assert info.generation == GENERATION
-                assert info.worker_id == int(entry["worker"])
-                assert info.game_id == ((int(entry["worker"]) & 0xFF) << 24) | int(entry["game"])
+                assert info.worker_id == worker
+                assert info.game_id == sidecar_game_id
                 assert info.crc32 == int(entry["crc32"])
                 total_records += len(records)
+            assert seen_pairs == expected_pairs
             assert total_records == sum(int(summary["positions"]) for summary in summaries)
 
             assert stats["failures"] == 0

@@ -41,7 +41,7 @@ Fields:
 | `crc32` | Shard payload CRC32 (same value as header offset 36). |
 | `generation` | Generation label passed to `chessgo-selfplay --generation`. |
 | `worker` | Worker index (`--worker-id`). |
-| `game` | Game index within the worker (`0..games-1`). |
+| `game` | Combined 32-bit game ID: `((worker & 0xFF) << 24) \| gameIndex`, identical to the shard header/record `gameId`; the file name separately carries `gameIndex` (`<g>` in `shard_<G>_<w>_<g>.cgr`, `0..games-1`). The sample above has worker `0`, so its combined ID equals the game index. |
 | `seed` | 64-bit game seed: `configSeed + gameIndex * 0x9E3779B97F4A7C15` (mod 2^64). |
 | `result` | Game outcome from White's perspective: `+1` White wins, `-1` Black wins, `0` draw. |
 | `reason` | `checkmate`, `stalemate`, `insufficient_material`, `fifty_move_rule`, `threefold_repetition`, or `adjudication_cap`. |

@@ -86,7 +86,7 @@ repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.
   ASan+UBSan (quick tests + UCI smoke), Windows MSVC Release (full tests +
   UCI + neural protocol smoke), and a `python-cpu` job that builds the C++
   binaries and runs the entire pytest suite including the real-binary e2e
-  smoke.
+  smoke. All four jobs passed on commit `6f72172` (run 50402224531).
 
 ### Phase 1 summary (complete, 2026-12-19)
 

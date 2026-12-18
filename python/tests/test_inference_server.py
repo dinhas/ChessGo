@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import threading
+
+import numpy as np
+import pytest
+import torch
+
+from chessgo.constants import INPUT_PLANES
+from chessgo.encoding import pack_planes
+from chessgo.inference_server import InferenceServer
+from chessgo.model import ChessNet, ModelConfig
+from chessgo.protocol import EvalRequest, NeuralClient
+from chessgo.trainer import Trainer, TrainConfig
+
+
+def _tiny_model(seed: int = 0) -> ChessNet:
+    torch.manual_seed(seed)
+    return ChessNet(ModelConfig(channels=16, blocks=1, embedding=4, value_channels=4, value_hidden=16, groups=4))
+
+
+def _encoded_positions(count: int, seed: int = 0) -> list[bytes]:
+    rng = np.random.default_rng(seed)
+    return [pack_planes(rng.integers(0, 2, size=(INPUT_PLANES, 8, 8)).astype(np.uint8)) for _ in range(count)]
+
+
+def _legal_lists(count: int) -> list[list[int]]:
+    return [[(i * 137 + j * 101) % 19520 for j in range(4 + i % 3)] for i in range(count)]
+
+
+def test_inference_server_model_ids_values_and_policy() -> None:
+    model_zero = _tiny_model(1)
+    model_one = _tiny_model(2)
+    with torch.no_grad():
+        # Make the two models produce clearly different values.
+        model_zero.value_fc2.bias.copy_(torch.tensor([0.0, 0.0, 0.0]))
+        model_one.value_fc2.bias.copy_(torch.tensor([25.0, 0.0, 0.0]))  # ~ -1 value
+    server = InferenceServer(
+        device="cpu", coalesce_seconds=0.0, max_forward_batch=64, models={0: model_zero, 2: model_one}
+    )
+    server.start()
+    try:
+        positions = _encoded_positions(3, seed=4)
+        legal = _legal_lists(3)
+        for model_id, expected_sign in ((0, 0.0), (2, -1.0)):
+            with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+                responses = client.evaluate(EvalRequest(model_id=model_id, positions=positions, legal_indices=legal))
+            assert len(responses) == 3
+            for response, moves in zip(responses, legal):
+                assert len(response.policy) == len(moves)
+                assert sum(response.policy) == pytest.approx(1.0, abs=1e-4)
+                assert all(p >= 0.0 for p in response.policy)
+                if model_id == 0:
+                    assert response.value == pytest.approx(0.0, abs=1e-5)
+                else:
+                    assert response.value == pytest.approx(expected_sign, abs=1e-4)
+
+        # Empty legal move list is answered with an empty policy, not a crash.
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            responses = client.evaluate(
+                EvalRequest(model_id=0, positions=[positions[0]], legal_indices=[[]])
+            )
+        assert len(responses) == 1
+        assert responses[0].policy == []
+        assert np.isfinite(responses[0].value)
+
+        stats = server.stats()
+        assert stats["requests"] == 3
+        assert stats["positions"] == 7
+        assert stats["batches"] == 3
+        assert stats["failures"] == 0
+        assert stats["positions_per_second"] > 0
+    finally:
+        server.stop()
+
+
+def test_inference_server_hot_swap_and_unknown_model() -> None:
+    model = _tiny_model(3)
+    server = InferenceServer(device="cpu", coalesce_seconds=0.0, models={0: model})
+    server.start()
+    try:
+        positions = _encoded_positions(1, seed=8)
+        legal = [[10, 20, 30]]
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            before = client.evaluate(EvalRequest(model_id=0, positions=positions, legal_indices=legal))
+        assert before[0].value == pytest.approx(0.0, abs=1e-5)
+
+        replacement = _tiny_model(4)
+        with torch.no_grad():
+            replacement.value_fc2.bias.copy_(torch.tensor([25.0, 0.0, 0.0]))
+        server.register_model(0, replacement)
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            after = client.evaluate(EvalRequest(model_id=0, positions=positions, legal_indices=legal))
+        assert after[0].value == pytest.approx(-1.0, abs=1e-4)
+        assert server.model_ids() == [0]
+
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            with pytest.raises((ConnectionError, OSError)):
+                client.evaluate(EvalRequest(model_id=99, positions=positions, legal_indices=legal))
+
+        # The failed request must not kill the server.
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            again = client.evaluate(EvalRequest(model_id=0, positions=positions, legal_indices=legal))
+        assert again[0].value == pytest.approx(-1.0, abs=1e-4)
+        assert server.stats()["failures"] == 1
+    finally:
+        server.stop()
+
+
+def test_inference_server_concurrent_clients_and_coalescing() -> None:
+    model = _tiny_model(5)
+    server = InferenceServer(device="cpu", coalesce_seconds=0.05, max_forward_batch=64, models={0: model})
+    server.start()
+    try:
+        clients = 4
+        per_client = 2
+        barrier = threading.Barrier(clients)
+        errors: list[BaseException] = []
+        results: list[list] = [None] * clients  # type: ignore[list-item]
+
+        def worker(index: int) -> None:
+            try:
+                with NeuralClient("127.0.0.1", server.port, timeout=20.0) as client:
+                    client.connect()
+                    barrier.wait(timeout=10.0)
+                    request = EvalRequest(
+                        model_id=0,
+                        positions=_encoded_positions(per_client, seed=100 + index),
+                        legal_indices=_legal_lists(per_client),
+                    )
+                    results[index] = client.evaluate(request)
+            except BaseException as error:  # pragma: no cover - surfaced in assertion below
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(clients)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30.0)
+            assert not thread.is_alive()
+        assert not errors, errors
+        assert all(result is not None and len(result) == per_client for result in results)
+        stats = server.stats()
+        assert stats["requests"] == clients
+        assert stats["positions"] == clients * per_client
+        assert stats["failures"] == 0
+        # Requests that reached the server together should usually share a batch.
+        assert 1 <= stats["batches"] <= clients
+        assert stats["max_batch_positions"] >= per_client
+    finally:
+        server.stop()
+
+
+def test_inference_server_register_checkpoint_matches_direct_model(tmp_path) -> None:
+    model_cfg = ModelConfig(channels=16, blocks=1, embedding=4, value_channels=4, value_hidden=16, groups=4)
+    train_cfg = TrainConfig(batch_size=4, amp=False)
+    trainer = Trainer(model_cfg, train_cfg, device="cpu", seed=7)
+    trainer.model.eval()
+    path = tmp_path / "ckpt.pt"
+    trainer.save_checkpoint(path)
+    positions = _encoded_positions(2, seed=55)
+    legal = _legal_lists(2)
+
+    server = InferenceServer(device="cpu", coalesce_seconds=0.0)
+    server.start()
+    try:
+        server.register_checkpoint(0, str(path))
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            responses = client.evaluate(EvalRequest(model_id=0, positions=positions, legal_indices=legal))
+        flat = np.frombuffer(b"".join(positions), dtype=np.uint8).reshape(2, 448)
+        from chessgo.encoding import unpack_planes_batch
+
+        planes = torch.from_numpy(unpack_planes_batch(flat).astype(np.float32))
+        # Build matching padded legal tensors for direct comparison.
+        width = max(len(x) for x in legal)
+        idx = torch.zeros((2, width), dtype=torch.int64)
+        mask = torch.zeros((2, width), dtype=torch.bool)
+        for row, moves in enumerate(legal):
+            idx[row, : len(moves)] = torch.tensor(moves)
+            mask[row, : len(moves)] = True
+        with torch.inference_mode():
+            values, probs = trainer.model.evaluate_indices(planes, idx, mask)
+        for row, response in enumerate(responses):
+            assert response.value == pytest.approx(float(values[row]), abs=1e-5)
+            assert response.policy == pytest.approx(probs[row, : len(legal[row])].tolist(), abs=1e-5)
+    finally:
+        server.stop()

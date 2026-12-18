@@ -2,10 +2,12 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <random>
 #include <string_view>
 #include <vector>
 
+#include "chessgo/encoding.hpp"
 #include "chessgo/evaluator.hpp"
 #include "chessgo/game.hpp"
 
@@ -27,7 +29,7 @@ struct RootChildStats {
     double q = 0.0;      // mean backed-up value from the ROOT side-to-move perspective (0 if unvisited)
 };
 
-// Synchronous PUCT Monte-Carlo tree search (AlphaZero-style).
+// PUCT Monte-Carlo tree search (AlphaZero-style).
 //
 // Conventions:
 //  * Every node stores visits (N) and value_sum (W) from the perspective of the
@@ -42,19 +44,24 @@ struct RootChildStats {
 //  * Root is expanded on reset(); its own evaluation value is represented by its
 //    children's priors and is not stored as a visit (root.visits == 0 initially).
 //
-// The tree is a std::deque<Node>; nodes are referenced by index, so pointers and
-// references into the deque stay valid when new children are appended.
+// The tree is a std::deque<Node>; nodes are referenced by index, so references
+// into the deque stay valid when new children are appended.
 //
-// Phase 1 note: evaluation is one leaf at a time. Batched leaf evaluation and
-// virtual loss (for feeding a GPU) arrive in Phase 2 behind the same evaluator
-// abstraction. Tree reuse (advanceRoot) is already supported.
+// simulateBatch() collects several leaves per inference call using virtual loss
+// and a batched evaluator. simulate() is the batch-of-one special case, so the
+// Phase 1 behaviour and tests remain valid.
 class MCTS {
    public:
     explicit MCTS(const Evaluator& evaluator, MctsConfig config = {});
+    explicit MCTS(const BatchedEvaluator& evaluator, MctsConfig config = {});
 
     // Discards the tree and starts from the given position. The board's move
     // history (for repetition detection) is preserved when a Board is passed.
     void reset(const Board& board);
+    // Same, but with an explicit 4-ply history for the position encoder. The
+    // history is expected to contain the current board as its newest snapshot;
+    // an empty history is filled with the board.
+    void reset(const Board& board, const PositionHistory& history);
     void reset(std::string_view fen = kStartFen);
 
     void seed(std::uint64_t seed) noexcept { rng_.seed(seed); }
@@ -63,6 +70,11 @@ class MCTS {
     void simulate();
     // Runs `simulations` PUCT simulations (no-op if the root is terminal).
     void search(int simulations);
+    // Collects up to `batchSize` leaves, evaluates them in one call and backs
+    // them up. Virtual loss keeps the collected leaves diverse.
+    void simulateBatch(int batchSize);
+    // Convenience loop around simulateBatch().
+    void searchBatched(int simulations, int batchSize);
 
     const Board& rootBoard() const;
     bool isRootTerminal() const;
@@ -93,12 +105,14 @@ class MCTS {
    private:
     struct Node {
         Board board;
+        PositionHistory history;
         Move move = Move(Move::NO_MOVE);  // move that led to this node from its parent
         int parent = -1;
         std::vector<int> children;  // indices into tree_
         float prior = 0.0f;         // P(parent -> this)
         double valueSum = 0.0;      // from this node's side-to-move perspective
         int visits = 0;
+        int virtualLoss = 0;        // in-flight simulations during batched collection
         bool expanded = false;      // children materialized
         bool terminal = false;
         float terminalValue = 0.0f; // this node's side-to-move perspective
@@ -110,8 +124,10 @@ class MCTS {
     // Expands `index` (or marks it terminal) and returns the position's value from
     // its side-to-move perspective.
     float expand(int index);
+    void expandNode(int index, const Evaluation& evaluation, const std::vector<Move>& legal);
 
-    const Evaluator* evaluator_;
+    const BatchedEvaluator* evaluator_ = nullptr;
+    std::optional<SingleEvaluatorAdapter> adapter_;
     MctsConfig config_;
     std::deque<Node> tree_;
     int root_ = -1;

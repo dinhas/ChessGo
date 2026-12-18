@@ -1,0 +1,76 @@
+# Kaggle 2xT4 smoke configuration (target ~1-2 h session).
+#
+# Defaults assume 2 T4 GPUs: GPU 0 = trainer, GPU 1 = self-play/eval inference.
+# On a 1-GPU machine override e.g. --inference-device cuda:0.
+# The state repo defaults to state.hf_repo; set it here or pass --hf-repo.
+# Never put the HF token in this file: use Kaggle Secrets (HF_TOKEN) or env.
+name: kaggle_smoke
+seed: 20261219
+max_generations: 1000
+max_minutes: 110.0
+finalize_reserve_seconds: 120.0
+publish_every_generations: 2
+publish_every_minutes: 15.0
+trainer_device: cuda:0
+inference_device: cuda:1
+inference_amp: true
+max_forward_batch: 512
+coalesce_ms: 0.5
+
+state:
+  backend: hf
+  local_dir: /kaggle/working/chessgo_state
+  hf_repo: ""            # e.g. yourname/chessgo-state (private dataset repo)
+  hf_repo_type: dataset
+  max_replay_positions: 4000000
+  verify_restore: true
+
+model:
+  channels: 64
+  blocks: 4
+  embedding: 16
+  value_channels: 16
+  value_hidden: 64
+  groups: 8
+
+train:
+  batch_size: 512
+  lr_max: 0.05
+  lr_min: 0.005
+  warmup_steps: 300
+  decay_steps: 200000
+  momentum: 0.9
+  weight_decay: 0.0001
+  value_weight: 1.0
+  policy_weight: 1.0
+  grad_clip: 1.0
+  amp: true
+  train_steps_per_generation: 80
+
+selfplay:
+  workers: 3
+  games_per_worker: 4
+  visits: 64
+  batch_size: 16
+  temperature_plies: 12
+  temperature: 1.0
+  c_puct: 1.5
+  dirichlet_alpha: 0.3
+  dirichlet_epsilon: 0.25
+  max_plies: 512
+  timeout_seconds: 1800.0
+
+eval:
+  enabled: true
+  every_generations: 2
+  visits: 32
+  batch_size: 16
+  c_puct: 1.5
+  max_plies: 256
+  opening_plies: 4
+  seed: 9001
+  games_vs_random: 20
+  games_vs_champion: 20
+  promote_score: 0.55
+  promote_min_games: 16
+  timeout_seconds: 1200.0

@@ -1,0 +1,227 @@
+#include "chessgo/replay.hpp"
+
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <system_error>
+
+namespace chessgo {
+
+namespace {
+
+void writeLe16(std::uint8_t* out, std::uint16_t value) {
+    out[0] = static_cast<std::uint8_t>(value & 0xFF);
+    out[1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+}
+
+void writeLe32(std::uint8_t* out, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out[i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF);
+    }
+}
+
+void writeLe64(std::uint8_t* out, std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+        out[i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF);
+    }
+}
+
+std::uint16_t readLe16(const std::uint8_t* in) {
+    return static_cast<std::uint16_t>(in[0]) | static_cast<std::uint16_t>(in[1]) << 8;
+}
+
+std::uint32_t readLe32(const std::uint8_t* in) {
+    std::uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) {
+        value |= static_cast<std::uint32_t>(in[i]) << (8 * i);
+    }
+    return value;
+}
+
+std::uint64_t readLe64(const std::uint8_t* in) {
+    std::uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) {
+        value |= static_cast<std::uint64_t>(in[i]) << (8 * i);
+    }
+    return value;
+}
+
+std::array<std::uint8_t, kReplayRecordSize> serializeRecord(const ReplayRecord& record) {
+    std::array<std::uint8_t, kReplayRecordSize> buffer{};
+    std::copy(record.planes.begin(), record.planes.end(), buffer.begin());
+    for (int i = 0; i < kReplayTopK; ++i) {
+        writeLe16(buffer.data() + 448 + i * 2, record.policyIndex[static_cast<std::size_t>(i)]);
+        writeLe16(buffer.data() + 512 + i * 2, record.policyProbability[static_cast<std::size_t>(i)]);
+    }
+    buffer[576] = static_cast<std::uint8_t>(record.value);
+    writeLe16(buffer.data() + 577, record.ply);
+    buffer[579] = record.flags;
+    writeLe32(buffer.data() + 580, record.gameId);
+    writeLe32(buffer.data() + 584, record.generation);
+    writeLe32(buffer.data() + 588, replayCrc32(buffer.data(), 588));
+    return buffer;
+}
+
+ReplayRecord deserializeRecord(const std::uint8_t* buffer) {
+    ReplayRecord record;
+    std::copy(buffer, buffer + kEncodedBytes, record.planes.begin());
+    for (int i = 0; i < kReplayTopK; ++i) {
+        record.policyIndex[static_cast<std::size_t>(i)] = readLe16(buffer + 448 + i * 2);
+        record.policyProbability[static_cast<std::size_t>(i)] = readLe16(buffer + 512 + i * 2);
+    }
+    record.value = static_cast<std::int8_t>(buffer[576]);
+    record.ply = readLe16(buffer + 577);
+    record.flags = buffer[579];
+    record.gameId = readLe32(buffer + 580);
+    record.generation = readLe32(buffer + 584);
+    record.crc32 = readLe32(buffer + 588);
+    return record;
+}
+
+}  // namespace
+
+std::uint32_t replayCrc32(const std::uint8_t* data, std::size_t size) {
+    static const std::array<std::uint32_t, 256> table = [] {
+        std::array<std::uint32_t, 256> values{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t crc = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc & 1U) ? (0xEDB88320U ^ (crc >> 1)) : (crc >> 1);
+            }
+            values[i] = crc;
+        }
+        return values;
+    }();
+
+    std::uint32_t crc = 0xFFFFFFFFU;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+ReplayShardInfo writeReplayShard(const std::string& path, const std::vector<ReplayRecord>& records,
+                                 const ReplayShardInfo& info) {
+    std::vector<std::uint8_t> recordBytes;
+    recordBytes.reserve(records.size() * kReplayRecordSize);
+    for (const ReplayRecord& record : records) {
+        const auto serialized = serializeRecord(record);
+        recordBytes.insert(recordBytes.end(), serialized.begin(), serialized.end());
+    }
+
+    ReplayShardInfo result = info;
+    result.recordCount = static_cast<std::uint32_t>(records.size());
+    result.crc32 = replayCrc32(recordBytes.data(), recordBytes.size());
+
+    std::array<std::uint8_t, kReplayHeaderSize> header{};
+    writeLe32(header.data() + 0, kReplayMagic);
+    writeLe16(header.data() + 4, kReplayVersion);
+    writeLe16(header.data() + 6, static_cast<std::uint16_t>(kReplayHeaderSize));
+    writeLe16(header.data() + 8, static_cast<std::uint16_t>(kReplayRecordSize));
+    writeLe16(header.data() + 10, 0);
+    writeLe32(header.data() + 12, result.recordCount);
+    writeLe32(header.data() + 16, result.generation);
+    writeLe32(header.data() + 20, result.workerId);
+    writeLe32(header.data() + 24, result.gameId);
+    writeLe64(header.data() + 28, result.seed);
+    writeLe32(header.data() + 36, result.crc32);
+
+    const std::filesystem::path target(path);
+    const std::filesystem::path temporary = target.string() + ".tmp";
+    try {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            throw std::runtime_error("cannot open replay shard for writing: " + temporary.string());
+        }
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        if (!recordBytes.empty()) {
+            out.write(reinterpret_cast<const char*>(recordBytes.data()),
+                      static_cast<std::streamsize>(recordBytes.size()));
+        }
+        out.flush();
+        if (!out) {
+            throw std::runtime_error("failed while writing replay shard: " + temporary.string());
+        }
+        out.close();
+        if (!out) {
+            throw std::runtime_error("failed to close replay shard: " + temporary.string());
+        }
+
+        std::error_code ec;
+        std::filesystem::remove(target, ec);
+        ec.clear();
+        std::filesystem::rename(temporary, target, ec);
+        if (ec) {
+            std::filesystem::remove(temporary, ec);
+            throw std::runtime_error("cannot rename replay shard into place: " + target.string());
+        }
+    } catch (...) {
+        std::error_code ec;
+        std::filesystem::remove(temporary, ec);
+        throw;
+    }
+    return result;
+}
+
+std::vector<ReplayRecord> readReplayShard(const std::string& path, ReplayShardInfo* info) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("cannot open replay shard: " + path);
+    }
+
+    std::array<std::uint8_t, kReplayHeaderSize> header{};
+    in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    if (!in) {
+        throw std::runtime_error("truncated replay shard header: " + path);
+    }
+    if (readLe32(header.data() + 0) != kReplayMagic) {
+        throw std::runtime_error("bad replay shard magic: " + path);
+    }
+    if (readLe16(header.data() + 4) != kReplayVersion) {
+        throw std::runtime_error("unsupported replay shard version: " + path);
+    }
+    if (readLe16(header.data() + 6) != kReplayHeaderSize || readLe16(header.data() + 8) != kReplayRecordSize) {
+        throw std::runtime_error("unexpected replay shard layout: " + path);
+    }
+
+    ReplayShardInfo metadata;
+    metadata.recordCount = readLe32(header.data() + 12);
+    metadata.generation = readLe32(header.data() + 16);
+    metadata.workerId = readLe32(header.data() + 20);
+    metadata.gameId = readLe32(header.data() + 24);
+    metadata.seed = readLe64(header.data() + 28);
+    metadata.crc32 = readLe32(header.data() + 36);
+
+    const std::size_t byteCount = static_cast<std::size_t>(metadata.recordCount) * kReplayRecordSize;
+    std::vector<std::uint8_t> recordBytes(byteCount);
+    if (byteCount > 0) {
+        in.read(reinterpret_cast<char*>(recordBytes.data()), static_cast<std::streamsize>(byteCount));
+        if (!in) {
+            throw std::runtime_error("truncated replay shard records: " + path);
+        }
+    }
+    if (replayCrc32(recordBytes.data(), recordBytes.size()) != metadata.crc32) {
+        throw std::runtime_error("replay shard checksum mismatch: " + path);
+    }
+
+    std::vector<ReplayRecord> records;
+    records.reserve(metadata.recordCount);
+    for (std::uint32_t i = 0; i < metadata.recordCount; ++i) {
+        const std::uint8_t* buffer = recordBytes.data() + static_cast<std::size_t>(i) * kReplayRecordSize;
+        const std::uint32_t expected = readLe32(buffer + 588);
+        if (replayCrc32(buffer, 588) != expected) {
+            throw std::runtime_error("replay record checksum mismatch in " + path + " at index " +
+                                     std::to_string(i));
+        }
+        records.push_back(deserializeRecord(buffer));
+    }
+
+    if (info != nullptr) {
+        *info = metadata;
+    }
+    return records;
+}
+
+}  // namespace chessgo

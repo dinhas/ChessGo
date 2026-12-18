@@ -1,0 +1,253 @@
+#include "chessgo/encoding.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <utility>
+
+namespace chessgo {
+
+namespace {
+
+constexpr std::array<chess::PieceType, 6> kPieceTypes = {
+    chess::PieceType(chess::PieceType::PAWN),   chess::PieceType(chess::PieceType::KNIGHT),
+    chess::PieceType(chess::PieceType::BISHOP), chess::PieceType(chess::PieceType::ROOK),
+    chess::PieceType(chess::PieceType::QUEEN),  chess::PieceType(chess::PieceType::KING),
+};
+
+std::uint64_t flipRanks(std::uint64_t bits) noexcept {
+    std::uint64_t out = 0;
+    for (int rank = 0; rank < 8; ++rank) {
+        const std::uint64_t row = (bits >> (rank * 8)) & 0xFFULL;
+        out |= row << ((7 - rank) * 8);
+    }
+    return out;
+}
+
+int colorIndex(Color color) noexcept {
+    return color == Color::WHITE ? 0 : 1;
+}
+
+int promotionClass(chess::PieceType type) noexcept {
+    switch (static_cast<int>(type.internal())) {
+        case 4:  // QUEEN
+            return 1;
+        case 3:  // ROOK
+            return 2;
+        case 2:  // BISHOP
+            return 3;
+        case 1:  // KNIGHT
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+}  // namespace
+
+PositionSnapshot PositionSnapshot::fromBoard(const Board& board) {
+    PositionSnapshot snapshot;
+    for (int color = 0; color < 2; ++color) {
+        const Color side = color == 0 ? Color::WHITE : Color::BLACK;
+        for (int piece = 0; piece < 6; ++piece) {
+            snapshot.pieces[static_cast<std::size_t>(color * 6 + piece)] =
+                board.pieces(kPieceTypes[static_cast<std::size_t>(piece)], side).getBits();
+        }
+    }
+    return snapshot;
+}
+
+void PositionHistory::push(const Board& board) {
+    const PositionSnapshot snapshot = PositionSnapshot::fromBoard(board);
+    if (count_ < snapshots_.size()) {
+        snapshots_[count_] = snapshot;
+        ++count_;
+        return;
+    }
+    for (std::size_t i = 1; i < snapshots_.size(); ++i) {
+        snapshots_[i - 1] = snapshots_[i];
+    }
+    snapshots_.back() = snapshot;
+}
+
+void PositionHistory::clear() noexcept {
+    count_ = 0;
+}
+
+const PositionSnapshot* PositionHistory::at(std::size_t backIndex) const noexcept {
+    if (backIndex >= count_) {
+        return nullptr;
+    }
+    return &snapshots_[count_ - 1 - backIndex];
+}
+
+int orientedSquareIndex(chess::Square square, Color perspective) {
+    const int index = square.index();
+    return perspective == Color::BLACK ? (index ^ 56) : index;
+}
+
+std::uint16_t policyIndex(Move move, Color perspective) {
+    const int from = orientedSquareIndex(move.from(), perspective);
+    int to = 0;
+
+    if (move.typeOf() == Move::CASTLING) {
+        // chess-library represents castling as king-to-rook. The policy index
+        // uses the standard king destination (g-file for kingside, c-file for
+        // queenside) so both colours share the same encoding.
+        const bool kingSide = move.to() > move.from();
+        const int rank = move.from().index() >> 3;
+        const int toFile = kingSide ? 6 : 2;
+        to = orientedSquareIndex(chess::Square(rank * 8 + toFile), perspective);
+    } else {
+        to = orientedSquareIndex(move.to(), perspective);
+    }
+
+    const int promo = move.typeOf() == Move::PROMOTION ? promotionClass(move.promotionType()) : 0;
+    return static_cast<std::uint16_t>((promo << 12) | (from << 6) | to);
+}
+
+PolicyIndexParts decodePolicyIndex(std::uint16_t index) {
+    PolicyIndexParts parts;
+    parts.from = (index >> 6) & 63;
+    parts.to = index & 63;
+    parts.promoClass = (index >> 12) & 7;
+    return parts;
+}
+
+EncodedPosition encodePosition(const Board& board, const PositionHistory& history) {
+    EncodedPosition encoded;
+    const Color perspective = board.sideToMove();
+    const int perspectiveColor = colorIndex(perspective);
+    const bool flip = perspective == Color::BLACK;
+
+    for (int h = 0; h < kHistoryPlies; ++h) {
+        const PositionSnapshot* snapshot = history.at(static_cast<std::size_t>(h));
+        if (snapshot == nullptr) {
+            if (h == 0 && history.size() == 0) {
+                // Convenience path: no history supplied, encode the current board.
+                const PositionSnapshot current = PositionSnapshot::fromBoard(board);
+                for (int color = 0; color < 2; ++color) {
+                    const int planeBase = h * kPiecePlanes + (color == perspectiveColor ? 0 : 6);
+                    for (int piece = 0; piece < 6; ++piece) {
+                        std::uint64_t bits = current.pieces[static_cast<std::size_t>(color * 6 + piece)];
+                        if (flip) {
+                            bits = flipRanks(bits);
+                        }
+                        encoded.planes[static_cast<std::size_t>(planeBase + piece)] = bits;
+                    }
+                }
+            }
+            continue;
+        }
+
+        for (int color = 0; color < 2; ++color) {
+            const int planeBase = h * kPiecePlanes + (color == perspectiveColor ? 0 : 6);
+            for (int piece = 0; piece < 6; ++piece) {
+                std::uint64_t bits = snapshot->pieces[static_cast<std::size_t>(color * 6 + piece)];
+                if (flip) {
+                    bits = flipRanks(bits);
+                }
+                encoded.planes[static_cast<std::size_t>(planeBase + piece)] = bits;
+            }
+        }
+    }
+
+    const auto castling = board.castlingRights();
+    using CastleSide = Board::CastlingRights::Side;
+    encoded.planes[48] = castling.has(perspective, CastleSide::KING_SIDE) ? ~0ULL : 0ULL;
+    encoded.planes[49] = castling.has(perspective, CastleSide::QUEEN_SIDE) ? ~0ULL : 0ULL;
+    encoded.planes[50] = castling.has(~perspective, CastleSide::KING_SIDE) ? ~0ULL : 0ULL;
+    encoded.planes[51] = castling.has(~perspective, CastleSide::QUEEN_SIDE) ? ~0ULL : 0ULL;
+
+    const chess::Square ep = board.enpassantSq();
+    if (ep != chess::Square::NO_SQ) {
+        encoded.planes[52] = 1ULL << orientedSquareIndex(ep, perspective);
+    }
+    encoded.planes[53] = board.halfMoveClock() >= 50 ? ~0ULL : 0ULL;
+    encoded.planes[54] = board.isRepetition(1) ? ~0ULL : 0ULL;
+    // Plane 55 is padding and stays zero.
+    return encoded;
+}
+
+EncodedPosition encodePosition(const Board& board) {
+    return encodePosition(board, PositionHistory{});
+}
+
+std::array<std::uint8_t, kEncodedBytes> EncodedPosition::bytes() const {
+    std::array<std::uint8_t, kEncodedBytes> out{};
+    for (int plane = 0; plane < kInputPlanes; ++plane) {
+        const std::uint64_t bits = planes[static_cast<std::size_t>(plane)];
+        for (int byte = 0; byte < kPlaneBytes; ++byte) {
+            out[static_cast<std::size_t>(plane * kPlaneBytes + byte)] =
+                static_cast<std::uint8_t>((bits >> (byte * 8)) & 0xFFULL);
+        }
+    }
+    return out;
+}
+
+std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& visits, Color perspective, int topK) {
+    std::vector<PolicyTargetEntry> target;
+    if (topK <= 0 || visits.empty()) {
+        return target;
+    }
+
+    struct Candidate {
+        std::uint16_t index = kInvalidPolicyIndex;
+        double weight = 0.0;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(visits.size());
+    double totalVisits = 0.0;
+    double totalPriors = 0.0;
+    for (const MoveVisit& visit : visits) {
+        const double v = visit.visits > 0 ? static_cast<double>(visit.visits) : 0.0;
+        const double p = std::isfinite(visit.prior) && visit.prior > 0.0 ? visit.prior : 0.0;
+        totalVisits += v;
+        totalPriors += p;
+        candidates.push_back({policyIndex(visit.move, perspective), v});
+    }
+
+    if (!(totalVisits > 0.0)) {
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const double p = std::isfinite(visits[i].prior) && visits[i].prior > 0.0 ? visits[i].prior : 0.0;
+            candidates[i].weight = p;
+        }
+    }
+    if (!(totalVisits > 0.0) && !(totalPriors > 0.0)) {
+        for (Candidate& candidate : candidates) {
+            candidate.weight = 1.0;
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.weight != b.weight) {
+            return a.weight > b.weight;
+        }
+        return a.index < b.index;
+    });
+
+    const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(topK), candidates.size());
+    double selectedWeight = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        selectedWeight += candidates[i].weight;
+    }
+    if (!(selectedWeight > 0.0)) {
+        candidates[0].weight = 1.0;
+        selectedWeight = 1.0;
+    }
+
+    target.resize(static_cast<std::size_t>(topK));
+    for (std::size_t i = 0; i < count; ++i) {
+        const double fraction = candidates[i].weight / selectedWeight;
+        int probability = static_cast<int>(std::lround(fraction * 65535.0));
+        probability = std::clamp(probability, 0, 65535);
+        if (candidates[i].weight > 0.0 && probability == 0) {
+            probability = 1;
+        }
+        target[i].index = candidates[i].index;
+        target[i].probability = static_cast<std::uint16_t>(probability);
+    }
+    return target;
+}
+
+}  // namespace chessgo

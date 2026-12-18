@@ -1,0 +1,256 @@
+# Kaggle smoke-session runbook (Phase 2)
+
+This is the operational checklist for the first real GPU session and for every
+stateless session after it: restore state from Hugging Face, run generations of
+self-play → train → evaluate, publish a new manifest, verify it, and stop
+cleanly inside the Kaggle limits.
+
+Target accelerator: **2× T4**, 4 CPU cores, ~30 GB RAM, 9 h hard session cap,
+20 h/week quota (40 T4-GPU-hours). The smoke config budgets ~2 h
+(`max_minutes: 110` plus finalization reserve).
+
+## 0. One-time setup (user actions before the first session)
+
+1. **Hugging Face repo:** create a **private dataset repo**, e.g.
+   `yourname/chessgo-state` (or create it from a Kaggle cell with
+   `python/chessgo/state.py`'s `create_hf_repo("yourname/chessgo-state", token=...)`).
+2. **Token:** create a HF token with **write** access to that repo. In Kaggle,
+   add it under **Add-ons → Secrets** as `HF_TOKEN`.
+3. **Kaggle notebook settings:** choose **GPU T4 ×2** and enable **Internet**
+   (needed for `git clone`, `pip`, and Hugging Face). Confirm 2×T4 access and
+   the weekly quota reset time.
+4. Never put the token in `configs/*.yaml`, notebook output, Git or logs.
+   `run_session.py` reads `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or
+   `CHESSGO_HF_TOKEN` from the environment first, then Kaggle Secrets.
+
+Local pre-check (on the laptop or in CI, where binaries exist; on a machine
+without a compiler the GitHub Actions `python-cpu` job already runs this):
+
+```sh
+python python/scripts/run_session.py --config configs/mini_smoke.yaml
+```
+
+`mini_smoke.yaml` is CPU-only, local-state, two tiny generations through the
+full loop.
+
+## 1. Session cell sequence (Kaggle)
+
+Run the following in separate notebook cells. The build loop stays cloud-only,
+but Kaggle itself provides the Linux toolchain used to compile the C++ binaries
+for the session.
+
+**Cell 1 — clone the repository** (fresh stateless clone each session):
+
+```sh
+git clone https://github.com/dinhas/ChessGo.git /kaggle/working/Chessgo
+```
+
+**Cell 2 — install Python dependencies.** Kaggle already ships CUDA PyTorch;
+do not replace it with a CPU wheel. `python/requirements.txt` lists
+`torch>=2.2`, `numpy>=1.26`, `PyYAML>=6.0`, `huggingface_hub>=0.23`.
+
+```sh
+pip install -q -r /kaggle/working/Chessgo/python/requirements.txt
+```
+
+**Cell 3 — build the C++ binaries** (`chessgo-selfplay`, `chessgo-match`,
+`chessgo-uci`; takes well under a minute on 4 cores):
+
+```sh
+cmake -S /kaggle/working/Chessgo/cpp -B /kaggle/working/Chessgo/build \
+  -DCMAKE_BUILD_TYPE=Release -DCHESSGO_WERROR=ON
+cmake --build /kaggle/working/Chessgo/build --parallel 4
+```
+
+Confirm both executables exist at `/kaggle/working/Chessgo/build/chessgo-selfplay`
+and `.../chessgo-match` (this is the first place `run_session.py` looks).
+
+**Cell 4 — run the session** from a Python cell so the secret never appears in
+the notebook source or shell history and is inherited by the child process:
+
+```python
+import os, subprocess
+from kaggle_secrets import UserSecretsClient
+
+os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+subprocess.run(
+    [
+        "python",
+        "/kaggle/working/Chessgo/python/scripts/run_session.py",
+        "--config", "/kaggle/working/Chessgo/configs/kaggle_smoke.yaml",
+        "--work-dir", "/kaggle/working/chessgo",
+        "--hf-repo", "yourname/chessgo-state",
+    ],
+    check=True,
+    cwd="/kaggle/working/Chessgo",
+)
+```
+
+Alternatively, if `state.hf_repo` is filled in a private copy of the config or
+`CHESSGO_HF_REPO` is exported, `--hf-repo` can be omitted. `--hf-repo-type`
+defaults to `dataset`; use `model` only if the repo was created as a model repo.
+
+Optional overrides (useful on a 1-GPU machine or for a shorter test):
+`--trainer-device cuda:0 --inference-device cuda:1` is the config default;
+pass `--inference-device cuda:0` on 1 GPU. Use `--set selfplay.workers=2` or
+`--max-minutes 30` for a quicker tuning run, `--log-level DEBUG` for verbose
+logs, and `--report-out` to choose the local report path.
+
+Stop the notebook when the session ends to free quota. The kernel and
+`/kaggle/working` are disposable; the published Hugging Face manifest is the
+only source of truth.
+
+## 2. What one session does
+
+`python/chessgo/orchestrator.py` (`SessionRunner`):
+
+1. **Restore or initialise.** If `state/latest/manifest.json` exists, download
+   the latest checkpoint and every replay shard listed in the manifest, verify
+   shard record counts/CRCs, load model + optimizer + AMP scaler + RNG states +
+   `global_step` (training config is checked against the saved model config;
+   model config mismatch fails fast), and set `session = previous + 1`. If no
+   manifest exists, create a fresh Mini model, write the initial checkpoint and
+   publish an `init` manifest at generation 0.
+2. **Start the inference server** on `127.0.0.1` (ephemeral port) on
+   `inference_device`; register `MODEL_LATEST=0` from the checkpoint and
+   `MODEL_CHAMPION=2` from the manifest's champion.
+3. **Per generation:**
+   - self-play: `selfplay.workers` C++ processes (`games_per_worker` games each)
+     use model 0 through the inference protocol and write shards + sidecars;
+     each shard is verified record-by-record against its sidecar and added to
+     the replay window;
+   - training: `train.train_steps_per_generation` SGD steps sampling uniformly
+     from the replay window; save the checkpoint and register it as model 0 for
+     the next generation;
+   - evaluation (when `eval.enabled` and `generation % eval.every_generations ==
+     0`): candidate (model 0) vs random and candidate vs champion (model 2),
+     colour-swapped paired games with shared random openings; a candidate
+     scoring `>= promote_score` over `>= promote_min_games` games is promoted
+     to champion. Eval never feeds training data. Failures/timeouts are logged
+     and skipped, and each match is bounded by `eval.timeout_seconds` and the
+     remaining time budget;
+   - periodic publish when `generation % publish_every_generations == 0` or
+     `publish_every_minutes` have elapsed since the last publish.
+4. **Finalize.** Run a final evaluation if the last generation was not
+   evaluated; publish a `final` manifest if the session advanced or produced
+   final eval data; verify the published manifest (generation, checkpoint
+   generation, checkpoint downloads and runs with finite outputs, champion and
+   latest replay shard exist remotely); upload the JSON report; stop the
+   server.
+
+**Time guards:** work stops being launched at
+`max_minutes * 60 - finalize_reserve_seconds` (110 min − 120 s in
+`kaggle_smoke.yaml`), well inside the 9 h session cap. Training checks the
+deadline between steps; evaluation skips matches with ≤5 s remaining. Stop
+reasons in the report are `max_generations` or `time_budget`.
+
+**Publishing / conflicts:** `state/latest/manifest.json` is the single commit
+point. Data files (checkpoints, new shards, metrics log) are uploaded before
+the manifest. `publish_manifest()` loads the remote manifest first and refuses
+to overwrite a newer generation or a generation published by another run
+(`StateConflictError`), so do not run two sessions against the same repo
+concurrently. If a session dies between publishes, the last manifest remains
+authoritative and the next session resumes from it; unpublished local files are
+simply ignored.
+
+## 3. Reading the output
+
+The final lines of the cell are a JSON summary with `runId`, `session`,
+`generation`, `globalStep`, `generationsRun`, `stopReason`, `wallSeconds`,
+`verifiedRestore`, `reportPath`, `published` and `throughput`. During the run,
+log lines report per generation:
+
+- `generation N self-play: G games, P positions in S s (pos/s, games/h),
+  inference ... pos/s in B batches (mean ...)`
+- `generation N train: steps (samples) in time; loss total=... policy=...
+  value=... value_acc=... lr=...`
+- `generation N eval vs random/champion: score (W/D/L) CI [lo, hi] promoted=True/False`
+- `published manifest (periodic|final|init): generation=... global_step=... replay=...`
+- `restore verification passed`
+
+The full report is written to `<work-dir>/report.json` and uploaded to
+`state/runs/<run_id>_report.json`. Key fields:
+
+| Field | Meaning |
+|---|---|
+| `throughput.selfplay` | games, positions, seconds, positions/s, games/h |
+| `throughput.inference` | positions, batches, inference seconds, positions/s, mean batch size, server cumulative stats |
+| `throughput.training` | steps, samples, seconds, samples/s |
+| `throughput.loss.first` / `.last` | mean total/policy/value loss and value accuracy of the first and last non-empty generation (use to confirm loss decreases) |
+| `generations` | per-generation self-play/train/eval detail and timing |
+| `evalHistory` | score, 95% CI, logistic Elo diff, details path, promotion flags |
+| `publishHistory` | every publish reason, generation, global step, elapsed time |
+| `gpuUtilization` | sampled `nvidia-smi` utilization on the inference GPU (if available) |
+| `devices` | CUDA availability/names and resolved trainer/inference devices |
+| `published`, `verifiedRestore` | final manifest pointer and restore-verification result |
+| `wallSeconds`, `stopReason`, `session`, `globalStep` | session accounting |
+
+The Phase 2 exit criteria to read off the first smoke run:
+
+1. `stopReason` is `max_generations` or `time_budget`, and `verifiedRestore`
+   is `true`; a second session restores with `session: 2` and generation /
+   `globalStep` continuing from the first.
+2. Loss decreases visibly across generations (compare
+   `throughput.loss.first` and `.last`, and the per-generation logs).
+3. The Mini model with search clearly beats random and, over sessions, beats
+   the previous champion enough to be promoted (`evalHistory` entries with
+   `promoted: true`, scores and CIs); record the first throughput numbers
+   (inference positions/s, games/h, training samples/s, GPU utilization) and
+   use them to re-forecast Phase 3.
+
+## 4. Remote state layout (HF repo)
+
+```
+state/latest/manifest.json                    latest published manifest (commit point)
+state/checkpoints/gen_000000_init.pt          initial checkpoint (fresh state)
+state/checkpoints/gen_<G>_step_<S>.pt         latest checkpoint after generation G
+state/replay/shard_<G>_<w>_<g>.cgr (+ .json)  replay shards in the current window
+state/eval/<run>_gen<G>_vs_<kind>.json(.jsonl) eval summaries and per-game details
+state/runs/<run_id>.jsonl                     append-only per-generation metrics
+state/runs/<run_id>_report.json               final session report
+```
+
+The manifest (`format: chessgo-state-v1`) contains the generation, global
+step, session number, run ID, config name/hash, checkpoint and champion
+pointers, the list of replay shard entries (path, records, crc32, generation,
+worker/game IDs, seed, result, reason, adjudicated, plies) and the latest
+train/eval summaries. Local runs use the same layout under `state.local_dir`.
+
+## 5. Manual diagnostics on Kaggle
+
+If the orchestrator fails, test pieces in isolation from the repo root:
+
+```sh
+# 1. Serve a checkpoint from local state (or one downloaded from HF) on port 5000
+python python/scripts/serve_model.py \
+  --model 0=/kaggle/working/chessgo/checkpoints/<checkpoint>.pt \
+  --port 5000 --device cuda:1
+
+# 2. In another cell/process, one small self-play game against it
+./build/chessgo-selfplay --evaluator neural --host 127.0.0.1 --port 5000 \
+  --model-id 0 --games 1 --visits 16 --batch 8 --max-plies 80 \
+  --output-dir /kaggle/working/selfplay_debug
+
+# 3. A tiny match: neural candidate vs random
+./build/chessgo-match --candidate neural --opponent random \
+  --candidate-host 127.0.0.1 --candidate-port 5000 --candidate-model-id 0 \
+  --games 4 --visits 16 --batch 8 --opening-plies 4 --max-plies 120 \
+  --details-out /kaggle/working/match_debug.jsonl
+```
+
+Both binaries print a single JSON summary line on stdout and exit non-zero with
+a message on stderr on errors. `chessgo-selfplay --help` and
+`chessgo-match --help` list all flags. Remember that `--evaluator
+uniform|material` and `--candidate/--opponent uniform|material` are development
+baselines only and must never be used to generate training data.
+
+## 6. Next-session checklist
+
+- Reuse the same `--hf-repo` and config (model config must match the saved
+  checkpoint; do not change `model.*` mid-run).
+- Re-run cells 1–4 from a fresh clone or after `git pull`; state is restored
+  from HF, not from the previous Kaggle kernel.
+- Watch the first `restored state: ... session=N generation=G global_step=S
+  replay_positions=... shards=...` log line to confirm continuity.
+- After the session, download `report.json` (or read it from the HF repo) and
+  record throughput and evaluation numbers before deciding on Phase 3 scale-up.

@@ -6,6 +6,8 @@
 
 namespace chessgo {
 
+class PositionHistory;
+
 // Result of evaluating a position for the side to move.
 struct Evaluation {
     // Expected outcome for the side to move in [-1, 1]: +1 win, 0 draw, -1 loss.
@@ -15,6 +17,14 @@ struct Evaluation {
     std::vector<float> policy;
 };
 
+// One position in a batched evaluation request. The history is optional; when
+// absent the evaluator encodes only the current board.
+struct EvaluationRequest {
+    const Board* board = nullptr;
+    const std::vector<Move>* legal = nullptr;
+    const PositionHistory* history = nullptr;
+};
+
 // Interface between MCTS and whatever provides priors/values. Phase 1 ships two
 // tiny placeholders (UniformEvaluator, MaterialEvaluator). Phase 2 adds the
 // batched neural evaluator; MCTS itself never knows the difference.
@@ -22,6 +32,26 @@ class Evaluator {
    public:
     virtual ~Evaluator() = default;
     virtual Evaluation evaluate(const Board& board, const std::vector<Move>& legal) const = 0;
+};
+
+// Batched interface used by self-play and the neural inference client. The
+// result order matches the request order. MCTS uses this for virtual-loss leaf
+// collection so one GPU call can serve several leaves.
+class BatchedEvaluator {
+   public:
+    virtual ~BatchedEvaluator() = default;
+    virtual std::vector<Evaluation> evaluateBatch(const std::vector<EvaluationRequest>& requests) const = 0;
+};
+
+// Adapts a single-position Evaluator to the batched interface (tests, UCI and
+// the material placeholder).
+class SingleEvaluatorAdapter final : public BatchedEvaluator {
+   public:
+    explicit SingleEvaluatorAdapter(const Evaluator& evaluator) : evaluator_(evaluator) {}
+    std::vector<Evaluation> evaluateBatch(const std::vector<EvaluationRequest>& requests) const override;
+
+   private:
+    const Evaluator& evaluator_;
 };
 
 // Zero value, uniform policy over all legal moves. Used by search unit tests and

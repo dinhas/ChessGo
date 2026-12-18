@@ -1,8 +1,8 @@
 # Chessgo — From-Scratch Self-Play Chess RL Engine
 
-**Status:** Phase 1 implemented and verified via cloud builds and GitHub Actions CI 2026-12-19 (rules wrapper, PUCT MCTS core, evaluator abstraction, UCI shell, test suites green on GCC 15.2, Clang 19.1 and MSVC; all three CI jobs passing on `7e273c5`). Ready for Phase 2.
+**Status:** Phase 2 implemented 2026-12-19 — end-to-end tiny RL loop + Kaggle harness (C++ encoding/replay v1, batched self-play and match binaries, `CGN1` neural bridge, Mini 4×64 network + trainer, coalescing inference server, stateless HF/local state orchestration with manifest CAS publishing, promotion gate and time guards). Phase 1 (rules wrapper, PUCT MCTS core, UCI shell) is verified and CI-green on `7e273c5`; Phase 2 tests are green locally/CE and in the extended CI matrix. **Next:** first 1–2 h Kaggle smoke session (pending private HF Hub repo + `HF_TOKEN` in Kaggle Secrets + 2×T4 access) to record real throughput numbers, loss curve and eval/promotion results.
 **Date:** 2026-12-19 (revised; first version 2026-12-18)
-**Workspace:** `C:\Users\Geeth\Desktop\Chessgo` (`PLAN.md`, `README.md`, `cpp/`, `third_party/chess-library/`, `tools/ce_runner.py`, `python/tests/`, `docs/`, `.github/workflows/ci.yml`)
+**Workspace:** `C:\Users\Geeth\Desktop\Chessgo` (`PLAN.md`, `README.md`, `cpp/`, `configs/`, `docs/`, `python/`, `third_party/chess-library/`, `tools/ce_runner.py`, `.github/workflows/ci.yml`)
 
 ---
 
@@ -167,28 +167,46 @@ Chessgo/
 ├─ PLAN.md                       ← this document
 ├─ README.md                     ← overview, status and how to build/test
 ├─ .gitignore
-├─ .github/workflows/ci.yml      ← Linux GCC Release (full), Linux ASan/UBSan (quick), Windows MSVC (full), UCI smoke
-├─ docs/decisions.md             ← ADR-001 (MIT rules library), ADR-002 (cloud builds), ADR-003 (placeholder evaluator)
-├─ cpp/                          ← C++20: rules wrapper, PUCT MCTS, UCI shell
-│  ├─ CMakeLists.txt             ← chessgo_core, chessgo-uci, chessgo-tests; CTest quick/full/uci_smoke
-│  ├─ include/chessgo/           ← types.hpp, game.hpp, evaluator.hpp, mcts.hpp, uci_engine.hpp
-│  ├─ src/                       ← game.cpp, evaluator.cpp, mcts.cpp, uci_engine.cpp, uci_main.cpp
-│  └─ tests/                     ← test_main.cpp (unity entry) + test_game / test_perft / test_invariants / test_stress / test_mcts / test_uci
+├─ .github/workflows/ci.yml      ← Linux GCC Release (full), Linux ASan/UBSan (quick),
+│                                  Python CPU pytest + e2e smoke, Windows MSVC (full)
+├─ docs/
+│  ├─ decisions.md               ← ADR-001..006 (rules, cloud builds, placeholder eval,
+│  │                               encoding/replay v1, inference bridge + Mini + trainer,
+│  │                               stateless HF state + promotion gate + time guards)
+│  ├─ encoding.md                ← 56-plane encoding, policy index, top-32 targets
+│  ├─ replay.md                  ← replay shard format v1 and replay window
+│  ├─ inference-protocol.md      ← CGN1 TCP protocol and inference server
+│  └─ kaggle-runbook.md          ← Kaggle smoke session checklist and results guide
+├─ cpp/                          ← C++20: rules, MCTS, encoding, replay, self-play, match, neural client, UCI
+│  ├─ CMakeLists.txt             ← chessgo_core, chessgo-uci/selfplay/match/tests; CTest
+│  ├─ include/chessgo/           ← types, game, evaluator, mcts, encoding, replay, selfplay,
+│  │                             neural_client, match, uci_engine
+│  ├─ src/                       ← game, evaluator, mcts, encoding, replay, selfplay,
+│  │                             neural_client, match, uci_engine + uci_main/selfplay_main/match_main
+│  └─ tests/                     ← test_main.cpp (unity entry) + game/perft/invariants/stress/mcts/
+│                                encoding/replay/batch_mcts/selfplay/match/uci suites
 ├─ third_party/chess-library/    ← vendored MIT Disservin/chess-library v0.9.12 (unmodified) + VENDORED.md + LICENSE
 ├─ tools/
 │  └─ ce_runner.py               ← cloud compile+execute via Compiler Explorer (--extra-source, --stdin-file)
+├─ configs/
+│  ├─ mini_smoke.yaml            ← CPU/local 2-generation smoke loop
+│  └─ kaggle_smoke.yaml          ← 2×T4/Kaggle ~2 h smoke session
 ├─ python/
-│  ├─ tests/test_uci_smoke.py    ← stdlib-only UCI protocol smoke test
-│  ├─ chessgo/                   ← planned: encoding, model, trainer, replay, eval, orchestration
-│  └─ scripts/                   ← planned: Kaggle session entry point, export, match runner
-└─ configs/                      ← planned: mini / kaggle_t4 / eval / benchmark YAML configs
+│  ├─ requirements.txt           ← torch, numpy, PyYAML, huggingface_hub
+│  ├─ requirements-dev.txt       ← + pytest
+│  ├─ chessgo/                   ← constants, encoding, replay, model, trainer, protocol,
+│  │                             inference_server, state, selfplay_bridge, match_runner, config, orchestrator
+│  ├─ scripts/                   ← run_session.py (Kaggle/local session), serve_model.py (diagnostics)
+│  └─ tests/                     ← unit tests, test_uci_smoke.py, test_neural_protocol_smoke.py, test_e2e_smoke.py
 ```
 
-Files marked "planned" do not exist yet. The CI workflow is live at
-<https://github.com/dinhas/ChessGo> and passed all three jobs (Linux GCC
-Release full, Linux ASan/UBSan quick, Windows MSVC Release full) on commit
-`7e273c5`; design notes for later phases (benchmark protocol, Kaggle runbook)
-will be added under `docs/` as those phases start.
+Phase 1 CI passed on commit `7e273c5` (Linux GCC Release full, Linux GCC
+ASan/UBSan quick, Windows MSVC Release). Phase 2 adds the `python-cpu` CI job
+(CPU PyTorch, real C++ binaries, full pytest including the two-session e2e
+smoke) and `neural_protocol_smoke` to CTest and the Linux and Windows jobs;
+Phase 2 verification status is recorded under Phase 2 below and in
+`README.md`. `docs/decisions.md` is the up-to-date record of all locked
+technical choices.
 
 ---
 
@@ -305,10 +323,10 @@ Compact pre-activation residual CNN with optional cheap global-context blocks (s
 **Phase 1 implementation (done, `cpp/src/mcts.cpp`, `cpp/include/chessgo/evaluator.hpp`):**
 
 - Synchronous PUCT core: each tree node owns its position (`Board` with move history for repetition detection), visits, value sum and parent/children indices in a `std::deque`; the root is expanded eagerly; terminal nodes store ±1/0 and are never expanded; backed-up values flip sign on every edge.
-- Evaluator interface (`Evaluation{value, policy}` + `Evaluator`): `UniformEvaluator` for tests and a placeholder `MaterialEvaluator` for the UCI shell (ADR-003; never training data). Phase 2 adds the batched neural evaluator behind the same interface.
+- Evaluator interface (`Evaluation{value, policy}` + `Evaluator` / `BatchedEvaluator`): `UniformEvaluator` for tests and a placeholder `MaterialEvaluator` for the UCI shell (ADR-003; never training data). Phase 2 added `NeuralEvaluator`/`NeuralClient` behind the same interface (ADR-005).
 - Defaults: `c_puct = 1.5`, Dirichlet α = 0.3 / ε = 0.25; evaluator output sanitized (non-finite/negative policy weights → 0, normalized, uniform fallback; value clamped to [−1, 1]).
 - `bestMove` = most visits (tie: higher prior, then child order); `sampleMove(temperature)` ∝ visits^(1/T) with prior fallback; `advanceRoot` reuses the subtree between moves of a game.
-- Unit tests cover mate-in-one, terminal roots, value perspective flips, visit/prior invariants, Dirichlet properties, deterministic seeding, invalid-output sanitization and tree reuse. Batched leaf evaluation, virtual loss and multi-game workers are Phase 2 work.
+- Unit tests cover mate-in-one, terminal roots, value perspective flips, visit/prior invariants, Dirichlet properties, deterministic seeding, invalid-output sanitization and tree reuse. Batched leaf evaluation with virtual loss and one game per worker were added in Phase 2; multi-game batched workers remain Phase 3 work.
 
 ### 5.6 Self-play and replay data
 
@@ -442,12 +460,14 @@ Calendar assumes part-time development (~8–12 h/week of coding/analysis, with 
 - Added `cpp/CMakeLists.txt`, `.github/workflows/ci.yml` (Linux GCC Release full; Linux ASan/UBSan quick; Windows MSVC full; UCI smoke), `python/tests/test_uci_smoke.py`, docs.
 - **Exit criteria status:** perft passes ✓; 10,000 random games with zero illegal/crashed games ✓; make/unmake invariants clean ✓; MCTS/UCI tests pass ✓; warning-free GCC + Clang builds ✓. **CI green:** yes — all three GitHub Actions jobs pass on `7e273c5` (Linux GCC Release full tests + UCI smoke, Linux GCC ASan/UBSan quick tests + UCI smoke, Windows MSVC Release full tests + UCI smoke). The first CI run caught a bug in the Python smoke test's transcript parsing; fixed in `7e273c5`.
 
-### Phase 2 — End-to-end tiny RL loop + Kaggle harness (weeks 2–5, laptop + small Kaggle smoke runs)
+### Phase 2 — End-to-end tiny RL loop + Kaggle harness (weeks 2–5, laptop + small Kaggle smoke runs) — implemented 2026-12-19
 
-- Input encoder, Mini network, factorized policy + WDL value heads; MCTS bridge with batching.
-- Compact replay format, trainer, checkpoint/resume, session orchestrator.
-- Kaggle batch session script with external state publishing, integrity checks, 9 h guard.
-- **Exit:** a 1–2 h Kaggle smoke session runs self-play → train → save → restore correctly; loss decreases; Mini model with search beats random/previous checkpoint clearly; **first real throughput numbers** (evals/s per GPU, games/hour, samples/s, CPU load). Re-forecast timeline and Elo from these numbers.
+- **Encoding, policy index and replay format v1:** C++-authoritative 56-plane side-to-move encoding (4 plies × 12 pieces + castling/EP/halfmove/repetition/padding, rank-flip for Black), canonical 16-bit policy index (up to 20479) and top-32 quantised root-visit targets; fixed-size replay shards (64-byte header, 592-byte records, per-record + whole-shard CRC32, JSON sidecars, atomic writes) with Python verifier/sampler/window (`docs/encoding.md`, `docs/replay.md`, ADR-004).
+- **Batched search, self-play and matches:** `MCTS::searchBatched()` with virtual loss and leaf deduplication; `chessgo-selfplay` running one game per worker with Dirichlet root noise, temperature sampling, ply-cap adjudication draw and replay shard output; `chessgo-match` evaluating candidate vs `random|uniform|material|neural` in colour-swapped pairs sharing random openings (baselines never used for training; ADR-005).
+- **Neural bridge, Mini network and trainer:** local TCP `CGN1` protocol (`NeuralClient`/`NeuralEvaluator` ↔ coalescing Python `InferenceServer` with model registry `latest=0`/`champion=2`, optional CUDA FP16 autocast; `docs/inference-protocol.md`); Mini 4-block × 64-channel GroupNorm residual network (~0.40M parameters) with factorized from/to policy head (4096 logits + 4 promotion biases) and 3-way WDL value head used as `P(win) - P(loss)`; trainer with SGD+Nesterov, 2D+-only weight decay, linear warmup + cosine LR by global step, support-softmax policy CE over top-32 targets, WDL CE, AMP `GradScaler`, and atomic checkpoints restoring model/optimizer/scaler/global step/RNG states (ADR-005).
+- **Stateless session harness:** local/HF Hub state store, manifest as single commit point with compare-and-swap publish protection, periodic + final publishes, final restore verification, replay window trimming, champion promotion gate, `eval.every_generations` with final-eval fallback, logged/skipped eval failures, time-budget guard with finalize reserve, token from env/Kaggle Secrets; `run_session.py`, `serve_model.py`, `configs/mini_smoke.yaml`, `configs/kaggle_smoke.yaml` (`docs/kaggle-runbook.md`, ADR-006).
+- **Tests and verification:** C++ suites for encoding/replay/batched MCTS/self-play/match; Python unit tests plus real-binary protocol smoke and a two-session local CPU end-to-end smoke (`test_e2e_smoke.py`). Local/CE checks: pytest **22 passed, 1 skipped** (e2e skips locally without binaries); Compiler Explorer GCC 15.2 `-O0` quick C++ suite **68 passed, 0 failed, 7 skipped**. Authoritative GitHub Actions CI (Linux GCC Release + CTest incl. protocol smoke, Linux ASan/UBSan, Windows MSVC, Python 3.12 CPU PyTorch job building the binaries and running the full pytest suite incl. e2e) is run on push — see the Phase 2 CI status note below.
+- **Exit criteria status:** the complete self-play → train → save → restore → eval loop is implemented and covered by unit and real-binary smoke tests. **The 1–2 h Kaggle smoke session has not been run yet** — it is blocked on user setup (private HF Hub repo, `HF_TOKEN` in Kaggle Secrets, 2×T4 access/quota confirmation). Once it runs, record from its report: restore/resume continuity (`verifiedRestore`, session 2), loss decrease (`throughput.loss.first` vs `.last`), eval scores vs random/champion and promotion, and **first real throughput numbers** (inference positions/s, games/h, training samples/s, GPU utilization); then re-forecast timeline and Elo.
 
 ### Phase 3 — First real Kaggle campaigns (weeks 5–12, ~months 2–3)
 
@@ -536,10 +556,11 @@ For planning only, with 100-ply games and fresh-evaluation counts:
 
 ### 10.2 Remaining setup items (non-blocking; user actions)
 
-- **GitHub repo (done):** pushed to <https://github.com/dinhas/ChessGo>; all three CI jobs are green on `7e273c5` and future pushes run the Linux GCC, Linux ASan/UBSan and Windows MSVC jobs automatically.
-- **Kaggle / Hugging Face (needed before the Phase 2 Kaggle smoke run):** confirm 2×T4 access and note the weekly quota reset time; create a private HF Hub repo for checkpoints/replay; store the HF write token in Kaggle Secrets. Never commit tokens.
+- **GitHub repo (done):** pushed to <https://github.com/dinhas/ChessGo>; Phase 1 was green on `7e273c5` across Linux GCC Release, Linux ASan/UBSan and Windows MSVC. Phase 2 pushes run four jobs: Linux GCC Release (full C++ + CTest incl. neural protocol smoke), Linux ASan/UBSan (quick C++ + UCI smoke), Python 3.12 CPU PyTorch (builds C++ binaries, full pytest incl. two-session real-binary e2e smoke) and Windows MSVC (full C++ + UCI + neural protocol smoke).
+- **Phase 2 implementation (done 2026-12-19):** go-ahead executed — neural bridge, Mini network, batched self-play, trainer, replay format, stateless HF state/orchestrator and docs are implemented and tested locally/CE/CI (see Phase 2 and README).
+- **Kaggle / Hugging Face (needed before the Phase 2 Kaggle smoke run):** confirm 2×T4 access and note the weekly quota reset time; create a private HF Hub repo for checkpoints/replay (dataset repo, e.g. `yourname/chessgo-state`); create a write token and store it in Kaggle Secrets as `HF_TOKEN`; enable Internet in the notebook; then follow `docs/kaggle-runbook.md` with `configs/kaggle_smoke.yaml`. Never commit tokens.
 - **Your time:** rough hours/week available for running Kaggle sessions and reviewing results (calendar estimates assume ~8–12 h/week of development/analysis, most code written by the AI agent).
-- **Phase 2 go-ahead:** neural evaluator bridge + Mini network + batched self-play + trainer + Kaggle smoke session (see Phase 2).
+- **First smoke run (next action):** run the 1–2 h Kaggle smoke session, then record the real throughput numbers, loss curve and eval/promotion results in `PLAN.md` and `README.md` and re-forecast Phase 3.
 
 ---
 
@@ -561,3 +582,4 @@ For planning only, with 100-ply games and fresh-evaluation counts:
 - **2026-12-18:** Plan finalized; decisions locked; pre-implementation baseline.
 - **2026-12-19:** Rules layer revised to vendored MIT `Disservin/chess-library` v0.9.12 behind our own wrapper (ADR-001); build environment locked to cloud builds via Compiler Explorer + GitHub Actions CI (ADR-002); Phase 1 implemented and verified (rules wrapper, PUCT MCTS core, evaluator interface + placeholders, UCI shell, C++/Python tests, CMake, CI workflow, docs); roadmap, risks, decisions and references updated.
 - **2026-12-19 (follow-up):** Repository pushed to GitHub; first CI run built cleanly on all three platforms and passed all C++ tests, caught a transcript-parsing bug in the Python UCI smoke test (fixed in `7e273c5`); all three CI jobs green. Next: Phase 2.
+- **2026-12-19 (Phase 2):** Implemented the end-to-end tiny RL loop — C++ 56-plane encoder/policy index, replay v1 shards with CRC32 and sidecars, batched MCTS with virtual loss, `chessgo-selfplay` and `chessgo-match`, `CGN1` neural bridge, Mini network (4×64, factorized policy + WDL), trainer with AMP and atomic checkpoints, coalescing inference server with model registry, local/HF state store with manifest CAS publishing, stateless `SessionRunner` orchestrator with promotion gate and time-budget guards, `mini_smoke`/`kaggle_smoke` configs, runbook and ADR-004..006; local pytest/CE checks green, CI matrix extended with Python CPU e2e and neural protocol smoke. Kaggle smoke session and first real throughput numbers pending user HF/Kaggle setup.

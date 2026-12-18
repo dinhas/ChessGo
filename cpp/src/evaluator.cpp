@@ -2,8 +2,23 @@
 
 #include <array>
 #include <cmath>
+#include <stdexcept>
 
 namespace chessgo {
+
+std::vector<Evaluation> SingleEvaluatorAdapter::evaluateBatch(const std::vector<EvaluationRequest>& requests) const {
+    std::vector<Evaluation> results;
+    results.reserve(requests.size());
+    static const std::vector<Move> kEmptyLegal;
+    for (const EvaluationRequest& request : requests) {
+        if (request.board == nullptr) {
+            throw std::invalid_argument("EvaluationRequest has no board");
+        }
+        const std::vector<Move>& legal = request.legal != nullptr ? *request.legal : kEmptyLegal;
+        results.push_back(evaluator_.evaluate(*request.board, legal));
+    }
+    return results;
+}
 
 int pieceValue(chess::PieceType type) noexcept {
     // Indexed by chess::PieceType::underlying: PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING, NONE.

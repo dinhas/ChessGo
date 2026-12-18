@@ -1,0 +1,72 @@
+# Laptop / CI CPU smoke configuration: 2 tiny generations through the full loop.
+# CPU-only machines run with trainer_device/inference_device auto -> cpu.
+name: mini_smoke
+seed: 1234
+max_generations: 2
+max_minutes: 10.0
+finalize_reserve_seconds: 20.0
+publish_every_generations: 1
+publish_every_minutes: 5.0
+trainer_device: auto
+inference_device: auto
+inference_amp: true
+max_forward_batch: 256
+coalesce_ms: 0.5
+
+state:
+  backend: local
+  local_dir: state/mini_smoke
+  hf_repo: ""
+  hf_repo_type: dataset
+  max_replay_positions: 200000
+  verify_restore: true
+
+model:
+  channels: 64
+  blocks: 4
+  embedding: 16
+  value_channels: 16
+  value_hidden: 64
+  groups: 8
+
+train:
+  batch_size: 128
+  lr_max: 0.05
+  lr_min: 0.005
+  warmup_steps: 20
+  decay_steps: 5000
+  momentum: 0.9
+  weight_decay: 0.0001
+  value_weight: 1.0
+  policy_weight: 1.0
+  grad_clip: 1.0
+  amp: true
+  train_steps_per_generation: 20
+
+selfplay:
+  workers: 1
+  games_per_worker: 1
+  visits: 16
+  batch_size: 8
+  temperature_plies: 8
+  temperature: 1.0
+  c_puct: 1.5
+  dirichlet_alpha: 0.3
+  dirichlet_epsilon: 0.25
+  max_plies: 80
+  timeout_seconds: 300.0
+
+eval:
+  enabled: true
+  every_generations: 1
+  visits: 8
+  batch_size: 8
+  c_puct: 1.5
+  max_plies: 120
+  opening_plies: 4
+  seed: 9001
+  games_vs_random: 6
+  games_vs_champion: 6
+  promote_score: 0.6
+  promote_min_games: 4
+  timeout_seconds: 300.0

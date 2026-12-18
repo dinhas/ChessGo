@@ -25,8 +25,39 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Run CTest suite (quick + heavy perft/stress + UCI smoke)
+      - name: Run CTest suite (quick + heavy perft/stress + UCI smoke + neural protocol smoke)
         run: ctest --test-dir build --output-on-failure
+
+  python-cpu:
+    name: Python 3.12 + CPU PyTorch tests and end-to-end smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r python/requirements-dev.txt
+
+      - name: Configure
+        run: cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release -DCHESSGO_WERROR=ON
+
+      - name: Build C++ binaries
+        run: cmake --build build --parallel
+
+      - name: Python unit tests and real C++/Python end-to-end smoke
+        env:
+          CHESSGO_SELFPLAY: build/chessgo-selfplay
+          CHESSGO_MATCH: build/chessgo-match
+        run: python -m pytest python/tests -q
+
+      - name: Stdlib neural protocol smoke (normally also covered by CTest)
+        run: python python/tests/test_neural_protocol_smoke.py --selfplay build/chessgo-selfplay --match build/chessgo-match
 
   linux-sanitizers:
     name: Linux GCC (Debug, ASan+UBSan, quick tests)
@@ -77,3 +108,6 @@ jobs:
 
       - name: UCI smoke test
         run: python python/tests/test_uci_smoke.py build/Release/chessgo-uci.exe
+
+      - name: Neural protocol smoke test (stdlib Python, real C++ binaries)
+        run: python python/tests/test_neural_protocol_smoke.py --selfplay build/Release/chessgo-selfplay.exe --match build/Release/chessgo-match.exe

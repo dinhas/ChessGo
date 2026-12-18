@@ -7,7 +7,12 @@
 
 #include "../src/game.cpp"
 #include "../src/evaluator.cpp"
+#include "../src/encoding.cpp"
 #include "../src/mcts.cpp"
+#include "../src/replay.cpp"
+#include "../src/selfplay.cpp"
+#include "../src/neural_client.cpp"
+#include "../src/match.cpp"
 #include "../src/uci_engine.cpp"
 
 #include "test_framework.hpp"
@@ -16,6 +21,11 @@
 #include "test_invariants.cpp"
 #include "test_stress.cpp"
 #include "test_mcts.cpp"
+#include "test_encoding.cpp"
+#include "test_replay.cpp"
+#include "test_batch_mcts.cpp"
+#include "test_selfplay.cpp"
+#include "test_match.cpp"
 #include "test_uci.cpp"
 
 int main(int argc, char** argv) {

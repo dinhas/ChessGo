@@ -4,15 +4,44 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 namespace chessgo {
 
-MCTS::MCTS(const Evaluator& evaluator, MctsConfig config) : evaluator_(&evaluator), config_(config) {}
+namespace {
+
+float sanitizedValue(float value) {
+    if (!std::isfinite(value)) {
+        return 0.0f;
+    }
+    return std::clamp(value, -1.0f, 1.0f);
+}
+
+}  // namespace
+
+MCTS::MCTS(const Evaluator& evaluator, MctsConfig config)
+    : adapter_(std::in_place, evaluator), config_(config) {
+    evaluator_ = &*adapter_;
+}
+
+MCTS::MCTS(const BatchedEvaluator& evaluator, MctsConfig config)
+    : evaluator_(&evaluator), config_(config) {}
 
 void MCTS::reset(const Board& board) {
+    PositionHistory history;
+    history.push(board);
+    reset(board, history);
+}
+
+void MCTS::reset(const Board& board, const PositionHistory& history) {
     tree_.clear();
     Node root;
     root.board = board;
+    root.history = history;
+    if (root.history.size() == 0) {
+        root.history.push(board);
+    }
     root.parent = -1;
     tree_.push_back(std::move(root));
     root_ = 0;
@@ -47,16 +76,19 @@ double MCTS::rootValue() const {
 
 int MCTS::selectChild(int parent) const {
     const Node& p = tree_[parent];
-    const float sqrtN = std::sqrt(static_cast<float>(p.visits) + 1.0f);
+    const int parentVisits = p.visits + p.virtualLoss;
+    const float sqrtN = std::sqrt(static_cast<float>(parentVisits) + 1.0f);
 
     int best = -1;
     double bestScore = -std::numeric_limits<double>::infinity();
     for (const int childIndex : p.children) {
         const Node& c = tree_[childIndex];
         // c.meanValue() is from the child's side to move; negate for the parent's view.
-        const double q = -c.meanValue();
+        // Virtual loss makes an in-flight child temporarily less attractive.
+        const double q = -c.meanValue() - static_cast<double>(c.virtualLoss);
+        const int childVisits = c.visits + c.virtualLoss;
         const double u = static_cast<double>(config_.cPuct) * static_cast<double>(c.prior) * sqrtN /
-                         (1.0 + static_cast<double>(c.visits));
+                         (1.0 + static_cast<double>(childVisits));
         const double score = q + u;
         if (score > bestScore) {
             bestScore = score;
@@ -78,7 +110,22 @@ float MCTS::expand(int index) {
         return node.terminalValue;
     }
 
-    const Evaluation evaluation = evaluator_->evaluate(node.board, legal);
+    EvaluationRequest request;
+    request.board = &node.board;
+    request.legal = &legal;
+    request.history = &node.history;
+    std::vector<EvaluationRequest> requests{request};
+    std::vector<Evaluation> evaluations = evaluator_->evaluateBatch(requests);
+    if (evaluations.size() != 1) {
+        throw std::runtime_error("batched evaluator returned the wrong number of evaluations");
+    }
+
+    expandNode(index, evaluations[0], legal);
+    return sanitizedValue(evaluations[0].value);
+}
+
+void MCTS::expandNode(int index, const Evaluation& evaluation, const std::vector<Move>& legal) {
+    Node& node = tree_[index];
     const std::size_t moveCount = legal.size();
 
     // Sanitize and normalize the policy into priors over legal moves.
@@ -92,6 +139,10 @@ float MCTS::expand(int index) {
         priors[i] = p;
         sum += static_cast<double>(p);
     }
+    if (moveCount == 0) {
+        node.expanded = true;
+        return;
+    }
     if (!(sum > 0.0)) {
         const float uniform = 1.0f / static_cast<float>(moveCount);
         std::fill(priors.begin(), priors.end(), uniform);
@@ -101,69 +152,168 @@ float MCTS::expand(int index) {
         }
     }
 
-    float value = evaluation.value;
-    if (!std::isfinite(value)) {
-        value = 0.0f;
-    }
-    value = std::clamp(value, -1.0f, 1.0f);
-
     node.expanded = true;
 
     // Materialize one child per legal move. Each child owns a copy of the board
-    // (including its move history for repetition detection) with its move applied.
+    // (including its move history for repetition detection) and a compact
+    // position history for the neural encoder.
     for (std::size_t i = 0; i < moveCount; ++i) {
         Node child;
         child.board = node.board;
         child.board.makeMove<true>(legal[i]);
+        child.history = node.history;
+        child.history.push(child.board);
         child.move = legal[i];
         child.parent = index;
         child.prior = priors[i];
         tree_.push_back(std::move(child));
         const int childIndex = static_cast<int>(tree_.size()) - 1;
-        // Deque references stay valid on push_back, but re-index to stay obviously safe.
         tree_[index].children.push_back(childIndex);
     }
-
-    return value;
 }
 
 void MCTS::simulate() {
-    if (root_ < 0) {
+    simulateBatch(1);
+}
+
+void MCTS::simulateBatch(int batchSize) {
+    if (root_ < 0 || batchSize <= 0 || tree_[root_].terminal) {
         return;
     }
-    int nodeIndex = root_;
-    if (tree_[nodeIndex].terminal) {
+
+    struct Leaf {
+        int node = -1;
+        std::vector<int> path;
+        bool terminal = false;
+        float terminalValue = 0.0f;
+        std::vector<Move> legal;
+    };
+
+    std::vector<Leaf> leaves;
+    leaves.reserve(static_cast<std::size_t>(batchSize));
+
+    for (int i = 0; i < batchSize; ++i) {
+        int node = root_;
+        std::vector<int> path;
+        path.push_back(root_);
+
+        while (tree_[node].expanded && !tree_[node].terminal) {
+            const int child = selectChild(node);
+            if (child < 0) {
+                break;
+            }
+            node = child;
+            path.push_back(node);
+        }
+
+        Leaf leaf;
+        leaf.node = node;
+        leaf.path = std::move(path);
+
+        if (tree_[node].terminal) {
+            leaf.terminal = true;
+            leaf.terminalValue = tree_[node].terminalValue;
+        } else {
+            leaf.legal = legalMoves(tree_[node].board);
+            const TerminalStatus status = terminalStatus(tree_[node].board, leaf.legal);
+            if (status.isTerminal) {
+                tree_[node].terminal = true;
+                tree_[node].terminalValue = static_cast<float>(status.resultForSideToMove);
+                leaf.terminal = true;
+                leaf.terminalValue = tree_[node].terminalValue;
+            }
+        }
+
+        // Virtual loss on every node on the path except the root.
+        for (std::size_t p = 1; p < leaf.path.size(); ++p) {
+            ++tree_[leaf.path[p]].virtualLoss;
+        }
+        leaves.push_back(std::move(leaf));
+    }
+
+    if (leaves.empty()) {
         return;
     }
 
-    // Descend through expanded, non-terminal nodes until reaching an unexpanded
-    // leaf (or a previously discovered terminal node).
-    while (tree_[nodeIndex].expanded && !tree_[nodeIndex].terminal) {
-        nodeIndex = selectChild(nodeIndex);
+    // Evaluate each distinct unexpanded leaf once, even if several paths hit it.
+    std::unordered_map<int, std::size_t> nodeToEvaluation;
+    std::vector<int> evaluationNodes;
+    std::vector<std::vector<Move>> evaluationLegal;
+    std::vector<EvaluationRequest> requests;
+    nodeToEvaluation.reserve(leaves.size());
+    evaluationNodes.reserve(leaves.size());
+    evaluationLegal.reserve(leaves.size());
+    requests.reserve(leaves.size());
+
+    for (const Leaf& leaf : leaves) {
+        if (leaf.terminal || nodeToEvaluation.find(leaf.node) != nodeToEvaluation.end()) {
+            continue;
+        }
+        const std::size_t index = evaluationNodes.size();
+        nodeToEvaluation.emplace(leaf.node, index);
+        evaluationNodes.push_back(leaf.node);
+        evaluationLegal.push_back(leaf.legal);
+        EvaluationRequest request;
+        request.board = &tree_[leaf.node].board;
+        request.legal = &evaluationLegal.back();
+        request.history = &tree_[leaf.node].history;
+        requests.push_back(request);
     }
 
-    float value = 0.0f;  // from the leaf's side-to-move perspective
-    if (tree_[nodeIndex].terminal) {
-        value = tree_[nodeIndex].terminalValue;
-    } else {
-        value = expand(nodeIndex);
+    std::vector<Evaluation> evaluations;
+    if (!requests.empty()) {
+        evaluations = evaluator_->evaluateBatch(requests);
+        if (evaluations.size() != requests.size()) {
+            throw std::runtime_error("batched evaluator returned the wrong number of evaluations");
+        }
     }
 
-    // Back up to the root, flipping perspective at every edge.
-    int current = nodeIndex;
-    float backedUp = value;
-    while (current != -1) {
-        Node& node = tree_[current];
-        node.visits += 1;
-        node.valueSum += static_cast<double>(backedUp);
-        backedUp = -backedUp;
-        current = node.parent;
+    for (std::size_t i = 0; i < evaluationNodes.size(); ++i) {
+        expandNode(evaluationNodes[i], evaluations[i], evaluationLegal[i]);
+    }
+
+    for (const Leaf& leaf : leaves) {
+        float value = 0.0f;
+        if (leaf.terminal) {
+            value = leaf.terminalValue;
+        } else {
+            const auto it = nodeToEvaluation.find(leaf.node);
+            if (it == nodeToEvaluation.end()) {
+                continue;
+            }
+            value = sanitizedValue(evaluations[it->second].value);
+        }
+
+        int current = leaf.node;
+        float backedUp = value;
+        while (current != -1) {
+            Node& node = tree_[current];
+            if (current != root_ && node.virtualLoss > 0) {
+                --node.virtualLoss;
+            }
+            node.visits += 1;
+            node.valueSum += static_cast<double>(backedUp);
+            backedUp = -backedUp;
+            current = node.parent;
+        }
     }
 }
 
 void MCTS::search(int simulations) {
     for (int i = 0; i < simulations; ++i) {
         simulate();
+    }
+}
+
+void MCTS::searchBatched(int simulations, int batchSize) {
+    if (batchSize <= 0) {
+        batchSize = 1;
+    }
+    int done = 0;
+    while (done < simulations) {
+        const int batch = std::min(batchSize, simulations - done);
+        simulateBatch(batch);
+        done += batch;
     }
 }
 

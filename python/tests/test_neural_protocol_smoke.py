@@ -31,6 +31,13 @@ ENCODED_BYTES = 448
 MAX_BATCH = 256
 MAX_LEGAL = 256
 REPLAY_MAGIC = 0x31524743
+REPLAY_VERSION = 2
+REPLAY_HEADER_SIZE = 64
+REPLAY_RECORD_SIZE = 1108
+REPLAY_LEGAL_OFFSET = 592
+REPLAY_TOPK = 32
+INVALID_POLICY_INDEX = 0xFFFF
+MAX_POLICY_INDEX = 20479
 REPLAY_HEADER = struct.Struct("<IHHHHIIIIQI")
 assert REPLAY_HEADER.size == 40
 
@@ -175,23 +182,37 @@ class MockInferenceServer:
 
 def verify_replay_shard(shard_path: Path, sidecar: dict, *, generation: int, worker: int) -> int:
     data = shard_path.read_bytes()
-    assert len(data) >= 64
+    assert len(data) >= REPLAY_HEADER_SIZE
     unpacked = REPLAY_HEADER.unpack_from(data, 0)
-    magic, version, header_size, record_size, _flags, count, gen, worker_id, game_id, seed, crc = unpacked
-    assert magic == REPLAY_MAGIC and version == 1
-    assert header_size == 64 and record_size == 592
+    magic, version, header_size, record_size, flags, count, gen, worker_id, game_id, seed, crc = unpacked
+    assert magic == REPLAY_MAGIC and version == REPLAY_VERSION
+    assert header_size == REPLAY_HEADER_SIZE and record_size == REPLAY_RECORD_SIZE
+    assert flags == 0 and data[40:REPLAY_HEADER_SIZE] == b"\x00" * 24
     assert gen == generation and worker_id == worker
     assert seed == sidecar["seed"]
     assert count == sidecar["records"] == sidecar["plies"]
     assert game_id == sidecar["game"]
-    payload = data[64:]
-    assert len(payload) == count * 592
+    payload = data[REPLAY_HEADER_SIZE:]
+    assert len(payload) == count * REPLAY_RECORD_SIZE
     assert (zlib.crc32(payload) & 0xFFFFFFFF) == crc == sidecar["crc32"]
-    # Every record carries its own CRC32 over the first 588 bytes.
+    # Every record carries its own CRC32 over the first 1104 bytes and v2
+    # legal-move fields at offsets 588..1103.
     for index in range(count):
-        row = payload[index * 592 : (index + 1) * 592]
-        stored = struct.unpack_from("<I", row, 588)[0]
-        assert (zlib.crc32(row[:588]) & 0xFFFFFFFF) == stored, index
+        row = payload[index * REPLAY_RECORD_SIZE : (index + 1) * REPLAY_RECORD_SIZE]
+        stored = struct.unpack_from("<I", row, 1104)[0]
+        assert (zlib.crc32(row[:1104]) & 0xFFFFFFFF) == stored, index
+        legal_count = struct.unpack_from("<H", row, 588)[0]
+        reserved = struct.unpack_from("<H", row, 590)[0]
+        assert reserved == 0, index
+        assert 0 <= legal_count <= MAX_LEGAL, (index, legal_count)
+        legal = struct.unpack_from(f"<{MAX_LEGAL}H", row, REPLAY_LEGAL_OFFSET)
+        active = legal[:legal_count]
+        assert all(0 <= value <= MAX_POLICY_INDEX for value in active), index
+        assert len(set(active)) == legal_count, index
+        assert all(value == INVALID_POLICY_INDEX for value in legal[legal_count:]), index
+        policy_index = struct.unpack_from(f"<{REPLAY_TOPK}H", row, 448)
+        targets = {value for value in policy_index if value != INVALID_POLICY_INDEX}
+        assert targets <= set(active), index
     return count
 
 

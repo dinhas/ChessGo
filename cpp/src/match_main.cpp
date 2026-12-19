@@ -16,7 +16,7 @@ namespace {
 
 void printUsage(std::ostream& out) {
     out << "Usage: chessgo-match [options]\n"
-           "  --games N --visits N --batch N --c-puct F --max-plies N\n"
+           "  --games N --visits N --batch N --c-puct F --fpu-reduction F --fpu-value F --max-plies N\n"
            "  --opening-plies N --seed N --no-swap-colors --details-out FILE\n"
            "  --candidate KIND --opponent KIND     KIND = random|uniform|material|neural\n"
            "  --candidate-visits N --opponent-visits N\n"
@@ -72,8 +72,10 @@ struct CliOptions {
     chessgo::MatchConfig config;
     SideCli candidate;
     SideCli opponent;
-    int batchSize = 8;
+    int batchSize = 4;
     float cPuct = 1.5f;
+    float fpuReduction = 0.15f;
+    float fpuValue = 0.0f;
     std::string detailsOut;
 };
 
@@ -98,6 +100,10 @@ CliOptions parseArgs(int argc, char** argv) {
             options.batchSize = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--c-puct") {
             options.cPuct = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--fpu-reduction") {
+            options.fpuReduction = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--fpu-value") {
+            options.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--max-plies") {
             options.config.maxPlies = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--opening-plies") {
@@ -181,11 +187,13 @@ struct BuiltSide {
     chessgo::MatchSideConfig config;
 };
 
-BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct) {
+BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuReduction, float fpuValue) {
     BuiltSide side;
     side.config.visits = cli.visits;
     side.config.batchSize = batchSize;
     side.config.cPuct = cPuct;
+    side.config.fpuReduction = fpuReduction;
+    side.config.fpuValue = fpuValue;
     if (cli.kind == "random") {
         side.config.kind = chessgo::MatchPlayerKind::Random;
         side.config.evaluator = nullptr;
@@ -218,8 +226,10 @@ BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct) {
 int main(int argc, char** argv) {
     try {
         const CliOptions options = parseArgs(argc, argv);
-        BuiltSide candidate = buildSide(options.candidate, options.batchSize, options.cPuct);
-        BuiltSide opponent = buildSide(options.opponent, options.batchSize, options.cPuct);
+        BuiltSide candidate = buildSide(options.candidate, options.batchSize, options.cPuct, options.fpuReduction,
+                                        options.fpuValue);
+        BuiltSide opponent = buildSide(options.opponent, options.batchSize, options.cPuct, options.fpuReduction,
+                                       options.fpuValue);
 
         std::vector<chessgo::MatchGameResult> results;
         const chessgo::MatchSummary summary =

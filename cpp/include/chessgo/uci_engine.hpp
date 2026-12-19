@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "chessgo/encoding.hpp"
 #include "chessgo/evaluator.hpp"
 #include "chessgo/game.hpp"
 #include "chessgo/mcts.hpp"
@@ -54,6 +55,8 @@ class UciEngine {
     static constexpr const char* kAuthor = "Chessgo";
 
     UciEngine(std::istream& in, std::ostream& out);
+    UciEngine(std::istream& in, std::ostream& out, const BatchedEvaluator& evaluator, MctsConfig mctsConfig = {},
+              int batchSize = 4);
     ~UciEngine();
     UciEngine(const UciEngine&) = delete;
     UciEngine& operator=(const UciEngine&) = delete;
@@ -73,8 +76,11 @@ class UciEngine {
     std::ostream& out_;
     std::mutex outMutex_;
     Game game_;
+    PositionHistory history_;
     MaterialEvaluator evaluator_;
     MCTS mcts_;
+    bool batched_ = false;
+    int batchSize_ = 1;
     std::thread searchThread_;
     std::atomic<bool> stopRequested_{false};
     // True only for "go infinite" (no node/time bound). On EOF a bounded search is

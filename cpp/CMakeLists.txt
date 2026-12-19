@@ -38,6 +38,7 @@ add_library(chessgo_core STATIC
     src/evaluator.cpp
     src/encoding.cpp
     src/replay.cpp
+    src/slimport.cpp
     src/selfplay.cpp
     src/neural_client.cpp
     src/match.cpp
@@ -66,6 +67,10 @@ chessgo_set_warnings(chessgo-selfplay)
 add_executable(chessgo-match src/match_main.cpp)
 target_link_libraries(chessgo-match PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-match)
+
+add_executable(chessgo-slimport src/slimport_main.cpp)
+target_link_libraries(chessgo-slimport PRIVATE chessgo_core)
+chessgo_set_warnings(chessgo-slimport)
 
 # Unity test binary: test_main.cpp includes the production .cpp files and the test
 # files, which is also what tools/ce_runner.py bundles for cloud-only builds.
@@ -106,4 +111,4 @@ else()
     message(WARNING "Python 3 not found; the uci_smoke and neural_protocol_smoke tests are disabled")
 endif()
 
-install(TARGETS chessgo-uci chessgo-selfplay chessgo-match RUNTIME DESTINATION bin)
+install(TARGETS chessgo-uci chessgo-selfplay chessgo-match chessgo-slimport RUNTIME DESTINATION bin)

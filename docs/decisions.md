@@ -144,10 +144,11 @@ training data**, and Phase 2 replaces it with the batched neural evaluator.
 
 ---
 
-## ADR-004 — C++-authoritative 56-plane encoding and fixed-size replay shards (v1)
+## ADR-004 - C++-authoritative 56-plane encoding and fixed-size replay shards (v1)
 
 - **Date:** 2026-12-19
-- **Status:** Accepted
+- **Status:** Superseded by ADR-007 for the replay record format (v2); the
+  encoding, policy-index and top-32 target decisions remain in force.
 
 ### Context
 
@@ -203,10 +204,11 @@ and quick to restore from a Hugging Face repo.
 
 ---
 
-## ADR-005 — Hybrid CPU MCTS + batched GPU inference over a local TCP protocol; Mini network and trainer recipe
+## ADR-005 - Hybrid CPU MCTS + batched GPU inference over a local TCP protocol; Mini network and trainer recipe
 
 - **Date:** 2026-12-19
-- **Status:** Accepted
+- **Status:** Accepted (trainer policy-loss targets, policy metrics and dynamic
+  step/sampling details superseded by ADR-007)
 
 ### Context
 
@@ -243,8 +245,9 @@ the very first generation, and stateless sessions need deterministic resume.
    `embedding^-0.5`, plus 4 global promotion biases initialised to zero; value
    head (1×1 conv to 16 channels, FC 64, FC 3 WDL logits initialised to zero)
    interpreted as `Q = P(win) - P(loss)`. Only legal actions are gathered and
-   softmaxed at inference; training computes a support-softmax cross-entropy
-   over the top-32 target slots so padding never contributes.
+   softmaxed at inference; training computes policy cross-entropy over the full
+   legal-move set stored in replay v2 (target probability 0 on legal non-target
+   moves; see ADR-007).
 4. **Trainer.** SGD with Nesterov momentum (`0.9`), weight decay applied via a
    separate param group to parameters with `ndim >= 2` only (biases, norms and
    the promotion biases use `weight_decay=0`), linear warmup
@@ -336,13 +339,15 @@ sessions overlap.
    periodic evaluation, with a final-eval fallback when the session stops on a
    generation that has not been evaluated; eval failures/timeouts are logged
    and skipped and each match is bounded by the remaining budget.
+   (Promotion criterion, visit budgets and eval-retry semantics superseded
+   by ADR-008.)
 6. **Time-budget guard.** The session stops launching work at
    `max_minutes * 60 - finalize_reserve_seconds` so final eval/publish/restore
    verification finish well inside the 9 h Kaggle cap; training checks the
    deadline between steps. `configs/mini_smoke.yaml` provides a CPU/local
    two-generation loop and `configs/kaggle_smoke.yaml` the 2×T4 session
-   (110 min + 120 s reserve, publish every 2 generations or 15 min, eval every
-   2 generations).
+   (110 min + 300 s reserve, publish every 2 generations or 15 min; eval
+   cadence/visits per ADR-008).
 7. **Secrets handling.** The HF token is read from environment variables or
    Kaggle Secrets at runtime and passed only to `huggingface_hub`; it is never
    written to configs, manifests, reports or logs, and runtime state
@@ -359,7 +364,296 @@ sessions overlap.
 - The promotion gate is intentionally simple and may be noisy with 16–20
   games; it is a Phase 2 safety gate, and Phase 3 campaigns should use larger
   match blocks and/or sequential probability ratio checks before treating
-  champion labels as precise strength estimates.
+  champion labels as precise strength estimates. (Superseded by ADR-008,
+  which implements the SPRT/CI gate.)
 - If a restored session runs no new generation and triggers no final eval, no
   new manifest is published; restore verification still runs and the last
   published state stays authoritative.
+
+---
+
+## ADR-007 - Replay v2 legal-move sets, full-legal policy loss, recency sampling and dynamic steps
+
+- **Date:** 2026-12-19
+- **Status:** Accepted (supersedes the replay record format in ADR-004)
+
+### Context
+
+Training against the sparse top-32 policy target alone meant the softmax and
+its cross-entropy only covered the target support. That relative mass
+truncation leaks gradient mass onto non-target moves but never penalises the
+model's probability on legal moves outside the support, and the top-1 /
+confidence / entropy diagnostics were measured on a shrinking subset rather
+than the real legal action set. Move legality must stay C++-authoritative, so
+the full legal list has to travel with each replay record. Separately, uniform
+sampling over the whole window under-uses recent generations, a fixed
+`train_steps_per_generation` ignores how much new data a generation produced,
+and adjudicated ply-cap draws were entering the value loss identically to real
+draws.
+
+### Decision
+
+1. **Replay v2 (clean break, no v1 reader compatibility).** Header version `2`,
+   recordSize `1108`, payload CRC32 over the same record bytes. Bytes `0..587`
+   are unchanged from v1. Record bytes `588..589` add `legalMoveCount`
+   (`u16`, `0..256`), `590..591` reserved zero, `592..1103`
+   `legalMoveIndex[256]` (`u16`: first `legalMoveCount` canonical indices,
+   remaining slots `0xFFFF`), and `1104..1107` store the record CRC32 over bytes
+   `0..1103`. Both Python and C++ validate count/length bounds, canonical
+   active indices (`<= 20479`, non-`0xFFFF`), inactive padding, uniqueness and
+   reserved zero on write and read. Full layout in
+   [`docs/replay.md`](replay.md).
+2. **Legal indices come from C++ self-play.** `makeLegalMoveIndices()` maps
+   MCTS root visits to sorted unique canonical indices (rejecting duplicates
+   and more than 256 entries); `chessgo-selfplay` stores this list alongside
+   `makePolicyTarget()`. Python never derives move legality.
+3. **Policy cross-entropy and metrics over the full legal set.** The trainer
+   gathers action logits for every active legal index, masks inactive slots
+   (`-inf` logits), computes log-softmax over all legal moves, maps the
+   renormalised sparse target probabilities onto their matching legal slots in
+   the full legal set (all other legal moves target probability `0`), and
+   computes policy CE over all legal moves. Top-1 accuracy compares argmax
+   action logits against the target distribution; confidence and entropy are
+   measured over the model's softmax over the full legal set.
+4. **Dynamic training steps.** Per-generation optimizer steps are
+   `round(replay_ratio * new_positions / effective_batch_size)` where
+   `effective_batch_size = batch_size * gradient_accumulation_steps`, clamped
+   to at least `min_train_steps_per_generation` (and `0` when no new positions
+   were added).
+   `train.replay_ratio` (default `3.0`) and
+   `train.min_train_steps_per_generation` (default `1`) replace
+   `train_steps_per_generation`; logs, reports (`throughput.training`,
+   `newPositions`, `presentationsPerNewPosition`), configs and tests carry the
+   dynamic fields.
+5. **Recency-mixture sampling with metadata.** `ReplayBuffer` splits the window
+   into the newest `train.recent_generations` generations (`recent` pool) and
+   all older shards (`older` pool), and each batch draws roughly
+   `train.recent_fraction` (default `0.6`) from recent and the rest uniformly
+   from older, shifting any pool deficit to spare capacity in the other pool
+   and sampling without replacement when the batch fits in the buffer.
+   `sample_batch()` also returns `flags`, `generation`, `game_id` and `ply`
+   metadata for every row.
+6. **Adjudicated value-loss handling.** Records with `flags & 2` are weighted
+   by `train.adjudicated_value_weight` in `[0, 1]` (default `0.0`, excluding
+   them from the value loss while keeping them in the policy loss); the
+   weighting is applied to value loss and value accuracy.
+
+### Consequences
+
+- Replay v1 shards are not readable; existing v1 shards must be discarded and
+  regenerated (acceptable for pre-campaign smoke data).
+- Records grow from 592 to 1108 bytes (~1.9x) to carry the full legal list up
+  to 256 moves; realistically most positions store ~20-40 active entries, but
+  fixed-size layout keeps indexing O(1) and CRC checking trivial. The viewer,
+  tests, docs and Python writer/reader all use v2.
+- The policy gradient now includes negative signal on legal non-target moves,
+  and confidence/entropy/top-1 metrics reflect the real legal action set;
+  numbers are not directly comparable to the old support-only metrics.
+- `replay_ratio` ties training work to new self-play volume rather than wall
+  clock or a constant; very small generations still take at least one step
+  (unless zero positions were added). Recency mixing keeps recent data
+  influential while retaining uniform coverage of older replay.
+
+---
+
+## ADR-008 - Credible promotion gate, search batching/FPU, run-safety and tuning options
+
+- **Date:** 2026-12-19
+- **Status:** Accepted (supersedes the promotion-gate, publishing-default and
+  time-guard details in ADR-006 and the search/trainer notes in ADR-005 where
+  they conflict)
+
+### Context
+
+The council review (`docs/council-review-report.md`) found that a 20-game
+point-estimate promotion gate at half the self-play visit budget could not
+distinguish 55% from 50% (95% CI ≈ ±0.22), that `_last_eval_generation` was
+set before skip/failure checks so finalization never retried a failed eval,
+that intra-game batching at 16 leaves with one game per worker starved GPU
+batches, that batched MCTS could expand/back up a leaf twice in a pass, and
+several run-safety holes: checkpoint resume ignored the train config,
+AMP-overflow skips advanced the LR schedule, `publish_only_at_end: true`
+defeated crash safety in the Kaggle config, self-play timeouts could overrun
+the finalize reserve, zero-step generations still registered checkpoints,
+unvisited MCTS children had neutral Q (no FPU), and the optimizer/scaling
+knobs (AdamW, gradient accumulation, decay horizon, architecture presets,
+init, plane-55 clock/repetition signal) were missing or misleading.
+
+### Decision
+
+1. **Promotion gate (`match_runner.promotion_decision`).**
+   `eval.promote_method` selects `sprt` (default in `kaggle_smoke.yaml`):
+   a Wald SPRT on the trinomial W/D/L outcome, H0 score 0.5 vs H1
+   `promote_score`, with the draw rate held fixed at its observed value so
+   draws contribute 0 to the log-likelihood ratio; promotion requires
+   LLR >= log((1-beta)/alpha) *and* `promote_min_games` (100 in the Kaggle
+   config, with a 200-game block — distinguishing 55% from 50% at
+   alpha=beta=0.05 needs hundreds of games), LLR <= log(beta/(1-alpha))
+   rejects, otherwise the block ends inconclusive and nobody promotes.
+   `ci` instead requires the point score plus a 95% CI clearing 0.5, using
+   colour-swapped paired-game CIs when pair scores are available.
+   Champion matches run at `eval.visits` aligned with `selfplay.visits`;
+   `eval.screening_visits` (0 = `eval.visits`) is a cheaper budget reserved
+   for the vs-random block, which never promotes. Config validation requires
+   `games_vs_champion >= promote_min_games` (when > 0), alpha+beta < 1, and a
+   valid `(0.5, 1)` SPRT `promote_score`; `sprt_alpha`/`sprt_beta` aliases
+   canonicalise to `promote_alpha`/`promote_beta`. The full decision dict is
+   stored in the eval entry (`promotion`) and therefore in manifests/reports.
+2. **Eval retry.** `_last_eval_generation` is set only after every requested
+   eval block completes; attempts record `completed|partial|failed|skipped` in
+   `_eval_status` (surfaced in the report; `skipped` when the time guard fires,
+   `failed` on a match error, `partial` when only some blocks completed), and
+   `_finalize` retries any generation whose eval did not fully complete,
+   subject to the time guard.
+3. **Search.** Configurable FPU (`fpu_reduction` default 0.15:
+   unvisited Q = parentQ - reduction clamped to [-1, 1]; `fpu_value` absolute
+   Q when reduction is 0) threaded through self-play, matches and the
+   Python bridges/CLIs. Batched MCTS deduplicates leaves via a node->request
+   map, expands each node at most once (`expandNode` terminal/expanded
+   guards), backs up each distinct leaf at most once per pass (duplicate
+   paths only release virtual loss), and `searchBatched` loops on actual
+   backed-up visits. Multi-game self-play: `SelfPlayConfig.concurrentGames`
+   game threads per worker share a coalescing evaluator wrapper whose
+   dispatcher merges their leaf batches into single underlying
+   `evaluateBatch` calls (<= 256); intra-game `batch_size` defaults drop to
+   4 (Kaggle) / 2 (mini). Shipped Kaggle config: 4 workers x 8 games,
+   4 concurrent per worker.
+4. **Run safety.** Checkpoint resume strictly validates model config plus
+   the optimizer-relevant train config (`OPTIMIZER_CONFIG_FIELDS`: LR
+   schedule/momentum/nesterov/weight-decay/optimizer/Adam betas/grad-clip/
+   accumulation) and reapplies those hyperparameters after
+   `optimizer.load_state_dict`; sampling fields (batch size, replay ratio,
+   recency) may be retuned between sessions. Checkpoints, manifests and
+   reports record `CODE_VERSION` (plus torch version in checkpoints).
+   AMP overflow (non-finite loss/gradients or a GradScaler skip) does not
+   advance `global_step`, the LR schedule or history; it increments
+   `amp_skipped_steps` (checkpointed, per-generation and total in reports)
+   and `train_steps` retries with fresh batches under a bounded attempt cap.
+   `train_steps` returns successful steps only. `kaggle_smoke.yaml` defaults
+   to `publish_only_at_end: false` (periodic crash-safe publishing);
+   self-play timeouts are capped to the remaining soft-deadline time with a
+   5 s minimum-phase guard that skips phases gracefully; a generation with
+   zero successful training steps registers no checkpoint and keeps the
+   previous `MODEL_LATEST`. Reports/logs add draw/outcome-reason mix, game
+   length, adjudicated fraction/games, replay generation range and
+   adjudicated fraction, and eval status by generation.
+5. **Tuning/scaling.** `train.optimizer` offers `sgd` (default; comments now
+   state PyTorch SGD weight decay is coupled L2, not decoupled) or `adamw`
+   (decoupled, with `adam_beta1/2/eps`; use a far lower `lr_max`), plus
+   `gradient_accumulation_steps`. Kaggle `decay_steps` drops 200000 -> 20000
+   to match realistic campaign step counts (it is denominated in successful
+   optimizer steps). Unweighted policy/value losses, weighted terms and the
+   weights used are logged, plus `policy_mass_outside_target`. The model
+   gains He/Kaiming init, a small-gain (LayerScale-style) second convolution
+   per residual block, non-zero init on both policy projections, an optional
+   squeeze-excite block (`model.use_se`, default off), and tested
+   `mini/base/main` presets (`model_config_for_size`, same configurable
+   fields so strict checkpoint loading is unchanged). Plane 55 is reused as
+   a halfmove-clock thermometer (bits 0..62, popcount = ceil(63*clock/100))
+   plus a threefold bit (bit 63), keeping the 56-plane/448-byte format;
+   pre-change shards have a stale zero plane 55 and should be regenerated.
+   `gather_action_logits` maps invalid/padding indices (incl. promo class 7)
+   to a dummy slot with no promotion bias instead of the knight slot.
+   Replay sampling uses an explicit local NumPy `Generator`
+   (`make_rng`/`seed_everything` return value) rather than the global RNG.
+
+### Consequences / deferred
+
+- Promotion in a short smoke session will usually (correctly) not happen
+  under SPRT; the mini config uses the CI gate so the smoke loop can still
+  demonstrate a sweep promotion.
+- Duplicate-leaf dedupe changes `simulateBatch(batch)` visit accounting
+  (a pass can now back up fewer visits than requested leaves);
+  `searchBatched` compensates by looping to the requested additional
+  visits, and the forced-move test documents the new counts.
+- Deferred with reasons: EMA/SWA champion weights (needs a campaign-scale
+  A/B to pick a decay horizon; wiring an unvalidated EMA into promotion
+  would be a half-measure), BatchNorm-vs-GroupNorm and wider/value-head
+  capacity experiments (need GPU throughput/strength measurements, not
+  available pre-campaign), 8-ply history (changes plane count/replay and
+  protocol sizes; PLAN already schedules it as an ablation), in-match
+  sequential SPRT early stopping (the fixed-block SPRT statistic is valid,
+  just without early-stop savings), memory-mapped replay (per-game shards
+  are bounded by the ply cap, so the window cap is the operative bound
+  until shards grow), overlapping self-play/training phases, and
+  temperature-schedule tuning beyond the Kaggle `temperature_plies` 12 -> 20
+  step. WDL calibration/temperature tuning likewise awaits real data.
+
+---
+
+## ADR-009 — v1 pivots to supervised-learning-first training (optional self-play RL fine-tuning)
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Supersedes in scope:** the self-play-only training and purity constraints
+  in ADR-001/ADR-003/ADR-005/ADR-006/ADR-007 and PLAN sections 1–2/10. All
+  technical decisions (rules library, encoding, replay v2, model/trainer,
+  inference bridge, state/promotion mechanics) remain in force.
+
+### Context
+
+The original plan required a pure-from-scratch, self-play-only AlphaZero-style
+loop. That makes training data generation depend on CPU-side MCTS self-play and
+GPU inference, so progress is sensitive to scarce or queued Kaggle GPU windows,
+and no checkpoint exists until self-play produces usable games. The user's
+priority for v1 is to ship a complete working neural chess engine quickly;
+further strength/RL research is optional later. Supervised training on public
+chess data and/or engine labels is much cheaper per training position
+(forward/backward passes over reusable fixed data instead of generating every
+target with self-play MCTS) and provides a strong cold start. The existing
+Phase 2 pipeline (C++ 56-plane encoding, replay v2, Mini/Base model, trainer,
+checkpoints, evaluation matches, inference server and state store) is largely
+reusable for both SL and RL.
+
+### Decision
+
+1. **v1 goal:** ship a complete, playable neural chess engine (SL-trained
+   policy/value model, evaluation, checkpoints, neural UCI, docs, tests/CI)
+   before pursuing large-scale RL. The v1 quality gate is modest: legal sensible
+   play and clear wins over random and material placeholders in fixed-visit
+   matches; it is not a top-engine claim.
+2. **SL first, RL optional afterward:** training starts with supervised policy
+   CE and 3-way WDL value CE on prepared data. Self-play RL fine-tuning on the
+   same architecture/checkpoint is a post-v1/optional stage. If RL does not
+   improve on the frozen SL checkpoint, v1 ships the SL model.
+3. **Allowed training data:** public human games (e.g. Lichess database),
+   engine-generated labels from a frozen external engine binary (e.g. Stockfish,
+   invoked as a separate process), and our own self-play. Record
+   source/version/license, deduplicate/filter, and split by game into
+   train/validation/test. Keep evaluation matches and SL labeling jobs isolated.
+   No third-party neural network weights and no third-party engine code are
+   vendored, linked or copied into our engine; the pinned MIT rules library
+   remains the only third-party chess code.
+4. **Engineering invariants retained:** C++ stays authoritative for 56-plane
+   encoding, legal-move lists and canonical policy indices; Python never derives
+   legality. SL data is emitted as replay v2-compatible shards (planned C++
+   `chessgo-slimport`), reusing `ReplayBuffer`, `Trainer`, checkpoints, metrics
+   and evaluation. SL policy targets use the existing sparse policy-target
+   layout (e.g. one-hot played/best move or top-k) and value targets use WDL
+   from the side-to-move perspective. A planned
+   `python/scripts/train_sl.py` handles epochs/validation/checkpointing/HF
+   publishing while sharing model and trainer code.
+5. **Warm-start RL:** loading the SL weights into a fresh RL init checkpoint
+   resets optimizer, AMP scaler, global step and LR schedule (and uses a lower
+   LR); self-play then continues with the existing loop. A frozen SL checkpoint
+   acts as baseline/champion for promotion decisions.
+6. **Playable output:** v1 wires neural evaluation into `chessgo-uci` (via the
+   existing CGN1 inference server and a launcher script, or an equivalent
+   exported-model path) and ships a checkpoint plus reproducible commands.
+   ONNX/TorchScript/INT8 export is post-v1.
+7. **Retained advanced track:** the pure self-play/AlphaZero loop, RL scaling,
+   attention models and rented-GPU campaigns remain available as optional later
+   work; they no longer block v1.
+
+### Consequences
+
+- New v1 implementation work: C++ SL importer and tests, SL trainer
+  script/config, SL dataset provenance/splits, neural UCI launcher/wiring, and
+  v1 docs/release checklist.
+- `PLAN.md` and `README.md` describe the SL-first v1 plan and mark the earlier
+  purity/self-play-only statements as superseded for scope; earlier ADR
+  technical content stays in force.
+- External data introduces provenance, license, quality and leakage risks;
+  controlled by source metadata, game-level splits and validation/eval isolation.
+- The pipeline can produce a playable v1 even without RL compute; optional RL
+  is evaluated strictly against a frozen SL baseline.

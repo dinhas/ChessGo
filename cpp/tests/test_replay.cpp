@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -40,19 +41,28 @@ ReplayRecord makeRecord(int seed) {
     for (std::size_t i = 0; i < record.planes.size(); ++i) {
         record.planes[i] = static_cast<std::uint8_t>((i * 7 + static_cast<std::size_t>(seed) * 13) & 0xFFU);
     }
+    std::array<std::uint16_t, 6> targetIndices{};
     for (int i = 0; i < kReplayTopK; ++i) {
         if (i < 6) {
             const int promo = i % 5;
             const int from = (i * 9 + seed) % 64;
             const int to = (i * 17 + seed + 3) % 64;
-            record.policyIndex[static_cast<std::size_t>(i)] =
-                static_cast<std::uint16_t>((promo << 12) | (from << 6) | to);
+            const auto index = static_cast<std::uint16_t>((promo << 12) | (from << 6) | to);
+            record.policyIndex[static_cast<std::size_t>(i)] = index;
+            targetIndices[static_cast<std::size_t>(i)] = index;
             record.policyProbability[static_cast<std::size_t>(i)] =
                 static_cast<std::uint16_t>(9000 - i * 1000 + seed * 11);
         } else {
             record.policyIndex[static_cast<std::size_t>(i)] = kInvalidPolicyIndex;
             record.policyProbability[static_cast<std::size_t>(i)] = 0;
         }
+    }
+    std::sort(targetIndices.begin(), targetIndices.end());
+    record.legalMoveCount = static_cast<std::uint16_t>(targetIndices.size());
+    record.reserved = 0;
+    record.legalMoveIndex.fill(kInvalidPolicyIndex);
+    for (std::size_t i = 0; i < targetIndices.size(); ++i) {
+        record.legalMoveIndex[i] = targetIndices[i];
     }
     record.value = static_cast<std::int8_t>(seed % 3 - 1);
     record.ply = static_cast<std::uint16_t>(seed * 11 + 1);
@@ -73,9 +83,16 @@ void expectSameRecord(const ReplayRecord& a, const ReplayRecord& b) {
                  b.policyProbability[static_cast<std::size_t>(i)]);
     }
     CHECK_EQ(a.value, b.value);
+    CHECK_EQ(a.ply, b.ply);
     CHECK_EQ(a.flags, b.flags);
     CHECK_EQ(a.gameId, b.gameId);
     CHECK_EQ(a.generation, b.generation);
+    CHECK_EQ(a.legalMoveCount, b.legalMoveCount);
+    CHECK_EQ(a.reserved, b.reserved);
+    for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
+        CHECK_EQ(a.legalMoveIndex[static_cast<std::size_t>(i)],
+                 b.legalMoveIndex[static_cast<std::size_t>(i)]);
+    }
 }
 
 void mutateByte(const std::string& path, std::streamoff offset, std::uint8_t xorMask) {
@@ -90,6 +107,50 @@ void mutateByte(const std::string& path, std::streamoff offset, std::uint8_t xor
     file.write(&value, 1);
     file.flush();
     REQUIRE(file.good());
+}
+
+std::vector<std::uint8_t> readAllBytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    REQUIRE(in.good());
+    const std::streamsize size = in.tellg();
+    REQUIRE(size >= 0);
+    in.seekg(0);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    if (!bytes.empty()) {
+        in.read(reinterpret_cast<char*>(bytes.data()), size);
+        REQUIRE(in.good());
+    }
+    return bytes;
+}
+
+void writeAllBytes(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    if (!bytes.empty()) {
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    REQUIRE(out.good());
+}
+
+void storeLe32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        bytes[offset + static_cast<std::size_t>(i)] =
+            static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFU);
+    }
+}
+
+void refreshAllCrcs(const std::string& path, std::vector<std::uint8_t>& bytes,
+                    std::uint32_t recordCount) {
+    for (std::uint32_t i = 0; i < recordCount; ++i) {
+        const std::size_t start =
+            kReplayHeaderSize + static_cast<std::size_t>(i) * kReplayRecordSize;
+        storeLe32(bytes, start + kReplayRecordCrcOffset,
+                  replayCrc32(bytes.data() + start, kReplayRecordCrcOffset));
+    }
+    const std::size_t payloadBytes = static_cast<std::size_t>(recordCount) * kReplayRecordSize;
+    storeLe32(bytes, 36, replayCrc32(bytes.data() + kReplayHeaderSize, payloadBytes));
+    writeAllBytes(path, bytes);
 }
 
 }  // namespace replay_detail
@@ -133,17 +194,28 @@ TEST(replay_shard_roundtrip_and_header_layout) {
     CHECK_EQ(std::filesystem::file_size(path),
              static_cast<std::uintmax_t>(kReplayHeaderSize + 3 * kReplayRecordSize));
     CHECK_EQ(kReplayHeaderSize, static_cast<std::size_t>(64));
-    CHECK_EQ(kReplayRecordSize, static_cast<std::size_t>(592));
+    CHECK_EQ(kReplayVersion, static_cast<std::uint16_t>(2));
+    CHECK_EQ(kReplayRecordSize, static_cast<std::size_t>(1108));
+    CHECK_EQ(kReplayRecordCrcOffset, static_cast<std::size_t>(1104));
 
-    // Little-endian magic "CGR1" at byte 0.
+    // Little-endian magic "CGR1" at byte 0 and v2 header layout.
     {
         std::ifstream in(path, std::ios::binary);
-        std::array<unsigned char, 4> magic{};
-        in.read(reinterpret_cast<char*>(magic.data()), 4);
-        CHECK_EQ(magic[0], static_cast<unsigned char>('C'));
-        CHECK_EQ(magic[1], static_cast<unsigned char>('G'));
-        CHECK_EQ(magic[2], static_cast<unsigned char>('R'));
-        CHECK_EQ(magic[3], static_cast<unsigned char>('1'));
+        std::array<unsigned char, 12> header{};
+        in.read(reinterpret_cast<char*>(header.data()), 12);
+        REQUIRE(in.good());
+        CHECK_EQ(header[0], static_cast<unsigned char>('C'));
+        CHECK_EQ(header[1], static_cast<unsigned char>('G'));
+        CHECK_EQ(header[2], static_cast<unsigned char>('R'));
+        CHECK_EQ(header[3], static_cast<unsigned char>('1'));
+        CHECK_EQ(header[4], static_cast<unsigned char>(2));  // version
+        CHECK_EQ(header[5], static_cast<unsigned char>(0));
+        CHECK_EQ(header[6], static_cast<unsigned char>(64));  // header size
+        CHECK_EQ(header[7], static_cast<unsigned char>(0));
+        CHECK_EQ(header[8], static_cast<unsigned char>(0x54));  // record size 1108 = 0x0454
+        CHECK_EQ(header[9], static_cast<unsigned char>(0x04));
+        CHECK_EQ(header[10], static_cast<unsigned char>(0));  // header flags
+        CHECK_EQ(header[11], static_cast<unsigned char>(0));
     }
 
     ReplayShardInfo readInfo;
@@ -164,23 +236,42 @@ TEST(replay_shard_roundtrip_and_header_layout) {
     CHECK_EQ(read[2].value, static_cast<std::int8_t>(1));
     CHECK_EQ(read[0].ply, records[0].ply);
 
-    // Each serialized record stores CRC32 over its first 588 bytes at offset 588.
+    // Each serialized record stores CRC32 over its first 1104 bytes at offset 1104.
     {
         std::ifstream in(path, std::ios::binary);
         in.seekg(static_cast<std::streamoff>(kReplayHeaderSize));
         std::vector<std::uint8_t> serialized(kReplayRecordSize);
         in.read(reinterpret_cast<char*>(serialized.data()), static_cast<std::streamsize>(serialized.size()));
         REQUIRE(in.good());
-        const std::uint32_t expectedRecordCrc = replayCrc32(serialized.data(), 588);
+        const std::uint32_t expectedRecordCrc = replayCrc32(serialized.data(), 1104);
         CHECK_EQ(read[0].crc32, expectedRecordCrc);
-        CHECK(replayCrc32(serialized.data(), 588) != replayCrc32(serialized.data(), 592));
+        CHECK(replayCrc32(serialized.data(), 1104) != replayCrc32(serialized.data(), 1108));
+
+        // v2 legal-move fields at offsets 588..1103.
+        CHECK_EQ(serialized[588],
+                 static_cast<std::uint8_t>(records[0].legalMoveCount & 0xFF));
+        CHECK_EQ(serialized[589],
+                 static_cast<std::uint8_t>((records[0].legalMoveCount >> 8) & 0xFF));
+        CHECK_EQ(serialized[590], static_cast<std::uint8_t>(0));
+        CHECK_EQ(serialized[591], static_cast<std::uint8_t>(0));
+        for (std::size_t i = 0; i < records[0].legalMoveIndex.size(); ++i) {
+            const std::uint16_t value = static_cast<std::uint16_t>(
+                serialized[592 + i * 2] | (static_cast<std::uint16_t>(serialized[593 + i * 2]) << 8));
+            CHECK_EQ(value, records[0].legalMoveIndex[i]);
+        }
+        CHECK_EQ(records[0].legalMoveCount, static_cast<std::uint16_t>(6));
     }
 
-    // A fresh record starts with all sparse policy slots invalid.
+    // A fresh record starts with all sparse policy slots and legal list invalid.
     ReplayRecord empty;
+    CHECK_EQ(empty.legalMoveCount, static_cast<std::uint16_t>(0));
+    CHECK_EQ(empty.reserved, static_cast<std::uint16_t>(0));
     for (int i = 0; i < kReplayTopK; ++i) {
         CHECK_EQ(empty.policyIndex[static_cast<std::size_t>(i)], kInvalidPolicyIndex);
         CHECK_EQ(empty.policyProbability[static_cast<std::size_t>(i)], static_cast<std::uint16_t>(0));
+    }
+    for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
+        CHECK_EQ(empty.legalMoveIndex[static_cast<std::size_t>(i)], kInvalidPolicyIndex);
     }
 }
 
@@ -225,7 +316,7 @@ TEST(replay_corruption_is_detected) {
 
     // Rewrite and corrupt a record's stored CRC field: shard CRC check fails first.
     (void)writeReplayShard(path, records, info);
-    replay_detail::mutateByte(path, static_cast<std::streamoff>(kReplayHeaderSize + 590), 0xFFU);
+    replay_detail::mutateByte(path, static_cast<std::streamoff>(kReplayHeaderSize + kReplayRecordCrcOffset), 0xFFU);
     CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 
     // Corrupt the shard magic.
@@ -247,6 +338,117 @@ TEST(replay_corruption_is_detected) {
         out.write("CGR1", 4);
     }
     CHECK_THROWS_AS(readReplayShard(truncatedPath), std::runtime_error);
+}
+
+TEST(replay_v2_write_validation_rejects_invalid_records) {
+    replay_detail::TempDir temp;
+    const std::string path = temp.file("invalid_write.cgr");
+    ReplayShardInfo info;
+    auto rejects = [&](const ReplayRecord& record) {
+        CHECK_THROWS_AS(writeReplayShard(path, std::vector<ReplayRecord>{record}, info),
+                        std::runtime_error);
+    };
+    const ReplayRecord base = replay_detail::makeRecord(2);
+
+    {
+        ReplayRecord r = base;
+        r.reserved = 1;
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.legalMoveCount = static_cast<std::uint16_t>(kReplayMaxLegalMoves + 1);
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.legalMoveIndex[0] = kInvalidPolicyIndex;
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.legalMoveIndex[0] = static_cast<std::uint16_t>(kMaxPolicyIndex + 1);
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.legalMoveIndex[static_cast<std::size_t>(r.legalMoveCount)] = 0;
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.legalMoveIndex[1] = r.legalMoveIndex[0];
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.policyIndex[1] = r.policyIndex[0];
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.policyIndex[0] = static_cast<std::uint16_t>(kMaxPolicyIndex + 1);
+        rejects(r);
+    }
+    {
+        ReplayRecord r = base;
+        r.policyIndex[kReplayTopK - 1] = kInvalidPolicyIndex;
+        r.policyProbability[kReplayTopK - 1] = 1;
+        rejects(r);
+    }
+}
+
+TEST(replay_v2_read_validation_rejects_invalid_records) {
+    replay_detail::TempDir temp;
+    const std::string path = temp.file("invalid_read.cgr");
+    ReplayShardInfo info;
+    const std::uint32_t count = 1;
+    const std::vector<ReplayRecord> records{replay_detail::makeRecord(2)};
+    auto writeValid = [&]() { (void)writeReplayShard(path, records, info); };
+
+    writeValid();
+    CHECK_EQ(readReplayShard(path).size(), static_cast<std::size_t>(1));
+
+    // Non-zero record reserved field with refreshed CRCs is rejected on read.
+    writeValid();
+    auto bytes = replay_detail::readAllBytes(path);
+    bytes[kReplayHeaderSize + 590] = 1;
+    replay_detail::refreshAllCrcs(path, bytes, count);
+    CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
+
+    // Active legal index above kMaxPolicyIndex.
+    writeValid();
+    bytes = replay_detail::readAllBytes(path);
+    bytes[kReplayHeaderSize + 592] = 0x00;
+    bytes[kReplayHeaderSize + 593] = 0x50;  // 20480 = kMaxPolicyIndex + 1
+    replay_detail::refreshAllCrcs(path, bytes, count);
+    CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
+
+    // Inactive legal slot not padded with 0xFFFF.
+    writeValid();
+    bytes = replay_detail::readAllBytes(path);
+    bytes[kReplayHeaderSize + 592 + 6 * 2] = 0x01;
+    bytes[kReplayHeaderSize + 592 + 6 * 2 + 1] = 0x00;
+    replay_detail::refreshAllCrcs(path, bytes, count);
+    CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
+
+    // Duplicate active legal move.
+    writeValid();
+    bytes = replay_detail::readAllBytes(path);
+    bytes[kReplayHeaderSize + 592 + 2] = bytes[kReplayHeaderSize + 592];
+    bytes[kReplayHeaderSize + 592 + 3] = bytes[kReplayHeaderSize + 593];
+    replay_detail::refreshAllCrcs(path, bytes, count);
+    CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
+
+    // Record payload changed while the shard CRC is refreshed but record CRC is stale.
+    writeValid();
+    bytes = replay_detail::readAllBytes(path);
+    bytes[kReplayHeaderSize + 10] ^= 0x01;
+    replay_detail::storeLe32(bytes, 36,
+                             replayCrc32(bytes.data() + kReplayHeaderSize,
+                                         static_cast<std::size_t>(count) * kReplayRecordSize));
+    replay_detail::writeAllBytes(path, bytes);
+    CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 }
 
 }  // namespace chessgo::test

@@ -21,10 +21,11 @@ MAX_POLICY_INDEX = (POLICY_PROMO_CLASSES << 12) | (63 << 6) | 63  # 20479
 # Replay shards (docs/replay.md).
 REPLAY_MAGIC = b"CGR1"
 REPLAY_MAGIC_INT = 0x31524743  # little-endian bytes "CGR1"
-REPLAY_VERSION = 1
+REPLAY_VERSION = 2
 REPLAY_HEADER_SIZE = 64
-REPLAY_RECORD_SIZE = 592
+REPLAY_RECORD_SIZE = 1108
 REPLAY_TOPK = 32
+REPLAY_MAX_LEGAL_MOVES = 256
 
 # Neural inference protocol (docs/inference-protocol.md).
 NEURAL_MAGIC = 0x314E4743  # little-endian bytes "CGN1"

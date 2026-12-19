@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChessGo replay viewer</title>
+<style>
+  :root {
+    --bg: #10141c;
+    --panel: #1a2130;
+    --panel2: #222b3d;
+    --text: #e6ecf5;
+    --muted: #8a97ad;
+    --accent: #5aa9ff;
+    --light: #eadfc8;
+    --dark: #a67c52;
+    --hl: rgba(255, 214, 64, 0.62);
+    --ok: #4cd08a;
+    --warn: #ffb454;
+    --bad: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    padding: 14px 20px;
+    border-bottom: 1px solid #2a3448;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 22px;
+  }
+  header h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  .file-pickers { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .file-pickers label {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid #33405a; border-radius: 8px;
+    padding: 6px 10px; color: var(--muted); font-size: 13px;
+  }
+  input[type=file] { color: var(--text); font-size: 12px; max-width: 230px; }
+  #status { color: var(--muted); font-size: 13px; }
+  #status.err { color: var(--bad); }
+  #status.ok { color: var(--ok); }
+  main {
+    display: grid;
+    grid-template-columns: minmax(340px, 560px) minmax(320px, 1fr);
+    gap: 20px;
+    padding: 20px;
+    align-items: start;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid #2a3448;
+    border-radius: 12px;
+    padding: 14px;
+  }
+  .card h2 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); margin: 0 0 10px; font-weight: 600;
+  }
+  .board-wrap { position: relative; }
+  #board {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 2px solid #3a465e;
+    user-select: none;
+  }
+  .sq {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: clamp(22px, 4.2vw, 42px);
+    line-height: 1;
+  }
+  .sq.light { background: var(--light); }
+  .sq.dark { background: var(--dark); }
+  .sq.last::after {
+    content: "";
+    position: absolute; inset: 0;
+    background: var(--hl);
+    pointer-events: none;
+  }
+  .sq .piece { position: relative; z-index: 1; }
+  .piece.w { color: #ffffff; -webkit-text-stroke: 1px #1a1a1a; text-shadow: 0 1px 0 #1a1a1a, 0 -1px 0 #1a1a1a, 1px 0 0 #1a1a1a, -1px 0 0 #1a1a1a; }
+  .piece.b { color: #141414; -webkit-text-stroke: 0.5px #d8d8d8; text-shadow: 0 0 1px #fff; }
+  .sq .coord {
+    position: absolute; font-size: 10px; font-weight: 700; line-height: 1;
+    opacity: 0.72; z-index: 2; pointer-events: none;
+  }
+  .sq.light .coord { color: #6b4f34; }
+  .sq.dark .coord { color: #f0e4cf; }
+  .coord.rank { top: 3px; left: 4px; }
+  .coord.file { bottom: 3px; right: 4px; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-top: 12px;
+  }
+  button {
+    background: var(--panel2); color: var(--text);
+    border: 1px solid #3a4863; border-radius: 7px;
+    padding: 7px 11px; cursor: pointer; font-size: 13px;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  button.primary { background: #275f9f; border-color: #3e7fc9; min-width: 68px; }
+  input[type=range] { accent-color: var(--accent); }
+  #plySlider { flex: 1 1 160px; min-width: 120px; }
+  .speed { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+  .speed input { width: 96px; }
+  .move-banner {
+    margin-top: 12px;
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+  .pill {
+    background: var(--panel2); border: 1px solid #34425c; border-radius: 999px;
+    padding: 4px 10px; font-size: 12px; color: var(--muted);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill.turn-w { border-color: #d9d9d9; color: #fff; }
+  .pill.turn-b { border-color: #7b879b; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .reason-text { color: var(--warn); }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+  .policy-list { display: flex; flex-direction: column; gap: 5px; max-height: 290px; overflow-y: auto; padding-right: 4px; }
+  .policy-row {
+    display: grid; grid-template-columns: 92px 52px 1fr; align-items: center; gap: 8px;
+    padding: 4px 6px; border-radius: 6px; background: var(--panel2); font-size: 13px;
+  }
+  .policy-row.top { outline: 1px solid #d9a91f; }
+  .policy-row .mv { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  .policy-row .pct { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar-track { height: 8px; background: #121824; border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #2f7fd6, #5aa9ff); border-radius: 4px; }
+  .policy-row.top .bar-fill { background: linear-gradient(90deg, #c98a12, #ffd24a); }
+  .empty { color: var(--muted); font-size: 13px; }
+  #valueChart { width: 100%; height: 130px; display: block; background: #121824; border-radius: 8px; }
+  #valueChart circle { cursor: pointer; }
+  .chart-legend { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .warn { color: var(--warn); }
+  .hidden { display: none !important; }
+  #resultBanner {
+    margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+    background: var(--panel2); border: 1px solid #3a4863; font-size: 14px;
+  }
+  .legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ChessGo replay viewer</h1>
+  <div class="file-pickers">
+    <label>Shard (.cgr)
+      <input id="cgrFile" type="file" accept=".cgr">
+    </label>
+    <label>Sidecar (.cgr.json)
+      <input id="jsonFile" type="file" accept=".json,.cgr.json">
+    </label>
+  </div>
+  <div id="status">Choose a .cgr file and its .cgr.json sidecar.</div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>Board</h2>
+    <div class="board-wrap">
+      <div id="board"></div>
+    </div>
+    <div class="controls">
+      <button id="btnFirst" title="First position">|&#9664;</button>
+      <button id="btnPrev" title="Previous ply">&#9664;</button>
+      <button id="btnPlay" class="primary" title="Play or pause">&#9654; Play</button>
+      <button id="btnNext" title="Next ply">&#9654;</button>
+      <button id="btnLast" title="Last position">&#9654;|</button>
+      <button id="btnFlip" title="Flip board">Flip</button>
+    </div>
+    <div class="controls">
+      <input id="plySlider" type="range" min="0" max="0" value="0" disabled>
+      <span class="pill"><strong id="plyLabel">0 / 0</strong></span>
+      <label class="speed">Speed
+        <input id="speedSlider" type="range" min="80" max="1400" step="20" value="500">
+        <span id="speedLabel">500 ms</span>
+      </label>
+    </div>
+    <div class="move-banner" id="moveBanner"></div>
+    <div id="resultBanner" class="hidden"></div>
+  </section>
+
+  <div class="stack">
+    <section class="card">
+      <h2>Game / shard</h2>
+      <dl class="kv" id="gameInfo"><dt>State</dt><dd class="empty">No shard loaded.</dd></dl>
+    </section>
+
+    <section class="card">
+      <h2>Current ply</h2>
+      <dl class="kv" id="plyInfo"><dt>State</dt><dd class="empty">No shard loaded.</dd></dl>
+    </section>
+
+    <section class="card">
+      <h2>Policy target (training signal)</h2>
+      <div id="policyList" class="policy-list"><div class="empty">No shard loaded.</div></div>
+    </section>
+
+    <section class="card">
+      <h2>Value target over the game</h2>
+      <svg id="valueChart" viewBox="0 0 600 130" preserveAspectRatio="none"></svg>
+      <div class="chart-legend">
+        <span><span class="legend-dot" style="background:#5aa9ff"></span>White perspective (+1 win / 0 draw / -1 loss)</span>
+        <span id="chartPly"></span>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Format constants (docs/replay.md, docs/encoding.md)
+// ---------------------------------------------------------------------------
+const CGR_MAGIC = 0x31524743; // "CGR1" little-endian
+const HEADER_SIZE = 64;
+const RECORD_SIZE = 1108;
+const RECORD_CRC_OFFSET = 1104;
+const MAX_LEGAL_MOVES = 256;
+const MAX_POLICY_INDEX = 20479;
+const INPUT_PLANES = 56;
+const INVALID_POLICY_INDEX = 0xffff;
+const PIECE_LETTERS = ["P", "N", "B", "R", "Q", "K"];
+const PIECE_GLYPHS = {
+  P: "\u265F", N: "\u265E", B: "\u265D", R: "\u265C", Q: "\u265B", K: "\u265A",
+};
+const PROMO_LETTERS = { 1: "Q", 2: "R", 3: "B", 4: "N" };
+const FILES = "abcdefgh";
+
+// ---------------------------------------------------------------------------
+// CRC32 (IEEE 802.3), same as zlib.crc32
+// ---------------------------------------------------------------------------
+let _crcTable = null;
+function crc32(bytes) {
+  if (!_crcTable) {
+    _crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      _crcTable[i] = c >>> 0;
+    }
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = _crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// ---------------------------------------------------------------------------
+// Shard parsing
+// ---------------------------------------------------------------------------
+function decodePolicyIndex(index, blackToMove) {
+  const toOriented = index & 63;
+  const fromOriented = (index >> 6) & 63;
+  const promo = (index >> 12) & 7;
+  const map = (sq) => (blackToMove ? sq ^ 56 : sq);
+  return { from: map(fromOriented), to: map(toOriented), promo };
+}
+
+function parseCgr(arrayBuffer) {
+  const dv = new DataView(arrayBuffer);
+  const u8 = new Uint8Array(arrayBuffer);
+  if (arrayBuffer.byteLength < HEADER_SIZE) throw new Error("File is shorter than the 64-byte header.");
+  const magic = dv.getUint32(0, true);
+  if (magic !== CGR_MAGIC) throw new Error("Bad magic: this is not a CGR1 replay shard.");
+  const version = dv.getUint16(4, true);
+  const headerSize = dv.getUint16(6, true);
+  const recordSize = dv.getUint16(8, true);
+  const count = dv.getUint32(12, true);
+  const generation = dv.getUint32(16, true);
+  const workerId = dv.getUint32(20, true);
+  const gameId = dv.getUint32(24, true);
+  const seed = dv.getBigUint64(28, true);
+  const crc = dv.getUint32(36, true);
+  if (version !== 2) throw new Error("Unsupported replay shard version " + version + ".");
+  if (headerSize !== HEADER_SIZE) throw new Error("Unexpected header size " + headerSize + ".");
+  if (recordSize !== RECORD_SIZE) throw new Error("Unexpected record size " + recordSize + ".");
+  const expectedSize = HEADER_SIZE + recordSize * count;
+  if (arrayBuffer.byteLength < expectedSize) throw new Error("Truncated shard payload.");
+  if (arrayBuffer.byteLength > expectedSize) throw new Error("Unexpected trailing bytes in shard.");
+  const payload = u8.subarray(HEADER_SIZE, expectedSize);
+  const actualCrc = crc32(payload);
+  const records = [];
+  let recordChecksumsOk = true;
+  for (let i = 0; i < count; i++) {
+    const base = HEADER_SIZE + i * RECORD_SIZE;
+    const flags = dv.getUint8(base + 579);
+    const blackToMove = (flags & 1) !== 0;
+    const policy = [];
+    for (let k = 0; k < 32; k++) {
+      const idx = dv.getUint16(base + 448 + k * 2, true);
+      const prob = dv.getUint16(base + 512 + k * 2, true);
+      if (idx === INVALID_POLICY_INDEX) break;
+      const move = decodePolicyIndex(idx, blackToMove);
+      policy.push({
+        index: idx,
+        prob,
+        probability: prob / 65535,
+        from: move.from,
+        to: move.to,
+        promo: move.promo,
+        label: formatMove(move.from, move.to, move.promo),
+      });
+    }
+    // Keep policy sorted by descending probability (it already is in the format).
+    policy.sort((a, b) => b.prob - a.prob);
+
+    // Replay v2 legal-move set at offsets 588..1103.
+    const legalMoveCount = dv.getUint16(base + 588, true);
+    const reserved = dv.getUint16(base + 590, true);
+    if (reserved !== 0) throw new Error("Record " + i + " has non-zero reserved field.");
+    if (legalMoveCount > MAX_LEGAL_MOVES) {
+      throw new Error("Record " + i + " legalMoveCount " + legalMoveCount + " exceeds " + MAX_LEGAL_MOVES + ".");
+    }
+    const legalMoves = [];
+    const legalSet = new Set();
+    for (let k = 0; k < MAX_LEGAL_MOVES; k++) {
+      const idx = dv.getUint16(base + 592 + k * 2, true);
+      if (k < legalMoveCount) {
+        if (idx === INVALID_POLICY_INDEX || idx > MAX_POLICY_INDEX) {
+          throw new Error("Record " + i + " has invalid active legal index " + idx + ".");
+        }
+        if (legalSet.has(idx)) throw new Error("Record " + i + " has duplicate legal index " + idx + ".");
+        legalSet.add(idx);
+        const move = decodePolicyIndex(idx, blackToMove);
+        legalMoves.push({
+          index: idx,
+          from: move.from,
+          to: move.to,
+          promo: move.promo,
+          label: formatMove(move.from, move.to, move.promo),
+        });
+      } else if (idx !== INVALID_POLICY_INDEX) {
+        throw new Error("Record " + i + " has an unpadded inactive legal index.");
+      }
+    }
+    for (const entry of policy) {
+      if (!legalSet.has(entry.index)) {
+        throw new Error("Record " + i + " policy index " + entry.index + " is not in its legal move set.");
+      }
+    }
+    const recordCrc = dv.getUint32(base + RECORD_CRC_OFFSET, true);
+    const actualRecordCrc = crc32(u8.subarray(base, base + RECORD_CRC_OFFSET));
+    const recordChecksumOk = actualRecordCrc === recordCrc;
+    if (!recordChecksumOk) recordChecksumsOk = false;
+
+    records.push({
+      index: i,
+      planes: u8.subarray(base, base + 448),
+      policy,
+      value: dv.getInt8(base + 576),
+      ply: dv.getUint16(base + 577, true),
+      flags,
+      blackToMove,
+      adjudicated: (flags & 2) !== 0,
+      gameId: dv.getUint32(base + 580, true),
+      generation: dv.getUint32(base + 584, true),
+      legalMoveCount,
+      legalMoves,
+      recordCrc,
+      recordChecksumOk,
+    });
+  }
+  return {
+    header: {
+      version, headerSize, recordSize, count, generation, workerId,
+      gameId, seed, crc, checksumOk: actualCrc === crc,
+      recordChecksumsOk, sizeBytes: arrayBuffer.byteLength,
+    },
+    records,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Board decoding from the 56-plane encoding
+// ---------------------------------------------------------------------------
+function decodeBoard(record) {
+  // board[sq] = { piece: 'P'..'K', color: 'w'|'b' } or null; sq 0 = a1.
+  const board = new Array(64).fill(null);
+  const planes = record.planes;
+  const blackToMove = record.blackToMove;
+  for (let p = 0; p < 12; p++) {
+    const piece = PIECE_LETTERS[p % 6];
+    const color = p < 6
+      ? (blackToMove ? "b" : "w")
+      : (blackToMove ? "w" : "b");
+    for (let r = 0; r < 8; r++) {
+      const byte = planes[p * 8 + r];
+      if (!byte) continue;
+      for (let f = 0; f < 8; f++) {
+        if (byte & (1 << f)) {
+          const actualR = blackToMove ? 7 - r : r;
+          board[actualR * 8 + f] = { piece, color };
+        }
+      }
+    }
+  }
+  return board;
+}
+
+function planeHasAnyBit(planes, plane) {
+  for (let r = 0; r < 8; r++) if (planes[plane * 8 + r]) return true;
+  return false;
+}
+
+function enPassantSquare(record) {
+  const planes = record.planes;
+  for (let r = 0; r < 8; r++) {
+    const byte = planes[52 * 8 + r];
+    if (!byte) continue;
+    for (let f = 0; f < 8; f++) {
+      if (byte & (1 << f)) {
+        const oriented = r * 8 + f;
+        return record.blackToMove ? oriented ^ 56 : oriented;
+      }
+    }
+  }
+  return null;
+}
+
+function squareName(sq) {
+  return FILES[sq % 8] + (Math.floor(sq / 8) + 1);
+}
+
+function formatMove(from, to, promo) {
+  const suffix = promo && PROMO_LETTERS[promo] ? "=" + PROMO_LETTERS[promo] : "";
+  return squareName(from) + "-" + squareName(to) + suffix;
+}
+
+function moveDescription(board, move) {
+  const piece = board[move.from];
+  let note = "";
+  const fromFile = move.from % 8;
+  const toFile = move.to % 8;
+  if (piece && piece.piece === "K" && Math.abs(toFile - fromFile) === 2) {
+    note = toFile > fromFile ? " (kingside castling)" : " (queenside castling)";
+  } else if (piece && piece.piece === "P" && fromFile !== toFile) {
+    note = board[move.to] ? " (capture)" : " (en passant)";
+  } else if (board[move.to]) {
+    note = " (capture)";
+  }
+  return formatMove(move.from, move.to, move.promo) + note;
+}
+
+function applyMove(inputBoard, move) {
+  const board = inputBoard.map((sq) => (sq ? { ...sq } : null));
+  const mover = board[move.from];
+  if (!mover) return board;
+  board[move.to] = mover;
+  board[move.from] = null;
+  const fromFile = move.from % 8;
+  const toFile = move.to % 8;
+  const rank = Math.floor(move.from / 8);
+  if (mover.piece === "K" && Math.abs(toFile - fromFile) === 2) {
+    if (toFile > fromFile) {
+      board[rank * 8 + 5] = board[rank * 8 + 7];
+      board[rank * 8 + 7] = null;
+    } else {
+      board[rank * 8 + 3] = board[rank * 8 + 0];
+      board[rank * 8 + 0] = null;
+    }
+  } else if (mover.piece === "P" && fromFile !== toFile && !inputBoard[move.to]) {
+    // En passant: captured pawn sits beside the destination square.
+    const capturedSq = move.to + (mover.color === "w" ? -8 : 8);
+    board[capturedSq] = null;
+  }
+  if (move.promo && PROMO_LETTERS[move.promo]) {
+    board[move.to] = { ...mover, piece: PROMO_LETTERS[move.promo] };
+  }
+  return board;
+}
+
+// ---------------------------------------------------------------------------
+// Viewer state
+// ---------------------------------------------------------------------------
+const state = {
+  shard: null,
+  sidecar: null,
+  cgrName: "",
+  jsonName: "",
+  frames: [],
+  current: 0,
+  playing: false,
+  timer: null,
+  flipped: false,
+  speedMs: 500,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function buildFrames(shard) {
+  const records = shard.records;
+  const frames = [];
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    const board = decodeBoard(rec);
+    const move = rec.policy.length ? rec.policy[0] : null;
+    frames.push({
+      index: i,
+      isFinal: false,
+      board,
+      record: rec,
+      move,
+      lastMove: move ? { from: move.from, to: move.to } : null,
+    });
+  }
+  if (records.length > 0) {
+    const lastRec = records[records.length - 1];
+    const lastMove = lastRec.policy.length ? lastRec.policy[0] : null;
+    const lastBoard = frames[frames.length - 1].board;
+    frames.push({
+      index: records.length,
+      isFinal: true,
+      board: lastMove ? applyMove(lastBoard, lastMove) : lastBoard.map((s) => (s ? { ...s } : null)),
+      record: null,
+      move: null,
+      lastMove: lastMove ? { from: lastMove.from, to: lastMove.to } : null,
+    });
+  }
+  return frames;
+}
+
+function setStatus(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = kind || "";
+}
+
+function resultText(sidecar, header) {
+  if (!sidecar) return null;
+  const result = Number(sidecar.result);
+  if (result === 1) return "White wins";
+  if (result === -1) return "Black wins";
+  if (result === 0) return "Draw";
+  return "Result " + sidecar.result;
+}
+
+function updateSummary() {
+  const shard = state.shard;
+  const sidecar = state.sidecar;
+  const info = $("gameInfo");
+  if (!shard && !sidecar) {
+    info.innerHTML = '<dt>State</dt><dd class="empty">No shard loaded.</dd>';
+    $("resultBanner").classList.add("hidden");
+    return;
+  }
+  const rows = [];
+  if (state.cgrName) rows.push(["Shard file", state.cgrName]);
+  if (state.jsonName) rows.push(["Sidecar file", state.jsonName]);
+  if (shard) {
+    const h = shard.header;
+    rows.push(["Generation", h.generation]);
+    rows.push(["Worker / game ID", h.workerId + " / " + h.gameId + " (0x" + h.gameId.toString(16) + ")"]);
+    rows.push(["Seed", h.seed.toString()]);
+    rows.push(["Records", h.count + " (" + h.sizeBytes + " bytes)"]);
+    rows.push(["CRC32", "0x" + h.crc.toString(16) + " " + (h.checksumOk ? "\u2713 header checksum matches" : "\u2717 checksum mismatch")]);
+    if (h.count > 0) {
+      rows.push(["Record CRCs", h.recordChecksumsOk ? "\u2713 all match" : "\u2717 one or more mismatches"]);
+    }
+  }
+  if (sidecar) {
+    if (sidecar.generation !== undefined) rows.push(["Sidecar generation/worker/game", sidecar.generation + " / " + sidecar.worker + " / " + sidecar.game]);
+    if (sidecar.plies !== undefined) rows.push(["Sidecar plies", sidecar.plies]);
+    if (sidecar.result !== undefined) rows.push(["Result", resultText(sidecar) + " (" + sidecar.result + ")"]);
+    if (sidecar.reason) rows.push(["Reason", sidecar.reason]);
+    if (sidecar.adjudicated !== undefined) rows.push(["Adjudicated at ply cap", sidecar.adjudicated ? "yes" : "no"]);
+    if (sidecar.crc32 !== undefined) rows.push(["Sidecar CRC32", "0x" + (sidecar.crc32 >>> 0).toString(16)]);
+  }
+  const warnings = [];
+  if (shard && !shard.header.recordChecksumsOk) warnings.push("One or more record CRC32 checksums do not match.");
+  if (shard && sidecar) {
+    if (Number(sidecar.records) !== shard.header.count) warnings.push("Sidecar record count does not match the shard.");
+    if (Number(sidecar.crc32) !== shard.header.crc) warnings.push("Sidecar CRC32 does not match the shard header.");
+    if (sidecar.file && sidecar.file !== state.cgrName) warnings.push("Sidecar names " + sidecar.file + ", loaded shard is " + state.cgrName + ".");
+  }
+  if (!shard && sidecar) warnings.push("Load the .cgr shard to view the game.");
+  for (const w of warnings) rows.push(["Warning", '<span class="warn">' + w + "</span>"]);
+  info.innerHTML = rows.map(([k, v]) => "<dt>" + escapeHtml(String(k)) + "</dt><dd>" + (isTrustedHtml(v) ? v : escapeHtml(String(v))) + "</dd>").join("");
+
+  const banner = $("resultBanner");
+  if (shard && sidecar && sidecar.result !== undefined) {
+    banner.classList.remove("hidden");
+    banner.textContent = resultText(sidecar) + " \u2014 " + (sidecar.reason || "unknown reason") +
+      (sidecar.adjudicated ? " (adjudicated)" : "") + ", " + shard.records.length + " plies";
+  } else if (shard) {
+    banner.classList.remove("hidden");
+    const lastRec = shard.records[shard.records.length - 1];
+    if (!lastRec) {
+      banner.textContent = "Shard has no records.";
+    } else if (lastRec.flags & 2) {
+      banner.textContent = "Adjudicated at ply cap, " + shard.records.length + " plies";
+    } else {
+      banner.textContent = "Shard has " + shard.records.length + " plies. Load the sidecar for the final result.";
+    }
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function isTrustedHtml(v) {
+  return typeof v === "string" && v.startsWith('<span class="warn">');
+}
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function renderBoard() {
+  const boardEl = $("board");
+  const frame = state.frames[state.current];
+  if (!frame) {
+    boardEl.innerHTML = "";
+    return;
+  }
+  const rankOrder = state.flipped ? [...Array(8).keys()] : [...Array(8).keys()].reverse();
+  const fileOrder = state.flipped ? [...Array(8).keys()].reverse() : [...Array(8).keys()];
+  boardEl.innerHTML = "";
+  for (const r of rankOrder) {
+    for (const f of fileOrder) {
+      const sq = r * 8 + f;
+      const cell = document.createElement("div");
+      cell.className = "sq " + ((r + f) % 2 === 0 ? "dark" : "light");
+      if (frame.lastMove && (sq === frame.lastMove.from || sq === frame.lastMove.to)) {
+        cell.classList.add("last");
+      }
+      const piece = frame.board[sq];
+      if (piece) {
+        const span = document.createElement("span");
+        span.className = "piece " + piece.color;
+        span.textContent = PIECE_GLYPHS[piece.piece];
+        cell.appendChild(span);
+      }
+      // Coordinates: show rank on the leftmost displayed file, file on the bottom rank.
+      if (f === fileOrder[0]) {
+        const c = document.createElement("span");
+        c.className = "coord rank";
+        c.textContent = String(r + 1);
+        cell.appendChild(c);
+      }
+      if (r === rankOrder[rankOrder.length - 1]) {
+        const c = document.createElement("span");
+        c.className = "coord file";
+        c.textContent = FILES[f];
+        cell.appendChild(c);
+      }
+      boardEl.appendChild(cell);
+    }
+  }
+}
+
+function renderMoveBanner() {
+  const el = $("moveBanner");
+  const frame = state.frames[state.current];
+  if (!frame) {
+    el.innerHTML = "";
+    return;
+  }
+  const pills = [];
+  if (frame.record) {
+    const turn = frame.record.blackToMove ? "Black model" : "White model";
+    pills.push('<span class="pill ' + (frame.record.blackToMove ? "turn-b" : "turn-w") + '">To move: <strong>' + turn + "</strong></span>");
+    if (frame.move) {
+      pills.push("<span class=\"pill\">Move: <strong>" + escapeHtml(moveDescription(frame.board, frame.move)) + "</strong></span>");
+    } else {
+      pills.push('<span class="pill">Move: <strong>none stored</strong></span>');
+    }
+    pills.push('<span class="pill">Ply <strong>' + frame.record.ply + "</strong></span>");
+  } else {
+    pills.push('<span class="pill"><strong>Final position</strong></span>');
+  }
+  el.innerHTML = pills.join("");
+}
+
+function renderPlyInfo() {
+  const el = $("plyInfo");
+  const frame = state.frames[state.current];
+  if (!frame) {
+    el.innerHTML = '<dt>State</dt><dd class="empty">No shard loaded.</dd>';
+    return;
+  }
+  if (!frame.record) {
+    const prev = state.frames[state.current - 1];
+    const rows = [["Position", "Final position after ply " + (prev && prev.record ? prev.record.ply : "")]];
+    if (prev && prev.record) {
+      rows.push(["Last move", prev.move ? moveDescription(prev.board, prev.move) : "none"]);
+      rows.push(["Last value target", fmtSigned(prev.record.value) + " (side to move)"]);
+    }
+    el.innerHTML = rows.map(([k, v]) => "<dt>" + k + "</dt><dd>" + v + "</dd>").join("");
+    return;
+  }
+  const rec = frame.record;
+  const planes = rec.planes;
+  const ep = enPassantSquare(rec);
+  const rights = [];
+  if (planeHasAnyBit(planes, 48)) rights.push("current kingside");
+  if (planeHasAnyBit(planes, 49)) rights.push("current queenside");
+  if (planeHasAnyBit(planes, 50)) rights.push("opponent kingside");
+  if (planeHasAnyBit(planes, 51)) rights.push("opponent queenside");
+  const flags = [];
+  if (rec.adjudicated) flags.push("adjudicated at ply cap");
+  if (planeHasAnyBit(planes, 53)) flags.push("halfmove clock >= 50");
+  if (planeHasAnyBit(planes, 54)) flags.push("repeated position");
+  const rows = [
+    ["Ply", rec.ply + " (record " + rec.index + ")"],
+    ["Side to move", rec.blackToMove ? "Black" : "White"],
+    ["Move", frame.move ? moveDescription(frame.board, frame.move) : "none stored"],
+    ["Value target", fmtSigned(rec.value) + " (" + (rec.blackToMove ? "Black" : "White") + " to move)"],
+    ["White-perspective value", fmtSigned(whitePerspective(rec))],
+    ["Legal moves", rec.legalMoveCount + " (full legal set)"],
+    ["En passant target", ep === null ? "none" : squareName(ep)],
+    ["Castling rights", rights.length ? rights.join(", ") : "none"],
+    ["Flags / state", flags.length ? flags.join(", ") : "none"],
+  ];
+  el.innerHTML = rows.map(([k, v]) => "<dt>" + k + "</dt><dd>" + escapeHtml(String(v)) + "</dd>").join("");
+}
+
+function fmtSigned(v) {
+  return v > 0 ? "+" + v : String(v);
+}
+
+function whitePerspective(rec) {
+  return rec.blackToMove ? -rec.value : rec.value;
+}
+
+function renderPolicy() {
+  const el = $("policyList");
+  const frame = state.frames[state.current];
+  if (!frame) {
+    el.innerHTML = '<div class="empty">No shard loaded.</div>';
+    return;
+  }
+  if (!frame.record) {
+    el.innerHTML = '<div class="empty">Final position: no record for this frame.</div>';
+    return;
+  }
+  const policy = frame.record.policy;
+  if (!policy.length) {
+    el.innerHTML = '<div class="empty">No policy entries stored for this ply.</div>';
+    return;
+  }
+  const topProb = policy[0].probability || 1;
+  el.innerHTML = policy.map((entry, i) => {
+    const pct = (entry.probability * 100).toFixed(2) + "%";
+    const width = Math.max(1, (entry.probability / topProb) * 100);
+    return '<div class="policy-row' + (i === 0 ? " top" : "") + '">' +
+      '<span class="mv">' + escapeHtml(entry.label) + "</span>" +
+      '<span class="pct">' + pct + "</span>" +
+      '<div class="bar-track"><div class="bar-fill" style="width:' + width.toFixed(2) + '%"></div></div>' +
+      "</div>";
+  }).join("");
+}
+
+function renderValueChart() {
+  const svg = $("valueChart");
+  const shard = state.shard;
+  if (!shard || !shard.records.length) {
+    svg.innerHTML = "";
+    $("chartPly").textContent = "";
+    return;
+  }
+  const records = shard.records;
+  const n = records.length;
+  const W = 600, H = 130, padX = 14, padY = 14;
+  const x = (i) => (n === 1 ? W / 2 : padX + (i / (n - 1)) * (W - 2 * padX));
+  const y = (v) => (v > 0 ? padY : v < 0 ? H - padY : H / 2);
+  const parts = [];
+  parts.push('<line x1="0" y1="' + (H / 2) + '" x2="' + W + '" y2="' + (H / 2) + '" stroke="#2b3850" stroke-dasharray="4 4"/>');
+  parts.push('<line x1="0" y1="' + padY + '" x2="' + W + '" y2="' + padY + '" stroke="#1e2a3e"/>');
+  parts.push('<line x1="0" y1="' + (H - padY) + '" x2="' + W + '" y2="' + (H - padY) + '" stroke="#1e2a3e"/>');
+  const pts = records.map((rec, i) => [x(i), y(whitePerspective(rec))]);
+  if (pts.length > 1) {
+    parts.push('<polyline fill="none" stroke="#5aa9ff" stroke-width="1.5" opacity="0.65" points="' +
+      pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ") + '"/>');
+  }
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    const v = whitePerspective(rec);
+    const color = v > 0 ? "#4cd08a" : v < 0 ? "#ff6b6b" : "#8a97ad";
+    const isCurrent = state.current === i;
+    parts.push('<circle data-ply="' + i + '" cx="' + pts[i][0].toFixed(1) + '" cy="' + pts[i][1].toFixed(1) +
+      '" r="' + (isCurrent ? 5 : 2.6) + '" fill="' + (isCurrent ? "#ffd24a" : color) +
+      '" stroke="' + (isCurrent ? "#fff" : "none") + '" stroke-width="1.2"/>');
+  }
+  svg.innerHTML = parts.join("");
+  // Clicking a point jumps to that ply.
+  svg.querySelectorAll("circle").forEach((c) => {
+    c.addEventListener("click", () => {
+      pause();
+      goTo(Number(c.getAttribute("data-ply")));
+    });
+  });
+  $("chartPly").textContent = state.current < n ? "Current ply: " + records[state.current].ply : "Final position";
+}
+
+function renderAll() {
+  const frame = state.frames[state.current];
+  const total = state.frames.length;
+  $("plySlider").max = String(Math.max(0, total - 1));
+  $("plySlider").value = String(state.current);
+  $("plySlider").disabled = total === 0;
+  $("plyLabel").textContent = total === 0 ? "0 / 0" : state.current + " / " + (total - 1);
+  const controls = ["btnFirst", "btnPrev", "btnPlay", "btnNext", "btnLast", "btnFlip"];
+  const enabled = total > 0;
+  for (const id of controls) {
+    if (id === "btnPlay") $("btnPlay").disabled = !enabled;
+    else if (id === "btnFlip") $("btnFlip").disabled = false;
+    else $("btn" + id.slice(3)) && ($(id).disabled = !enabled);
+  }
+  $("btnFirst").disabled = !enabled || state.current === 0;
+  $("btnPrev").disabled = !enabled || state.current === 0;
+  $("btnNext").disabled = !enabled || state.current >= total - 1;
+  $("btnLast").disabled = !enabled || state.current >= total - 1;
+  renderBoard();
+  renderMoveBanner();
+  renderPlyInfo();
+  renderPolicy();
+  renderValueChart();
+  $("chartPly").textContent = frame && frame.record
+    ? "Current ply: " + frame.record.ply
+    : (frame ? "Final position" : "");
+}
+
+function goTo(index) {
+  if (!state.frames.length) return;
+  const clamped = Math.max(0, Math.min(state.frames.length - 1, index));
+  state.current = clamped;
+  renderAll();
+}
+
+function step(delta) {
+  goTo(state.current + delta);
+}
+
+function pause() {
+  state.playing = false;
+  if (state.timer) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  $("btnPlay").innerHTML = "&#9654; Play";
+}
+
+function play() {
+  if (!state.frames.length) return;
+  if (state.current >= state.frames.length - 1) goTo(0);
+  state.playing = true;
+  $("btnPlay").innerHTML = "&#10074;&#10074; Pause";
+  const tick = () => {
+    if (!state.playing) return;
+    if (state.current >= state.frames.length - 1) {
+      pause();
+      return;
+    }
+    step(1);
+    state.timer = setTimeout(tick, state.speedMs);
+  };
+  state.timer = setTimeout(tick, state.speedMs);
+}
+
+function togglePlay() {
+  if (state.playing) pause();
+  else play();
+}
+
+async function handleCgr(file) {
+  try {
+    pause();
+    setStatus("Reading " + file.name + "...", "");
+    const buffer = await file.arrayBuffer();
+    const shard = parseCgr(buffer);
+    state.shard = shard;
+    state.cgrName = file.name;
+    state.frames = buildFrames(shard);
+    state.current = 0;
+    updateSummary();
+    renderAll();
+    const warn = !shard.header.checksumOk || !shard.header.recordChecksumsOk
+      ? " (checksum mismatch)" : "";
+    setStatus("Loaded " + file.name + ": " + shard.records.length + " plies" + warn,
+      (!shard.header.checksumOk || !shard.header.recordChecksumsOk) ? "err" : "ok");
+  } catch (err) {
+    state.shard = null;
+    state.frames = [];
+    state.cgrName = file.name;
+    state.current = 0;
+    updateSummary();
+    renderAll();
+    setStatus("Cannot read " + file.name + ": " + err.message, "err");
+  }
+}
+
+async function handleJson(file) {
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    state.sidecar = data;
+    state.jsonName = file.name;
+    updateSummary();
+    if (state.shard) setStatus("Loaded sidecar " + file.name + ".", "ok");
+    else setStatus("Loaded sidecar " + file.name + ". Now choose the .cgr shard.", "");
+  } catch (err) {
+    state.sidecar = null;
+    state.jsonName = file.name;
+    updateSummary();
+    setStatus("Cannot read sidecar " + file.name + ": " + err.message, "err");
+  }
+}
+
+function init() {
+  $("cgrFile").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleCgr(file);
+  });
+  $("jsonFile").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleJson(file);
+  });
+  $("btnFirst").addEventListener("click", () => { pause(); goTo(0); });
+  $("btnPrev").addEventListener("click", () => { pause(); step(-1); });
+  $("btnNext").addEventListener("click", () => { pause(); step(1); });
+  $("btnLast").addEventListener("click", () => { pause(); goTo(state.frames.length - 1); });
+  $("btnPlay").addEventListener("click", togglePlay);
+  $("btnFlip").addEventListener("click", () => {
+    state.flipped = !state.flipped;
+    renderBoard();
+  });
+  $("plySlider").addEventListener("input", (e) => { pause(); goTo(Number(e.target.value)); });
+  $("speedSlider").addEventListener("input", (e) => {
+    state.speedMs = Number(e.target.value);
+    $("speedLabel").textContent = state.speedMs + " ms";
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    if (e.key === "ArrowLeft") { pause(); step(-1); }
+    else if (e.key === "ArrowRight") { pause(); step(1); }
+    else if (e.key === "Home") { pause(); goTo(0); }
+    else if (e.key === "End") { pause(); goTo(state.frames.length - 1); }
+    else if (e.key === " ") { e.preventDefault(); togglePlay(); }
+  });
+  renderAll();
+}
+
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+}
+// Expose helpers for tests under Node.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { parseCgr, decodeBoard, buildFrames, applyMove, whitePerspective, squareName, formatMove, crc32 };
+}
+</script>
+</body>
+</html>

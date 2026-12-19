@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import json
+import struct
+import zlib
 
 import numpy as np
 import pytest
 
-from chessgo.constants import ENCODED_BYTES, INVALID_POLICY_INDEX, REPLAY_TOPK
+from chessgo.constants import (
+    ENCODED_BYTES,
+    INVALID_POLICY_INDEX,
+    MAX_POLICY_INDEX,
+    REPLAY_MAX_LEGAL_MOVES,
+    REPLAY_RECORD_SIZE,
+    REPLAY_TOPK,
+    REPLAY_VERSION,
+)
 from chessgo.encoding import (
     decode_policy_index,
     encode_policy_index,
@@ -86,33 +96,54 @@ def test_replay_shard_roundtrip_crc_and_sidecar(tmp_path) -> None:
     policy_prob = np.zeros((count, REPLAY_TOPK), dtype=np.uint16)
     policy_index[:, 0] = [0, 4099, 8192, 12290, 19519]
     policy_prob[:, 0] = [65535, 40000, 32768, 10000, 1]
+    legal_count = np.array([3, 4, 2, 5, 3], dtype=np.uint16)
+    legal_index = np.full((count, REPLAY_MAX_LEGAL_MOVES), INVALID_POLICY_INDEX, dtype=np.uint16)
+    legal_choices = [
+        [0, 1, 63],
+        [4099, 4098, 4100, 5000],
+        [8192, 8193],
+        [12290, 12291, 12292, 12293, 20000],
+        [19519, 19518, 19517],
+    ]
+    for row, choices in enumerate(legal_choices):
+        legal_index[row, : len(choices)] = choices
     values = np.array([-1, 0, 1, 1, -1], dtype=np.int8)
+    flags = np.array([0, 1, 2, 3, 1], dtype=np.uint8)
     info = write_replay_shard(
         path,
         planes=planes,
         policy_index=policy_index,
         policy_probability=policy_prob,
+        legal_move_count=legal_count,
+        legal_move_index=legal_index,
         values=values,
+        flags=flags,
         generation=3,
         worker_id=2,
         game_id=0x02000001,
         seed=123456789,
     )
     assert info.record_count == count
-    assert path.stat().st_size == 64 + count * 592
+    assert info.version == REPLAY_VERSION == 2
+    assert path.stat().st_size == 64 + count * REPLAY_RECORD_SIZE == 64 + count * 1108
 
     header = read_replay_header(path)
     assert header.record_count == count
     assert header.generation == 3
     assert header.worker_id == 2
     assert header.seed == 123456789
+    assert header.version == 2 and header.record_size == 1108
 
     parsed_info, records = read_replay_shard(path, verify_records=True)
     assert parsed_info.crc32 == info.crc32 == header.crc32
     np.testing.assert_array_equal(records["planes"], planes)
     np.testing.assert_array_equal(records["policy_index"], policy_index)
     np.testing.assert_array_equal(records["policy_probability"], policy_prob)
+    np.testing.assert_array_equal(records["legal_move_count"], legal_count)
+    np.testing.assert_array_equal(records["legal_move_index"], legal_index)
+    np.testing.assert_array_equal(records["reserved"], np.zeros(count, dtype=np.uint16))
     np.testing.assert_array_equal(records["value"], values)
+    np.testing.assert_array_equal(records["flags"], flags)
     np.testing.assert_array_equal(records["ply"], np.arange(count))
     assert records["game_id"].tolist() == [0x02000001] * count
     assert records["generation"].tolist() == [3] * count
@@ -137,9 +168,9 @@ def test_replay_shard_roundtrip_crc_and_sidecar(tmp_path) -> None:
     assert entries[0]["sidecar"] == path.name + ".json"
     assert entries[0]["size_bytes"] == path.stat().st_size
 
-    # Flip one payload byte: both shard CRC and (after recomputing nothing) read fail.
+    # Flip one payload byte: shard CRC fails.
     corrupted = bytearray(path.read_bytes())
-    corrupted[64 + 588] ^= 0xFF
+    corrupted[64 + 1104] ^= 0xFF
     bad_path = tmp_path / "bad.cgr"
     bad_path.write_bytes(bytes(corrupted))
     with pytest.raises(ReplayFormatError):
@@ -152,29 +183,107 @@ def test_replay_shard_roundtrip_crc_and_sidecar(tmp_path) -> None:
         load_sidecar_entries(tmp_path)
 
 
-def test_write_replay_shard_rejects_invalid_policies(tmp_path) -> None:
+def test_replay_v2_record_crc_reserved_and_reader_validation(tmp_path) -> None:
+    path = tmp_path / "valid.cgr"
+    make_synthetic_shard(path, 2, seed=11, generation=1)
+    original = path.read_bytes()
+
+    def rewrite_with_crcs(mutate) -> Path:
+        data = bytearray(original)
+        mutate(data)
+        count = struct.unpack_from("<I", data, 12)[0]
+        for index in range(count):
+            start = 64 + index * REPLAY_RECORD_SIZE
+            row = memoryview(data)[start : start + REPLAY_RECORD_SIZE]
+            struct.pack_into("<I", data, start + 1104, zlib.crc32(row[:1104]) & 0xFFFFFFFF)
+        payload = bytes(data[64:])
+        struct.pack_into("<I", data, 36, zlib.crc32(payload) & 0xFFFFFFFF)
+        target = tmp_path / "mutated.cgr"
+        target.write_bytes(bytes(data))
+        return target
+
+    # Payload byte changed and shard CRC recomputed, but record CRC left stale.
+    data = bytearray(original)
+    data[64 + 3] ^= 0x01
+    struct.pack_into("<I", data, 36, zlib.crc32(bytes(data[64:])) & 0xFFFFFFFF)
+    stale = tmp_path / "stale_record_crc.cgr"
+    stale.write_bytes(bytes(data))
+    with pytest.raises(ReplayFormatError, match="record checksum"):
+        read_replay_shard(stale)
+
+    # Reserved field must be zero even with valid shard and record CRCs.
+    reserved = rewrite_with_crcs(lambda buf: buf.__setitem__(64 + 590, 1))
+    with pytest.raises(ReplayFormatError, match="reserved"):
+        read_replay_shard(reserved)
+
+    # Active legal count/index invariants are also checked on read.
+    def invalid_active(buf) -> None:
+        buf[64 + 588] = 2  # count=2 but slot 1 remains 0xFFFF padding
+
+    illegal = rewrite_with_crcs(invalid_active)
+    with pytest.raises(ReplayFormatError):
+        read_replay_shard(illegal)
+
+
+def test_write_replay_shard_rejects_invalid_policies_and_legal_fields(tmp_path) -> None:
     planes = np.zeros((1, ENCODED_BYTES), dtype=np.uint8)
     policy_index = np.full((1, REPLAY_TOPK), INVALID_POLICY_INDEX, dtype=np.uint16)
     policy_prob = np.zeros((1, REPLAY_TOPK), dtype=np.uint16)
+    legal_count = np.array([1], dtype=np.uint16)
+    legal_index = np.full((1, REPLAY_MAX_LEGAL_MOVES), INVALID_POLICY_INDEX, dtype=np.uint16)
+    legal_index[0, 0] = 5
+
+    def write(**overrides):
+        kwargs = {
+            "planes": planes,
+            "policy_index": policy_index,
+            "policy_probability": policy_prob,
+            "legal_move_count": legal_count,
+            "legal_move_index": legal_index,
+            "values": np.zeros(1, dtype=np.int8),
+        }
+        kwargs.update(overrides)
+        return write_replay_shard(tmp_path / "bad.cgr", **kwargs)
+
     policy_index[0, 0] = 5 << 12
     with pytest.raises(ValueError):
-        write_replay_shard(
-            tmp_path / "bad.cgr",
-            planes=planes,
-            policy_index=policy_index,
-            policy_probability=policy_prob,
-            values=np.zeros(1, dtype=np.int8),
-        )
+        write()
     policy_index[0, 0] = INVALID_POLICY_INDEX
     policy_prob[0, 0] = 1
     with pytest.raises(ValueError):
-        write_replay_shard(
-            tmp_path / "bad.cgr",
-            planes=planes,
-            policy_index=policy_index,
-            policy_probability=policy_prob,
-            values=np.zeros(1, dtype=np.int8),
-        )
+        write()
+    policy_prob[0, 0] = 0
+
+    # Duplicate target index.
+    policy_index[0, 0] = 5
+    policy_index[0, 1] = 5
+    with pytest.raises(ValueError):
+        write()
+    policy_index[0, 1] = INVALID_POLICY_INDEX
+
+    # Legal list count over capacity.
+    with pytest.raises(ValueError):
+        write(legal_move_count=np.array([REPLAY_MAX_LEGAL_MOVES + 1], dtype=np.uint16))
+    # Active entry invalid.
+    bad = legal_index.copy()
+    bad[0, 0] = INVALID_POLICY_INDEX
+    with pytest.raises(ValueError):
+        write(legal_move_index=bad)
+    # Active entry non-canonical.
+    bad = legal_index.copy()
+    bad[0, 0] = MAX_POLICY_INDEX + 1
+    with pytest.raises(ValueError):
+        write(legal_move_index=bad)
+    # Inactive entry not padded with 0xFFFF.
+    bad = legal_index.copy()
+    bad[0, 1] = 6
+    with pytest.raises(ValueError):
+        write(legal_move_index=bad)
+    # Duplicate active legal move.
+    bad = legal_index.copy()
+    bad[0, 1] = 5
+    with pytest.raises(ValueError):
+        write(legal_move_count=np.array([2], dtype=np.uint16), legal_move_index=bad)
 
 
 def test_replay_buffer_sampling_and_trimming(tmp_path) -> None:
@@ -189,18 +298,38 @@ def test_replay_buffer_sampling_and_trimming(tmp_path) -> None:
     assert buffer.add_shard_file(shard_a).record_count == 10
     buffer.add_shard_file(shard_b, verify_records=True)
     assert buffer.total_positions == 22
-    assert buffer.stats() == {"shards": 2, "positions": 22, "generations": [0, 1]}
+    assert buffer.stats() == {
+        "shards": 2,
+        "positions": 22,
+        "generations": [0, 1],
+        "generationMin": 0,
+        "generationMax": 1,
+        "adjudicatedPositions": 0,
+        "adjudicatedFraction": 0.0,
+    }
 
     batch = buffer.sample_batch(16, rng=np.random.default_rng(3))
     assert batch["planes"].shape == (16, 56, 8, 8)
     assert set(np.unique(batch["planes"]).tolist()) <= {0.0, 1.0}
     assert batch["policy_index"].shape == (16, REPLAY_TOPK)
     assert batch["policy_probability"].shape == (16, REPLAY_TOPK)
-    assert batch["value"].shape == (16,)
+    assert batch["legal_move_count"].shape == (16,)
+    assert batch["legal_move_index"].shape == (16, REPLAY_MAX_LEGAL_MOVES)
+    for key in ("value", "flags", "generation", "game_id", "ply"):
+        assert batch[key].shape == (16,)
     assert set(np.unique(batch["value"]).tolist()) <= {-1, 0, 1}
     valid = batch["policy_index"] != INVALID_POLICY_INDEX
     assert np.all(batch["policy_probability"][~valid] == 0.0)
     assert np.all((batch["policy_probability"] >= 0.0) & (batch["policy_probability"] <= 1.0))
+    slot_positions = np.arange(REPLAY_MAX_LEGAL_MOVES)[None, :]
+    active = slot_positions < batch["legal_move_count"][:, None]
+    assert np.all(batch["legal_move_index"][~active] == INVALID_POLICY_INDEX)
+    assert np.all((batch["legal_move_index"][active] >= 0) & (batch["legal_move_index"][active] <= MAX_POLICY_INDEX))
+    for row in range(16):
+        row_active = batch["legal_move_index"][row, active[row]].tolist()
+        assert len(row_active) == len(set(row_active))
+        target_indices = set(batch["policy_index"][row, valid[row]].tolist())
+        assert target_indices <= set(row_active)
 
     trimmed = ReplayBuffer(max_positions=15)
     trimmed.add_shard_file(shard_a)
@@ -209,3 +338,43 @@ def test_replay_buffer_sampling_and_trimming(tmp_path) -> None:
     assert [info.generation for info in trimmed.shard_infos] == [1]
     with pytest.raises(ValueError):
         ReplayBuffer().sample_batch(4)
+    with pytest.raises(ValueError):
+        ReplayBuffer(recent_fraction=1.5)
+    with pytest.raises(ValueError):
+        ReplayBuffer(recent_generations=0)
+
+
+def test_replay_buffer_recency_mixture_metadata_and_no_replacement(tmp_path) -> None:
+    buffer = ReplayBuffer(recent_fraction=0.6, recent_generations=2)
+    for generation in range(6):
+        shard = tmp_path / f"g{generation}.cgr"
+        flags = np.full(10, 2 if generation % 2 else 0, dtype=np.uint8)
+        make_synthetic_shard(
+            shard,
+            10,
+            seed=100 + generation,
+            generation=generation,
+            game_id=1000 + generation,
+            flags=flags,
+        )
+        buffer.add_shard_file(shard, verify_records=True)
+
+    batch = buffer.sample_batch(10, rng=np.random.default_rng(123))
+    assert 10 * REPLAY_MAX_LEGAL_MOVES == batch["legal_move_index"].size
+    # 60% of the batch (6) comes from the last two generations; 4 from older replay.
+    assert np.all(np.isin(batch["generation"][:6], [4, 5]))
+    assert np.all(np.isin(batch["generation"][6:], [0, 1, 2, 3]))
+    assert np.all(np.isin(batch["flags"], [0, 2]))
+    for generation in range(6):
+        rows = batch["generation"] == generation
+        if np.any(rows):
+            assert np.all(batch["game_id"][rows] == 1000 + generation)
+    # Both pools are larger than the requested counts, so every sampled row is unique.
+    fingerprints = [batch["planes"][row].tobytes() for row in range(10)]
+    assert len(set(fingerprints)) == 10
+    # A recent_fraction of 1.0 draws exclusively from recent generations.
+    recent_only = ReplayBuffer(recent_fraction=1.0, recent_generations=1)
+    for path in buffer.shard_paths:
+        recent_only.add_shard_file(path)
+    recent_batch = recent_only.sample_batch(8, rng=np.random.default_rng(5))
+    assert set(recent_batch["generation"].tolist()) == {5}

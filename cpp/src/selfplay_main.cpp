@@ -18,13 +18,16 @@ void printUsage(std::ostream& out) {
     out << "Usage: chessgo-selfplay [options]\n"
            "  --evaluator uniform|material|neural   evaluator (default neural; non-neural is for tests only)\n"
            "  --games N                             games to play (default 1)\n"
+           "  --concurrent-games N                  games interleaved per worker via a coalescing evaluator (default 1)\n"
            "  --visits N                            MCTS visits per move (default 64)\n"
-           "  --batch N                             batched leaf evaluations per call (default 8)\n"
+           "  --batch N                             batched leaf evaluations per call (default 4)\n"
            "  --temperature-plies N                 exploratory plies (default 12)\n"
            "  --temperature F                       sampling temperature (default 1.0)\n"
            "  --c-puct F                            PUCT constant (default 1.5)\n"
            "  --dirichlet-alpha F                   root Dirichlet alpha (default 0.3)\n"
            "  --dirichlet-epsilon F                 root Dirichlet epsilon (default 0.25)\n"
+           "  --fpu-reduction F                     FPU reduction for unvisited children (default 0.15)\n"
+           "  --fpu-value F                         absolute unvisited-child Q when reduction is 0 (default 0)\n"
            "  --max-plies N                         adjudication cap (default 512)\n"
            "  --seed N                              base RNG seed\n"
            "  --worker-id N                         worker index\n"
@@ -88,6 +91,8 @@ CliOptions parseArgs(int argc, char** argv) {
             options.evaluator = requireValue(argc, argv, i, flag);
         } else if (flag == "--games") {
             options.config.games = parseInt(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--concurrent-games") {
+            options.config.concurrentGames = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--visits") {
             options.config.visits = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--batch") {
@@ -102,6 +107,10 @@ CliOptions parseArgs(int argc, char** argv) {
             options.config.dirichletAlpha = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--dirichlet-epsilon") {
             options.config.dirichletEpsilon = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--fpu-reduction") {
+            options.config.fpuReduction = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--fpu-value") {
+            options.config.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--max-plies") {
             options.config.maxPlies = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--seed") {
@@ -130,6 +139,9 @@ CliOptions parseArgs(int argc, char** argv) {
     }
     if (options.config.games <= 0) {
         throw std::invalid_argument("--games must be positive");
+    }
+    if (options.config.concurrentGames < 1 || options.config.concurrentGames > 64) {
+        throw std::invalid_argument("--concurrent-games must be in [1, 64]");
     }
     if (options.config.visits <= 0) {
         throw std::invalid_argument("--visits must be positive");
@@ -173,7 +185,12 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(3) << "{\"games\":" << summary.games
                   << ",\"positions\":" << summary.positions << ",\"whiteWins\":" << summary.whiteWins
                   << ",\"blackWins\":" << summary.blackWins << ",\"draws\":" << summary.draws
-                  << ",\"adjudicated\":" << summary.adjudicated << ",\"elapsedMs\":" << summary.elapsedMs
+                  << ",\"adjudicated\":" << summary.adjudicated << ",\"checkmates\":" << summary.checkmates
+                  << ",\"stalemates\":" << summary.stalemates
+                  << ",\"insufficientMaterial\":" << summary.insufficientMaterial
+                  << ",\"fiftyMoveRule\":" << summary.fiftyMoveRule
+                  << ",\"threefoldRepetition\":" << summary.threefoldRepetition
+                  << ",\"elapsedMs\":" << summary.elapsedMs
                   << ",\"positionsPerSecond\":" << positionsPerSecond << ",\"gamesPerHour\":" << gamesPerHour
                   << "}\n";
         return 0;

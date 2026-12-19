@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,15 @@ Move findUci(const Board& board, const std::string& uci) {
 
 std::uint64_t rankMask(int rank) {
     return 0xFFULL << (rank * 8);
+}
+
+int popcount64(std::uint64_t value) {
+    int count = 0;
+    while (value != 0) {
+        count += static_cast<int>(value & 1ULL);
+        value >>= 1;
+    }
+    return count;
 }
 
 }  // namespace encoding_detail
@@ -174,6 +184,14 @@ TEST(encoding_halfmove_and_repetition_planes) {
     CHECK_EQ(encodePosition(quiet49).planes[53], 0ULL);
     CHECK_EQ(encodePosition(quiet50).planes[53], ~0ULL);
 
+    // Plane 55 thermometer: popcount grows with the clock (ceil(63*c/100)
+    // bits), and bit 63 (threefold) is clear in these quiet positions.
+    CHECK_EQ(encodePosition(boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 0 60")).planes[55], 0ULL);
+    CHECK_EQ(encoding_detail::popcount64(encodePosition(quiet49).planes[55]), 31);
+    CHECK_EQ(encoding_detail::popcount64(encodePosition(quiet50).planes[55]), 32);
+    CHECK((encodePosition(quiet50).planes[55] & (1ULL << 63)) == 0);
+    CHECK_EQ(encoding_detail::popcount64(encodePosition(boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 100 60")).planes[55]), 63);
+
     Game game;
     REQUIRE(game.playUci("g1f3"));
     REQUIRE(game.playUci("g8f6"));
@@ -193,9 +211,11 @@ TEST(encoding_halfmove_and_repetition_planes) {
     REQUIRE(game.playUci("g8f6"));
     REQUIRE(game.playUci("f3g1"));
     REQUIRE(game.playUci("f6g8"));
-    // Third occurrence is still represented by the binary withdrawal flag.
+    // Third occurrence is still represented by the binary withdrawal flag,
+    // and plane 55 bit 63 now marks "occurred at least twice before".
     CHECK(game.board().isRepetition(2));
     CHECK_EQ(encodePosition(game.board()).planes[54], ~0ULL);
+    CHECK((encodePosition(game.board()).planes[55] & (1ULL << 63)) != 0);
 }
 
 TEST(encoding_policy_index_squares_promotions_castling) {
@@ -429,6 +449,76 @@ TEST(encoding_make_policy_target_quantization_and_sorting) {
     CHECK(makePolicyTarget({}, Color::WHITE, 32).empty());
     CHECK(makePolicyTarget(visits, Color::WHITE, 0).empty());
     CHECK(makePolicyTarget(visits, Color::WHITE, -3).empty());
+}
+
+TEST(encoding_make_legal_move_indices_sorted_unique_and_capacity) {
+    Game white;
+    const std::vector<Move> legalWhite = white.legalMoves();
+    REQUIRE(legalWhite.size() == 20);
+
+    // Feed visits in reverse order to verify the returned indices are sorted.
+    std::vector<MoveVisit> visits;
+    visits.reserve(legalWhite.size());
+    for (std::size_t i = legalWhite.size(); i-- > 0;) {
+        visits.push_back(MoveVisit{legalWhite[i], 0, 0.0});
+    }
+    const std::vector<std::uint16_t> indices = makeLegalMoveIndices(visits, Color::WHITE);
+    REQUIRE(indices.size() == 20);
+    CHECK(std::is_sorted(indices.begin(), indices.end()));
+    CHECK(std::adjacent_find(indices.begin(), indices.end()) == indices.end());
+    std::set<std::uint16_t> expected;
+    for (const Move move : legalWhite) {
+        expected.insert(policyIndex(move, Color::WHITE));
+    }
+    CHECK_EQ(expected.size(), static_cast<std::size_t>(20));
+    for (const std::uint16_t index : indices) {
+        CHECK(index != kInvalidPolicyIndex);
+        CHECK(index <= kMaxPolicyIndex);
+        CHECK_EQ(expected.count(index), static_cast<std::size_t>(1));
+        const PolicyIndexParts parts = decodePolicyIndex(index);
+        CHECK(parts.from >= 0 && parts.from < 64);
+        CHECK(parts.to >= 0 && parts.to < 64);
+        CHECK(parts.promoClass >= 0 && parts.promoClass <= 4);
+    }
+
+    // Black to move after 1.e4 uses Black's rank-flipped orientation.
+    Game black;
+    REQUIRE(black.playUci("e2e4"));
+    const std::vector<Move> legalBlack = black.legalMoves();
+    REQUIRE(legalBlack.size() == 20);
+    std::vector<MoveVisit> blackVisits;
+    blackVisits.reserve(legalBlack.size());
+    for (const Move move : legalBlack) {
+        blackVisits.push_back(MoveVisit{move, 0, 0.0});
+    }
+    const std::vector<std::uint16_t> blackIndices = makeLegalMoveIndices(blackVisits, Color::BLACK);
+    REQUIRE(blackIndices.size() == 20);
+    CHECK(std::is_sorted(blackIndices.begin(), blackIndices.end()));
+    CHECK(std::adjacent_find(blackIndices.begin(), blackIndices.end()) == blackIndices.end());
+    std::set<std::uint16_t> expectedBlack;
+    for (const Move move : legalBlack) {
+        expectedBlack.insert(policyIndex(move, Color::BLACK));
+    }
+    CHECK_EQ(expectedBlack.size(), static_cast<std::size_t>(20));
+    for (const std::uint16_t index : blackIndices) {
+        CHECK_EQ(expectedBlack.count(index), static_cast<std::size_t>(1));
+    }
+
+    CHECK(makeLegalMoveIndices({}, Color::WHITE).empty());
+
+    // Duplicate moves are rejected.
+    std::vector<MoveVisit> duplicates;
+    duplicates.push_back(MoveVisit{legalWhite[0], 0, 0.0});
+    duplicates.push_back(MoveVisit{legalWhite[0], 0, 0.0});
+    CHECK_THROWS_AS(makeLegalMoveIndices(duplicates, Color::WHITE), std::runtime_error);
+
+    // More than kMaxLegalMoves entries are rejected before indexing.
+    std::vector<MoveVisit> tooMany;
+    tooMany.reserve(static_cast<std::size_t>(kMaxLegalMoves) + 1);
+    for (int i = 0; i <= kMaxLegalMoves; ++i) {
+        tooMany.push_back(MoveVisit{legalWhite[0], 0, 0.0});
+    }
+    CHECK_THROWS_AS(makeLegalMoveIndices(tooMany, Color::WHITE), std::runtime_error);
 }
 
 }  // namespace chessgo::test

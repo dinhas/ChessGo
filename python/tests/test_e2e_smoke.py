@@ -29,7 +29,7 @@ from chessgo.config import config_from_dict, load_config, config_to_dict  # noqa
 from chessgo.orchestrator import Binaries, SessionRunner  # noqa: E402
 from chessgo.replay import load_sidecar_entries, read_replay_shard  # noqa: E402
 from chessgo.state import LocalStateStore  # noqa: E402
-from chessgo.trainer import read_checkpoint_metadata  # noqa: E402
+from chessgo.trainer import read_checkpoint_metadata, training_steps_for_generation  # noqa: E402
 
 
 def _e2e_overrides(state_dir: Path, max_generations: int) -> dict:
@@ -55,7 +55,8 @@ def _e2e_overrides(state_dir: Path, max_generations: int) -> dict:
         "selfplay.max_plies": 24,
         "selfplay.timeout_seconds": 180.0,
         "train.batch_size": 16,
-        "train.train_steps_per_generation": 3,
+        "train.replay_ratio": 3.0,
+        "train.min_train_steps_per_generation": 1,
         "train.warmup_steps": 2,
         "train.decay_steps": 200,
         "train.amp": False,
@@ -105,17 +106,41 @@ def run_e2e(selfplay: Path, match: Path, work_dir: Path | None = None, *, keep: 
         )
         assert report1["verifiedRestore"] is True
         assert report1["session"] == 1 and report1["generation"] == 1
-        assert report1["globalStep"] == 3 and report1["generationsRun"] == 1
+        assert report1["generationsRun"] == 1
         assert report1["replayShards"] == 2 and report1["replayPositions"] >= 2
         gen1 = report1["generations"][0]
         assert gen1["selfplay"]["games"] == 2
         assert gen1["selfplay"]["inference"]["requests"] > 0
         assert gen1["selfplay"]["inference"]["positions"] > 0
+        gen1_positions = int(gen1["selfplay"]["positions"])
+        expected_steps1 = training_steps_for_generation(gen1_positions, config1.train)
+        assert expected_steps1 >= config1.train.min_train_steps_per_generation
+        assert report1["globalStep"] == expected_steps1
         train1 = gen1["train"]
-        assert train1["steps"] == 3 and train1["samples"] == 48
-        for key in ("total_loss", "policy_loss", "value_loss"):
+        assert train1["steps"] == expected_steps1
+        assert train1["samples"] == expected_steps1 * config1.train.batch_size
+        assert train1["newPositions"] == gen1_positions
+        assert train1["batchSize"] == config1.train.batch_size
+        assert train1["globalStep"] == expected_steps1
+        assert train1["presentationsPerNewPosition"] == round(
+            train1["samples"] / gen1_positions, 4
+        )
+        for key in (
+            "total_loss",
+            "policy_loss",
+            "value_loss",
+            "policy_top1_accuracy",
+            "policy_confidence",
+            "policy_entropy",
+            "policy_target_entropy",
+            "adjudicated_fraction",
+            "replay_generation_mean",
+            "replay_generation_min",
+            "replay_generation_max",
+        ):
             assert key in train1 and train1[key] == train1[key], (key, train1)  # not NaN
-            assert train1[key] >= 0.0
+            if key.endswith("_loss"):
+                assert train1[key] >= 0.0
         assert len(gen1["eval"]) == 2
         assert [entry["opponentLabel"] for entry in gen1["eval"]] == ["random", "champion"]
         for entry in gen1["eval"]:
@@ -133,15 +158,17 @@ def run_e2e(selfplay: Path, match: Path, work_dir: Path | None = None, *, keep: 
             info, records = read_replay_shard(shard_path, verify_records=True)
             assert info.record_count == entry["records"] == len(records) > 0
             assert info.generation == 1
+            assert min(records["legal_move_count"].tolist()) >= 1
             total_records += len(records)
         assert total_records == report1["replayPositions"]
         manifest1 = store.load_manifest()
         assert manifest1 is not None
         assert manifest1["generation"] == 1 and manifest1["session"] == 1
         assert manifest1["run_id"] == report1["runId"]
+        assert manifest1["global_step"] == expected_steps1
         checkpoint1 = work_dir / "work1" / "checkpoints" / Path(manifest1["checkpoint"]["path"]).name
         metadata1 = read_checkpoint_metadata(checkpoint1)
-        assert metadata1["generation"] == 1 and metadata1["global_step"] == 3
+        assert metadata1["generation"] == 1 and metadata1["global_step"] == expected_steps1
         print(
             f"[ok] session 1: gen=1 positions={report1['replayPositions']} "
             f"loss={train1['total_loss']:.4f} verified={report1['verifiedRestore']}"
@@ -156,21 +183,30 @@ def run_e2e(selfplay: Path, match: Path, work_dir: Path | None = None, *, keep: 
         assert report2["verifiedRestore"] is True
         assert report2["runId"] != report1["runId"]
         assert report2["session"] == 2 and report2["generation"] == 2
-        assert report2["globalStep"] == 6 and report2["generationsRun"] == 1
+        assert report2["generationsRun"] == 1
         assert report2["replayShards"] == 4
         assert report2["replayPositions"] > report1["replayPositions"]
         assert [entry["generation"] for entry in report2["generations"]] == [2]
         assert len(report2["generations"][0]["eval"]) == 2
+        gen2 = report2["generations"][0]
+        gen2_positions = int(gen2["selfplay"]["positions"])
+        expected_steps2 = training_steps_for_generation(gen2_positions, config2.train)
+        expected_global_step2 = expected_steps1 + expected_steps2
+        assert report2["globalStep"] == expected_global_step2
         manifest2 = store.load_manifest()
         assert manifest2 is not None
         assert manifest2["generation"] == 2 and manifest2["session"] == 2
         assert manifest2["run_id"] == report2["runId"]
+        assert manifest2["global_step"] == expected_global_step2
         assert len(manifest2["replay_shards"]) == 4
         # Restore verification downloaded and evaluated the published checkpoint.
         assert (work_dir / "work2" / "verify").is_dir()
         assert list((work_dir / "work2" / "verify").glob("*.pt"))
-        train2 = report2["generations"][0]["train"]
-        assert train2["steps"] == 3
+        train2 = gen2["train"]
+        assert train2["steps"] == expected_steps2
+        assert train2["samples"] == expected_steps2 * config2.train.batch_size
+        assert train2["newPositions"] == gen2_positions
+        assert train2["globalStep"] == expected_global_step2
         for key in ("total_loss", "policy_loss", "value_loss"):
             assert train2[key] == train2[key] and train2[key] >= 0.0
         print(

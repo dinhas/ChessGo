@@ -2,35 +2,47 @@
 
 [![CI](https://github.com/dinhas/ChessGo/actions/workflows/ci.yml/badge.svg)](https://github.com/dinhas/ChessGo/actions/workflows/ci.yml)
 
-A chess engine built from scratch around **AlphaZero-style reinforcement
-learning**: self-play with PUCT Monte-Carlo tree search generates its own games,
-a neural network learns policy and value from those games only, and better
-search then generates better games.
+A neural chess engine with a C++ rules/search core and a PyTorch policy/value
+network. The project began as a pure AlphaZero-style self-play RL loop; the
+current **v1 plan is supervised-learning-first** (train on public chess data
+and/or engine labels, with optional self-play RL fine-tuning on the same
+network) so a complete playable engine can ship sooner. See
+[`PLAN.md`](PLAN.md) and ADR-009 in [`docs/decisions.md`](docs/decisions.md).
 
-The goal is the **strongest pure-from-scratch engine achievable within the free
-Kaggle quota** (2× T4, 4 CPU cores, 20 h/week) over roughly six months, with a
-clean scale-up path to rented GPUs later. It is **not** a claim to beat
-Stockfish 19; the honest arithmetic and full design live in [`PLAN.md`](PLAN.md).
+The original long-term goal was the **strongest pure-from-scratch engine
+achievable within the free Kaggle quota** (2× T4, 4 CPU cores, 20 h/week); that
+remains an optional advanced track, not the v1 gate. It is **not** a claim to
+beat Stockfish 19; the honest arithmetic and full design live in
+[`PLAN.md`](PLAN.md).
 
-## Status — Phase 2 implemented (2026-12-19)
+## Status — Phase 2 implemented (2026-12-19); v1 plan is SL-first
 
-Phase 2 adds the end-to-end tiny RL loop: C++ self-play and match binaries, a
-Python Mini network and trainer, a local TCP inference bridge, a replay store
-and a stateless Kaggle session orchestrator. The first real Kaggle smoke
-session is the remaining exit step (it needs the user's private Hugging Face
-repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.md)).
+Phase 2 adds the end-to-end tiny self-play RL loop: C++ self-play and match
+binaries, a Python Mini network and trainer, a local TCP inference bridge, a
+replay store and a stateless Kaggle session orchestrator. The v1 plan
+(ADR-009) now pivots the critical path to **supervised learning**: the existing
+encoding, replay v2, model, trainer, checkpoint and evaluation code are reused,
+while an SL data importer, SL training script and neural UCI path are the next
+implementation items. The earlier first Kaggle smoke session remains useful
+for throughput/RL validation but is no longer the v1 gate (it needs the user's
+private Hugging Face repo, token and 2×T4 quota; see
+[`docs/kaggle-runbook.md`](docs/kaggle-runbook.md)).
 
 **C++ (`cpp/`):**
 
 - **Position encoding and replay** (`encoding.cpp`, `replay.cpp`): 56-plane
   bit-packed positions, canonical 16-bit policy indices, top-32 quantised
-  policy targets, and fixed-size 592-byte replay records in 64-byte-header
-  shards with per-record and whole-shard CRC32 plus JSON sidecars. Specs:
-  [`docs/encoding.md`](docs/encoding.md), [`docs/replay.md`](docs/replay.md).
+  policy targets, and replay v2: fixed-size 1108-byte records carrying the
+  full legal-move set (`legalMoveCount`, 256-slot `legalMoveIndex`) in
+  64-byte-header shards with per-record and whole-shard CRC32 plus JSON
+  sidecars. Specs: [`docs/encoding.md`](docs/encoding.md),
+  [`docs/replay.md`](docs/replay.md).
 - **Batched MCTS and self-play** (`mcts.cpp`, `selfplay.cpp`,
-  `selfplay_main.cpp`): `searchBatched()` with virtual loss and leaf
-  deduplication, one game per worker, Dirichlet root noise, temperature
-  sampling, ply-cap adjudication as a training draw, and `chessgo-selfplay`
+  `selfplay_main.cpp`): `searchBatched()` with virtual loss, pending-leaf
+  dedupe/expand guards and configurable first-play urgency, several
+  interleaved games per worker merged by a coalescing evaluator at low
+  intra-game batch sizes, Dirichlet root noise, temperature sampling,
+  ply-cap adjudication as a training draw, and `chessgo-selfplay`
   writing shards and sidecars.
 - **Neural bridge and match runner** (`neural_client.cpp`, `match.cpp`,
   `match_main.cpp`): `CGN1` TCP client with lazy connect and one transport
@@ -42,15 +54,24 @@ repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.
 **Python (`python/chessgo/`, `python/scripts/`):**
 
 - **Encoding/replay helpers and Mini network** (`encoding.py`, `replay.py`,
-  `model.py`): NumPy replay reader/writer with integrity checks, replay window
-  sampling, and the 4-block × 64-channel residual Mini network (GroupNorm) with
-  a factorized from/to policy head (4096 logits + 4 promotion biases) and a WDL
-  value head used as `Q = P(win) - P(loss)`.
-- **Trainer** (`trainer.py`): SGD + Nesterov with weight decay on 2D+ params,
-  linear warmup + cosine LR as a pure function of global step, support-softmax
-  policy CE over the sparse top-32 targets, 3-way WDL CE, gradient clipping,
-  AMP `GradScaler`, and atomic checkpoints containing model, optimizer, scaler,
-  global step, RNG states and configs.
+  `model.py`): NumPy replay v2 reader/writer with integrity checks (header,
+  shard and per-record CRC32, legal-move-field validation), recency-mixture
+  replay sampling without replacement with per-row metadata (`flags`,
+  `generation`, `game_id`, `ply`), and the 4-block × 64-channel residual Mini
+  network (GroupNorm) with a factorized from/to policy head (4096 logits + 4
+  promotion biases) and a WDL value head used as `Q = P(win) - P(loss)`.
+- **Trainer** (`trainer.py`): SGD + Nesterov (coupled-L2 decay) or AdamW,
+  gradient accumulation, AMP-overflow skips that do not advance the LR
+  schedule, strict train-config validation + `CODE_VERSION` on checkpoint
+  resume, linear warmup + cosine LR as a pure function of global step, policy CE and
+  policy metrics (top-1, confidence, entropy) over the full legal-move set
+  (top-32 root-visit target mapped onto legal moves, all other legal moves get
+  target 0), 3-way WDL CE with adjudicated records excluded/downweighted via
+  `adjudicated_value_weight` (default `0.0`), gradient clipping, AMP
+  `GradScaler`, dynamic per-generation step count
+  (`replay_ratio * new_positions / (batch_size * gradient_accumulation_steps)`, minimum clamp), and atomic
+  checkpoints containing model, optimizer, scaler, global step, RNG states and
+  configs.
 - **Inference server and bridges** (`protocol.py`, `inference_server.py`,
   `selfplay_bridge.py`, `match_runner.py`, `config.py`): coalescing TCP server
   with a model registry (`latest=0`, `champion=2`), optional CUDA FP16
@@ -60,9 +81,11 @@ repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.
 - **Orchestrator and state** (`orchestrator.py`, `state.py`,
   `run_session.py`): stateless restore → self-play → train → periodic eval →
   publish loop; local or private Hugging Face Hub state store; manifest as the
-  single commit point with compare-and-swap protection, periodic and final
-  publishing, and final restore verification; promotion gate against the
-  champion; time-budget guard with finalize reserve; replay window trimming;
+  single commit point with compare-and-swap protection, periodic (default)
+  and final publishing, and final restore verification; SPRT/paired-CI
+  promotion gate at the self-play visit budget with a separate cheaper
+  screening block and eval-retry on failure; time-budget guard with finalize
+  reserve and self-play timeouts capped to remaining time; replay window trimming;
   token read from env/Kaggle Secrets and never logged.
 - **Scripts/configs:** `python/scripts/run_session.py`,
   `python/scripts/serve_model.py`, `configs/mini_smoke.yaml` (CPU/local) and
@@ -83,10 +106,11 @@ repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.
   server unit tests also drive four concurrent clients (single and mixed
   model IDs) and assert that coalescing and per-model batch separation happen.
 - Local/CE checks on this Phase 2 tree: `python -m pytest python/tests -q
-  --ignore=python/tests/test_uci_smoke.py` → **23 passed, 2 skipped** (both
+  --ignore=python/tests/test_uci_smoke.py` → **42 passed, 2 skipped** (both
   real-binary smoke tests skip without local binaries); Compiler Explorer GCC 15.2
-  `-O0 -Wall -Wextra -Wpedantic` quick C++ suite → **68 passed, 0 failed,
-  7 skipped**. GitHub Actions CI adds the authoritative matrix: Linux GCC
+  `-O0 -Wall -Wextra -Wpedantic` quick C++ suite → **73 passed, 0 failed,
+  7 skipped** (quick bundled subset only; full C++ CI has not run on this
+  uncommitted tree). GitHub Actions CI adds the authoritative matrix: Linux GCC
   Release (full tests + CTest incl. `neural_protocol_smoke`), Linux GCC
   ASan+UBSan (quick tests + UCI smoke), Windows MSVC Release (full tests +
   UCI + neural protocol smoke), and a `python-cpu` job that builds the C++
@@ -107,27 +131,36 @@ repo, token and 2×T4 quota; see [`docs/kaggle-runbook.md`](docs/kaggle-runbook.
   `MaterialEvaluator`; wiring the neural network into UCI is deferred to a
   later phase and it is not used for training data.
 
-## Purity boundary
+## Scope and training-data policy (v1)
 
 - **Ours:** search, evaluator interface, UCI engine, self-play, batching,
-  network, training, replay store, evaluation tooling, orchestration, data.
+  network, training, replay store, evaluation tooling, orchestration, SL data
+  importer (planned) and data pipeline.
 - **Third-party rules only:** `third_party/chess-library/` (MIT,
   `Disservin/chess-library` v0.9.12, pinned commit and hashes in
   [`VENDORED.md`](third_party/chess-library/VENDORED.md)). It supplies board
   state, move generation and make/unmake; no search or evaluation code from it
   or any other engine is used.
-- **Never:** Stockfish/Lc0 code or weights, `python-chess`, human games, opening
-  books, tablebases, external engine-generated training data. Self-play and
-  training use only games generated by our own C++ self-play with the neural
-  evaluator.
-- **Eval-only exception:** a frozen Stockfish binary may later be used **only**
-  as an external test opponent, fully isolated from training, targets, code and
-  data.
+- **Training data (v1, ADR-009):** external public chess data is allowed,
+  including public human games (e.g. Lichess database) and engine-generated
+  labels from a frozen Stockfish binary invoked as a separate process. Record
+  source/license/version, split by game into train/validation/test, and keep
+  evaluation matches isolated from training data. No third-party neural
+  weights are used; no Stockfish/Lc0 code is linked or copied into the engine.
+- **Eval/labeling exception:** a frozen Stockfish binary may be used as an
+  external test opponent and/or SL label generator in separate processes.
+  Evaluation games never enter replay or training targets.
+- **C++ authority retained:** encoding, legal-move sets and policy indices come
+  from C++; Python never derives legal moves.
 
 See [`docs/decisions.md`](docs/decisions.md) for ADR-001 (rules library),
 ADR-002 (cloud-only builds), ADR-003 (placeholder evaluator), ADR-004
 (encoding + replay v1), ADR-005 (hybrid inference bridge, Mini network,
-trainer) and ADR-006 (stateless HF state, promotion gate, time guards).
+trainer), ADR-006 (stateless HF state, promotion gate, time guards), ADR-007
+(replay v2 legal-move sets, full-legal policy loss, recency sampling, dynamic
+steps), ADR-008 (SPRT/CI promotion gate, search batching/FPU, run-safety
+fixes, optimizer/architecture/encoding tuning) and ADR-009 (v1 SL-first pivot,
+allowed external data, optional RL fine-tuning).
 
 ## Repository layout
 
@@ -135,9 +168,9 @@ trainer) and ADR-006 (stateless HF state, promotion gate, time guards).
 Chessgo/
 ├─ PLAN.md                       full design, roadmap, risks, budget
 ├─ docs/
-│  ├─ decisions.md               architecture decision records (ADR-001..006)
+│  ├─ decisions.md               architecture decision records (ADR-001..009)
 │  ├─ encoding.md                56-plane encoding, policy index, targets
-│  ├─ replay.md                  replay shard format v1 and replay window
+│  ├─ replay.md                  replay shard format v2 and replay window
 │  ├─ inference-protocol.md      CGN1 TCP protocol and inference server
 │  └─ kaggle-runbook.md          Kaggle smoke session checklist and reading results
 ├─ configs/
@@ -230,6 +263,14 @@ This runs two tiny generations with local state under `state/mini_smoke/`
 and scratch output under `runs/mini_smoke/`, printing a JSON summary and
 writing `report.json`.
 
+> **v1 SL path (planned):** the next implementation phase adds
+> `chessgo-slimport` (C++, emits replay v2-compatible SL shards from PGN/position
+> data with authoritative encoding/legality/policy targets) and
+> `python/scripts/train_sl.py` (SL epochs/validation/resumable checkpoints),
+> followed by neural evaluation in `chessgo-uci`. The self-play session harness
+> above remains the basis for optional post-v1 RL fine-tuning. See `PLAN.md`
+> Phases 3–4.
+
 **Kaggle 2×T4 smoke** (first real GPU run): follow
 [`docs/kaggle-runbook.md`](docs/kaggle-runbook.md). In short, on a 2×T4
 Kaggle notebook with Internet enabled, clone the repo, install
@@ -258,6 +299,7 @@ go nodes 400
 quit
 ```
 
-The UCI binary still uses the Phase 1 placeholder evaluator, so it is a
-material-grabbing toy rather than a strong engine. Real strength arrives with
-Phase 3+ training campaigns and a neural UCI evaluator.
+The UCI binary currently uses the Phase 1 placeholder evaluator, so it is a
+material-grabbing toy rather than a strong engine. The v1 plan adds neural
+evaluation through the existing inference server/launcher and ships a trained
+SL checkpoint with the engine; see `PLAN.md` Phase 4 and ADR-009.

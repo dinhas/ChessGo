@@ -46,9 +46,18 @@ def test_load_config_yaml_and_overrides() -> None:
 
     kaggle = load_config("configs/kaggle_smoke.yaml")
     assert kaggle.state.backend == "hf"
-    assert kaggle.publish_only_at_end is True
-    assert kaggle.selfplay.workers == 3
+    # Periodic publishing is the crash-safe default for real runs.
+    assert kaggle.publish_only_at_end is False
+    assert kaggle.selfplay.workers == 4
     assert kaggle.eval.games_vs_random == 20
+    # Promotion gate: full self-play visit budget, credible SPRT block size.
+    assert kaggle.eval.visits == kaggle.selfplay.visits == 64
+    assert kaggle.eval.screening_visits == 32
+    assert kaggle.eval.promote_method == "sprt"
+    assert kaggle.eval.games_vs_champion >= kaggle.eval.promote_min_games >= 100
+    assert kaggle.selfplay.concurrent_games == 4
+    assert kaggle.selfplay.batch_size == 4
+    assert kaggle.selfplay.fpu_reduction > 0
 
     with pytest.raises(ValueError):
         config_from_dict({"unknown_key": 1})

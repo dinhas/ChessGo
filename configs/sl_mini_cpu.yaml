@@ -1,0 +1,64 @@
+# CPU-optimized Mini (4x64) supervised-learning configuration.
+# Run with:
+#   python python/scripts/train_sl.py --config configs/sl_mini_cpu.yaml --data-dir data/sl_v1
+# Benchmark thread/batch settings first with --benchmark-steps 20.
+name: sl_mini_cpu
+seed: 20261219
+device: cpu
+threads: 4
+interop_threads: 1
+# Measured on 4-core AMD64 CPU (PyTorch 2.9.1+cpu): contiguous bs=128 -> 140.4 pos/s
+# vs channels_last bs=128 -> 139.3 pos/s (channels_last is faster at threads=1).
+memory_format: contiguous
+cpu_bf16: false
+compile: false
+
+# Data loading
+mmap: true
+preload: false
+prefetch: 1
+verify_records: false
+drop_last: false
+
+# Training schedule
+epochs: 2
+val_every_steps: 500
+log_every_steps: 50
+save_every_minutes: 10.0
+max_minutes: 0.0   # 0 = unlimited
+publish_state: false
+
+state:
+  backend: local
+  local_dir: state/sl_mini_cpu
+  hf_repo: ""
+  hf_repo_type: dataset
+
+model:
+  channels: 64
+  blocks: 4
+  embedding: 16
+  value_channels: 16
+  value_hidden: 64
+  groups: 8
+  use_se: false
+
+train:
+  optimizer: adamw
+  batch_size: 128
+  gradient_accumulation_steps: 1
+  lr_max: 0.001
+  lr_min: 0.0001
+  warmup_steps: 200
+  decay_steps: 0   # 0 = auto (epochs * steps_per_epoch)
+  weight_decay: 0.0001
+  momentum: 0.9
+  nesterov: true
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  policy_weight: 1.0
+  value_weight: 1.0
+  adjudicated_value_weight: 0.0
+  grad_clip: 1.0
+  amp: false

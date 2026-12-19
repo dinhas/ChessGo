@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <stdexcept>
 #include <utility>
 
 namespace chessgo {
@@ -165,7 +166,22 @@ EncodedPosition encodePosition(const Board& board, const PositionHistory& histor
     }
     encoded.planes[53] = board.halfMoveClock() >= 50 ? ~0ULL : 0ULL;
     encoded.planes[54] = board.isRepetition(1) ? ~0ULL : 0ULL;
-    // Plane 55 is padding and stays zero.
+    // Plane 55 (formerly padding): thermometer bits for the halfmove clock
+    // scaled to the 100-ply fifty-move horizon, plus a threefold bit.
+    // Bits 0..62: bit i set iff i < ceil(63 * clock / 100); bit 63 set iff
+    // the current position has occurred at least twice before.
+    {
+        const int clock = std::max(0, static_cast<int>(board.halfMoveClock()));
+        const int clockBits = clock == 0 ? 0 : std::min(63, (63 * clock + 99) / 100);
+        std::uint64_t plane55 = 0;
+        for (int i = 0; i < clockBits; ++i) {
+            plane55 |= 1ULL << i;
+        }
+        if (board.isRepetition(2)) {
+            plane55 |= 1ULL << 63;
+        }
+        encoded.planes[55] = plane55;
+    }
     return encoded;
 }
 
@@ -248,6 +264,22 @@ std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& vi
         target[i].probability = static_cast<std::uint16_t>(probability);
     }
     return target;
+}
+
+std::vector<std::uint16_t> makeLegalMoveIndices(const std::vector<MoveVisit>& visits, Color perspective) {
+    if (visits.size() > static_cast<std::size_t>(kMaxLegalMoves)) {
+        throw std::runtime_error("too many legal moves for replay record");
+    }
+    std::vector<std::uint16_t> indices;
+    indices.reserve(visits.size());
+    for (const MoveVisit& visit : visits) {
+        indices.push_back(policyIndex(visit.move, perspective));
+    }
+    std::sort(indices.begin(), indices.end());
+    if (std::adjacent_find(indices.begin(), indices.end()) != indices.end()) {
+        throw std::runtime_error("duplicate legal move in root statistics");
+    }
+    return indices;
 }
 
 }  // namespace chessgo

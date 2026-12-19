@@ -126,7 +126,19 @@ SearchLimits limitsFromGo(const GoParams& params, Color sideToMove) {
 }
 
 UciEngine::UciEngine(std::istream& in, std::ostream& out)
-    : in_(in), out_(out), game_(), evaluator_(), mcts_(evaluator_) {}
+    : in_(in), out_(out), game_(), history_(game_.board()), evaluator_(), mcts_(evaluator_), batched_(false),
+      batchSize_(1) {}
+
+UciEngine::UciEngine(std::istream& in, std::ostream& out, const BatchedEvaluator& evaluator, MctsConfig mctsConfig,
+                     int batchSize)
+    : in_(in),
+      out_(out),
+      game_(),
+      history_(game_.board()),
+      evaluator_(),
+      mcts_(evaluator, mctsConfig),
+      batched_(true),
+      batchSize_(std::max(1, batchSize)) {}
 
 UciEngine::~UciEngine() {
     stopSearch();
@@ -148,6 +160,7 @@ void UciEngine::stopSearch() {
 bool UciEngine::applyPosition(const std::vector<std::string>& tokens) {
     try {
         Game next;
+        PositionHistory nextHistory;
         std::size_t i = 1;
         if (i >= tokens.size()) {
             send("info string error: missing position argument");
@@ -171,6 +184,7 @@ bool UciEngine::applyPosition(const std::vector<std::string>& tokens) {
             send("info string error: unknown position type");
             return false;
         }
+        nextHistory.push(next.board());
 
         if (i < tokens.size()) {
             if (tokens[i] != "moves") {
@@ -183,11 +197,13 @@ bool UciEngine::applyPosition(const std::vector<std::string>& tokens) {
                     send("info string error: illegal or malformed move '" + tokens[i] + "'");
                     return false;
                 }
+                nextHistory.push(next.board());
             }
         }
 
         game_ = std::move(next);
-        mcts_.reset(game_.board());
+        history_ = nextHistory;
+        mcts_.reset(game_.board(), history_);
         return true;
     } catch (const std::exception& error) {
         send(std::string("info string error: ") + error.what());
@@ -216,7 +232,7 @@ void UciEngine::searchWorker(SearchLimits limits) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
     };
 
-    mcts_.reset(game_.board());
+    mcts_.reset(game_.board(), history_);
     if (mcts_.isRootTerminal()) {
         send("bestmove 0000");
         return;
@@ -230,8 +246,20 @@ void UciEngine::searchWorker(SearchLimits limits) {
         if (limits.timeMs > 0 && elapsedMs() >= limits.timeMs) {
             break;
         }
-        mcts_.simulate();
-        ++simulations;
+        if (batched_ && batchSize_ > 1) {
+            const int remaining = (limits.maxSimulations > 0) ? (limits.maxSimulations - simulations) : batchSize_;
+            const int stepBatch = std::max(1, std::min(batchSize_, remaining));
+            const int before = mcts_.rootVisits();
+            mcts_.simulateBatch(stepBatch);
+            const int after = mcts_.rootVisits();
+            if (after <= before) {
+                break;
+            }
+            simulations = after;
+        } else {
+            mcts_.simulate();
+            ++simulations;
+        }
     }
 
     const Move best = mcts_.bestMove();
@@ -254,7 +282,9 @@ void UciEngine::handleLine(const std::vector<std::string>& tokens) {
     } else if (command == "ucinewgame") {
         stopSearch();
         game_ = Game();
-        mcts_.reset(game_.board());
+        history_.clear();
+        history_.push(game_.board());
+        mcts_.reset(game_.board(), history_);
     } else if (command == "position") {
         stopSearch();
         (void)applyPosition(tokens);

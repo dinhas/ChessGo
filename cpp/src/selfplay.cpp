@@ -1,12 +1,19 @@
 #include "chessgo/selfplay.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "chessgo/mcts.hpp"
@@ -33,6 +40,156 @@ void writeSidecar(const std::string& path, const std::string& fileBase, const Re
     }
 }
 
+// Thread-safe coalescing wrapper used for multi-game self-play: game
+// threads submit their per-game leaf batches here and a single dispatcher
+// thread merges queued requests (up to a target/max batch size) into one
+// underlying evaluateBatch call, then splits the responses back out. This
+// is what lets several interleaved games in one worker fill GPU batches
+// instead of issuing many tiny per-game forwards; the underlying evaluator
+// (e.g. a single-socket NeuralClient) is only ever called from the
+// dispatcher thread.
+class CoalescingEvaluator final : public BatchedEvaluator {
+   public:
+    CoalescingEvaluator(const BatchedEvaluator& underlying, int targetBatch, int maxBatch)
+        : underlying_(&underlying),
+          targetBatch_(std::max(1, targetBatch)),
+          maxBatch_(std::max(1, maxBatch)) {
+        thread_ = std::thread([this] { dispatchLoop(); });
+    }
+    ~CoalescingEvaluator() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        condition_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+    CoalescingEvaluator(const CoalescingEvaluator&) = delete;
+    CoalescingEvaluator& operator=(const CoalescingEvaluator&) = delete;
+
+    std::vector<Evaluation> evaluateBatch(const std::vector<EvaluationRequest>& requests) const override {
+        if (requests.empty()) {
+            return {};
+        }
+        auto job = std::make_shared<Job>();
+        job->requests = requests;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.push_back(job);
+        }
+        condition_.notify_one();
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            doneCondition_.wait(lock, [&] { return job->done; });
+        }
+        if (job->error) {
+            std::rethrow_exception(job->error);
+        }
+        return job->responses;
+    }
+
+   private:
+    struct Job {
+        std::vector<EvaluationRequest> requests;
+        std::vector<Evaluation> responses;
+        std::exception_ptr error;
+        bool done = false;
+    };
+
+    void dispatchLoop() {
+        while (true) {
+            std::shared_ptr<Job> first;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                condition_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    return;  // stop requested and drained
+                }
+                first = queue_.front();
+                queue_.pop_front();
+            }
+            std::vector<std::shared_ptr<Job>> jobs{first};
+            std::size_t total = first->requests.size();
+            // Brief grace period for sibling game threads to submit their
+            // batches so the merged call is actually large.
+            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            while (total < static_cast<std::size_t>(targetBatch_) &&
+                   total < static_cast<std::size_t>(maxBatch_)) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (queue_.empty()) {
+                    if (condition_.wait_until(lock, graceDeadline, [&] { return stop_ || !queue_.empty(); })) {
+                        // a job arrived (or stop)
+                    } else {
+                        break;  // grace elapsed
+                    }
+                    if (queue_.empty()) {
+                        break;
+                    }
+                }
+                auto next = queue_.front();
+                queue_.pop_front();
+                lock.unlock();
+                const std::size_t nextSize = next->requests.size();
+                if (total + nextSize > static_cast<std::size_t>(maxBatch_) && total > 0) {
+                    // Too large to merge now; hold it for the next round by
+                    // putting it back at the front.
+                    std::lock_guard<std::mutex> relock(mutex_);
+                    queue_.push_front(next);
+                    break;
+                }
+                jobs.push_back(std::move(next));
+                total += nextSize;
+            }
+
+            std::vector<EvaluationRequest> merged;
+            merged.reserve(total);
+            std::vector<std::size_t> offsets;
+            offsets.reserve(jobs.size());
+            for (const auto& job : jobs) {
+                offsets.push_back(merged.size());
+                merged.insert(merged.end(), job->requests.begin(), job->requests.end());
+            }
+            std::vector<Evaluation> evaluations;
+            std::exception_ptr error;
+            try {
+                evaluations = underlying_->evaluateBatch(merged);
+                if (evaluations.size() != merged.size()) {
+                    throw std::runtime_error("coalesced evaluator returned the wrong number of evaluations");
+                }
+            } catch (...) {
+                error = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (std::size_t i = 0; i < jobs.size(); ++i) {
+                    if (error) {
+                        jobs[i]->error = error;
+                    } else {
+                        const std::size_t begin = offsets[i];
+                        const std::size_t end = begin + jobs[i]->requests.size();
+                        jobs[i]->responses.assign(evaluations.begin() + static_cast<std::ptrdiff_t>(begin),
+                                                  evaluations.begin() + static_cast<std::ptrdiff_t>(end));
+                    }
+                    jobs[i]->done = true;
+                }
+            }
+            doneCondition_.notify_all();
+        }
+    }
+
+    const BatchedEvaluator* underlying_;
+    int targetBatch_;
+    int maxBatch_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable condition_;
+    mutable std::condition_variable doneCondition_;
+    mutable std::deque<std::shared_ptr<Job>> queue_;
+    mutable bool stop_ = false;
+    std::thread thread_;
+};
+
 }  // namespace
 
 std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, const SelfPlayConfig& config,
@@ -46,6 +203,8 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
     mctsConfig.cPuct = config.cPuct;
     mctsConfig.dirichletAlpha = config.dirichletAlpha;
     mctsConfig.dirichletEpsilon = config.dirichletEpsilon;
+    mctsConfig.fpuReduction = config.fpuReduction;
+    mctsConfig.fpuValue = config.fpuValue;
 
     MCTS mcts(evaluator, mctsConfig);
     mcts.seed(gameSeed);
@@ -91,6 +250,13 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         for (std::size_t i = targetCount; i < static_cast<std::size_t>(kReplayTopK); ++i) {
             record.policyIndex[i] = kInvalidPolicyIndex;
             record.policyProbability[i] = 0;
+        }
+        const std::vector<std::uint16_t> legalMoves = makeLegalMoveIndices(moveVisits, game.sideToMove());
+        record.legalMoveCount = static_cast<std::uint16_t>(legalMoves.size());
+        record.reserved = 0;
+        record.legalMoveIndex.fill(kInvalidPolicyIndex);
+        for (std::size_t i = 0; i < legalMoves.size(); ++i) {
+            record.legalMoveIndex[i] = legalMoves[i];
         }
         record.ply = static_cast<std::uint16_t>(ply);
         record.flags = game.sideToMove() == Color::BLACK ? 1 : 0;
@@ -161,27 +327,62 @@ SelfPlaySummary runSelfPlay(const BatchedEvaluator& evaluator, const SelfPlayCon
 
     const auto start = std::chrono::steady_clock::now();
     SelfPlaySummary summary;
+    std::mutex summaryMutex;
 
-    for (int gameIndex = 0; gameIndex < config.games; ++gameIndex) {
+    const auto playOneGame = [&](int gameIndex, const BatchedEvaluator& gameEvaluator) {
         const std::uint64_t gameSeed =
             config.seed + static_cast<std::uint64_t>(gameIndex) * 0x9E3779B97F4A7C15ULL;
         const std::uint32_t gameId = (static_cast<std::uint32_t>(config.workerId) & 0xFFU) << 24 |
                                      (static_cast<std::uint32_t>(gameIndex) & 0xFFFFFFU);
 
         SelfPlayGameResult result;
-        std::vector<ReplayRecord> records = playSelfPlayGame(evaluator, config, gameId, gameSeed, &result);
+        std::vector<ReplayRecord> records = playSelfPlayGame(gameEvaluator, config, gameId, gameSeed, &result);
 
-        summary.games += 1;
-        summary.positions += static_cast<int>(records.size());
+        SelfPlaySummary gameSummary;
+        gameSummary.games = 1;
+        gameSummary.positions = static_cast<int>(records.size());
         if (result.result > 0) {
-            summary.whiteWins += 1;
+            gameSummary.whiteWins = 1;
         } else if (result.result < 0) {
-            summary.blackWins += 1;
+            gameSummary.blackWins = 1;
         } else {
-            summary.draws += 1;
+            gameSummary.draws = 1;
         }
         if (result.adjudicated) {
-            summary.adjudicated += 1;
+            gameSummary.adjudicated = 1;
+        }
+        switch (result.reason) {
+            case TerminalReason::Checkmate:
+                gameSummary.checkmates = 1;
+                break;
+            case TerminalReason::Stalemate:
+                gameSummary.stalemates = 1;
+                break;
+            case TerminalReason::InsufficientMaterial:
+                gameSummary.insufficientMaterial = 1;
+                break;
+            case TerminalReason::FiftyMoveRule:
+                gameSummary.fiftyMoveRule = 1;
+                break;
+            case TerminalReason::ThreefoldRepetition:
+                gameSummary.threefoldRepetition = 1;
+                break;
+            case TerminalReason::None:
+                break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(summaryMutex);
+            summary.games += gameSummary.games;
+            summary.positions += gameSummary.positions;
+            summary.whiteWins += gameSummary.whiteWins;
+            summary.blackWins += gameSummary.blackWins;
+            summary.draws += gameSummary.draws;
+            summary.adjudicated += gameSummary.adjudicated;
+            summary.checkmates += gameSummary.checkmates;
+            summary.stalemates += gameSummary.stalemates;
+            summary.insufficientMaterial += gameSummary.insufficientMaterial;
+            summary.fiftyMoveRule += gameSummary.fiftyMoveRule;
+            summary.threefoldRepetition += gameSummary.threefoldRepetition;
         }
 
         if (config.writeShards && !config.outputDir.empty() && !records.empty()) {
@@ -195,6 +396,50 @@ SelfPlaySummary runSelfPlay(const BatchedEvaluator& evaluator, const SelfPlayCon
             info.gameId = gameId;
             const ReplayShardInfo written = writeReplayShard(shardPath.string(), records, info);
             writeSidecar(shardPath.string() + ".json", base, written, result);
+        }
+    };
+
+    const int concurrent = std::clamp(config.concurrentGames, 1, 64);
+    if (concurrent <= 1 || config.games <= 1) {
+        for (int gameIndex = 0; gameIndex < config.games; ++gameIndex) {
+            playOneGame(gameIndex, evaluator);
+        }
+    } else {
+        // Multi-game batched self-play: several game threads per worker,
+        // leaf batches coalesced into single underlying evaluateBatch calls
+        // (capped at the 256-position neural protocol limit).
+        const int workerThreads = std::min(concurrent, config.games);
+        const int targetBatch = std::min(256, workerThreads * std::max(1, config.batchSize));
+        CoalescingEvaluator coalescing(evaluator, targetBatch, 256);
+        std::atomic<int> nextGame{0};
+        std::exception_ptr firstError;
+        std::mutex errorMutex;
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<std::size_t>(workerThreads));
+        for (int t = 0; t < workerThreads; ++t) {
+            threads.emplace_back([&] {
+                while (true) {
+                    const int gameIndex = nextGame.fetch_add(1);
+                    if (gameIndex >= config.games) {
+                        break;
+                    }
+                    try {
+                        playOneGame(gameIndex, coalescing);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(errorMutex);
+                        if (!firstError) {
+                            firstError = std::current_exception();
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        if (firstError) {
+            std::rethrow_exception(firstError);
         }
     }
 

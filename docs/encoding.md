@@ -49,7 +49,16 @@ on the last two axes and `EncodedPosition::bytes()` in C++.
 | `52` | En-passant target square (single bit at the oriented square), zero if none. The rules wrapper uses exact en-passant semantics, so the square is present only when an en-passant capture is actually legal. |
 | `53` | Halfmove clock `>= 50` (fifty-move counter; all 64 bits if true, else zero). |
 | `54` | Current position has occurred before (twofold repetition; `chess::Board::isRepetition(1)`), all 64 bits if true. |
-| `55` | Padding, always zero. |
+| `55` | Clock/repetition metadata (formerly padding; see below): thermometer bits `0..62` for the halfmove clock scaled to the 100-ply fifty-move horizon, plus bit `63` = position has occurred at least twice before (threefold available; `isRepetition(2)`). |
+
+Plane 55 detail: bit `i` (`0 <= i <= 62`) is set iff `i < ceil(63 * clock / 100)`,
+so the popcount of bits `0..62` grows monotonically with the halfmove clock
+(0 at clock 0, 63 at clock >= 100) — a graded within-format clock signal
+instead of only the binary `>= 50` flag, keeping the fixed 56-plane /
+448-byte layout and replay record size unchanged. Because plane 55 was
+previously always zero, replay shards written before this change carry a
+stale (all-zero) plane 55 and should be regenerated for campaigns rather
+than mixed with new shards; the tensor shape and byte layout are unchanged.
 
 History handling:
 
@@ -121,8 +130,15 @@ into the sparse training target stored in replay (`topK = 32`):
 5. Unused slots are `policyIndex = 0xFFFF`, `policyProbability = 0`.
 
 The trainer divides stored probabilities by `65535.0`, renormalises over the
-valid slots, and computes cross-entropy over the target's support only (see
-`docs/replay.md` and ADR-004).
+valid slots, maps them onto the full legal-move set stored in replay v2 (all
+other legal moves get target probability `0`), and computes cross-entropy over
+all legal moves (see `docs/replay.md` and ADR-004/ADR-007).
+
+Self-play also stores the **full legal-move list** for each position in replay
+v2 via `makeLegalMoveIndices(visits, perspective)`: it maps every legal root
+move to its canonical 16-bit policy index, sorts it, rejects duplicates and
+rejects more than `kMaxLegalMoves` (256) entries. Python consumes this list as
+`legal_move_count` / `legal_move_index` and never derives legal moves itself.
 
 ## 6. Python helpers
 

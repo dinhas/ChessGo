@@ -1,10 +1,15 @@
-# Replay shard format (v1) and replay window
+# Replay shard format (v2) and replay window
 
 Self-play writes one compact replay shard per game from C++
 (`cpp/src/replay.cpp`, `cpp/src/selfplay.cpp`). Python verifies, indexes and
 samples them (`python/chessgo/replay.py`). The format is fixed-size,
 little-endian and self-checking so a session can restore its replay window from
 a Hugging Face repo and detect corruption or truncation immediately.
+
+**Version 2 is a clean break.** The reader accepts only version `2` and
+recordSize `1108`; version 1 shards (592-byte records) are rejected, not
+migrated. Bytes `0..587` of each record keep the v1 layout below; bytes
+`588..1107` add the full legal-move set for that position.
 
 ## 1. File naming and sidecar
 
@@ -60,24 +65,24 @@ start of the file.
 | Offset | Size | Type | Field | Value / meaning |
 |---:|---:|---|---|---|
 | 0 | 4 | u32 | magic | `0x31524743` = bytes `CGR1` |
-| 4 | 2 | u16 | version | `1` |
+| 4 | 2 | u16 | version | `2` |
 | 6 | 2 | u16 | headerSize | `64` |
-| 8 | 2 | u16 | recordSize | `592` |
+| 8 | 2 | u16 | recordSize | `1108` |
 | 10 | 2 | u16 | reserved | `0` |
 | 12 | 4 | u32 | count | number of records |
 | 16 | 4 | u32 | generation | generation label |
 | 20 | 4 | u32 | workerId | worker index |
 | 24 | 4 | u32 | gameId | `((workerId & 0xFF) << 24) \| (gameIndex & 0xFFFFFF)` |
 | 28 | 8 | u64 | seed | 64-bit game seed |
-| 36 | 4 | u32 | crc32 | CRC32 of the concatenated record bytes (`count × 592`) |
-| 40 | 24 | — | reserved | all zero |
+| 36 | 4 | u32 | crc32 | CRC32 of the concatenated record bytes (`count x 1108`) |
+| 40 | 24 | - | reserved | all zero |
 
-File size is exactly `64 + 592 × count` bytes. Readers reject wrong magic,
+File size is exactly `64 + 1108 x count` bytes. Readers reject wrong magic,
 version, header/record sizes, truncation, trailing bytes and checksum
 mismatches. Python additionally cross-checks sidecars against the shard header
 (`load_sidecar_entries()`).
 
-## 3. Record layout (592 bytes)
+## 3. Record layout (1108 bytes)
 
 Offsets are within one record. The record layout is mirrored by the NumPy
 structured dtype `RECORD_DTYPE` in `python/chessgo/replay.py` and by
@@ -93,32 +98,58 @@ structured dtype `RECORD_DTYPE` in `python/chessgo/replay.py` and by
 | 579 | 1 | u8 | flags | bit 0: side to move is Black; bit 1: game was adjudicated at the ply cap |
 | 580 | 4 | u32 | gameId | same as header |
 | 584 | 4 | u32 | generation | generation label |
-| 588 | 4 | u32 | crc32 | CRC32 (IEEE 802.3, same as `zlib.crc32`) of bytes `0..587` |
+| 588 | 2 | u16 | legalMoveCount | number of entries in the full legal-move list (`0..256`) |
+| 590 | 2 | u16 | reserved | always `0` |
+| 592 | 512 | u16[256] | legalMoveIndex | full legal-move set: first `legalMoveCount` slots are canonical policy indices (`0..20479`, unique, ascending in emitter output); remaining slots padded with `0xFFFF` |
+| 1104 | 4 | u32 | crc32 | CRC32 (IEEE 802.3, same as `zlib.crc32`) of bytes `0..1103` |
 
 Notes:
 
 - The policy target comes from MCTS root visits after the search for that ply
   (`makePolicyTarget`, see `docs/encoding.md`). Stored probabilities are
   renormalised at training time after dividing by `65535.0`.
+- The legal-move list comes from MCTS root statistics for that ply
+  (`makeLegalMoveIndices` in `cpp/src/encoding.cpp`). C++ is the sole authority
+  on move legality: Python reads the indices and never derives legal moves
+  itself. The policy target indices are always a subset of the active legal
+  list.
 - `value` is filled in after the game ends: every record stores the outcome
   from that record's own side-to-move perspective (so values alternate sign
   along a decisive game). Adjudicated and drawn games store `0`.
 - `flags` bit 0 is redundant with the encoded position (side to move) but lets
-  analysis slice records without decoding planes.
+  analysis slice records without decoding planes. Bit 1 marks adjudicated
+  records; training excludes or downweights them for the value loss via
+  `train.adjudicated_value_weight` (default `0.0`, i.e. excluded).
+- Validation (both Python and C++): `legalMoveCount <= 256`, active slots are
+  non-`0xFFFF` canonical indices `<= 20479`, inactive slots are `0xFFFF`,
+  active indices within a record are unique, `reserved == 0`.
 
 ## 4. Verification and sampling in Python
 
 - `read_replay_header(path)` parses the 64-byte header and checks the declared
   size.
 - `read_replay_shard(path, verify_records=True)` verifies magic/version/layout,
-  exact file size, the shard CRC32 over the payload and (optionally) every
-  record's CRC32. Failures raise `ReplayFormatError`.
-- `ReplayBuffer` holds verified shards in memory and samples uniformly across
-  all positions in the window (`sample_batch()`), returning float32 planes,
-  int64 policy indices, float32 probabilities and int64 values.
-- `write_replay_shard()` writes the identical layout from Python for tests and
-  synthetic smoke shards; `make_synthetic_shard()` generates deterministic random
-  shards for unit tests.
+  exact file size, the shard CRC32 over the payload, every record's CRC32 over
+  its first 1104 bytes, and the v2 legal-field invariants. Failures raise
+  `ReplayFormatError`.
+- `ReplayBuffer` holds verified shards in memory. `sample_batch(batch_size,
+  rng)` returns a dict with `planes`, `policy_index`, `policy_probability`,
+  `legal_move_count`, `legal_move_index`, `value`, `flags`, `generation`,
+  `game_id` and `ply`.
+- **Recency mixture sampling:** positions from the newest
+  `train.recent_generations` generations (default `4`, relative to the newest
+  generation in the window) form the recent pool; all earlier positions form
+  the older pool. A batch targets `train.recent_fraction` (default `0.6`) from
+  the recent pool and the remainder uniformly from the older pool. If one pool
+  cannot fill its share while the other has spare capacity, the deficit shifts
+  to the other pool. Sampling within each pool is without replacement (falling
+  back to multiple passes only when a pool is smaller than its requested
+  count), so a batch never repeats a position when `batch_size <=
+  total_positions`.
+- `write_replay_shard()` writes the identical v2 layout from Python for tests
+  and synthetic smoke shards (requiring explicit `legal_move_count` and
+  `legal_move_index`); `make_synthetic_shard()` generates deterministic valid
+  v2 shards for unit tests and accepts optional `flags`.
 
 ## 5. Replay window
 
@@ -131,7 +162,11 @@ The orchestrator keeps a window bounded by `state.max_replay_positions`
   always keeping at least one shard.
 - Manifests list only the shards currently in the window, so trimmed shards are
   neither re-downloaded nor re-sampled in later sessions. Files remain in the
-  remote store; there is no remote deletion.
+  remote store; there is no remote deletion. With the HF state backend, new
+  shards and their JSON sidecars are uploaded together in a single
+  `state/replay/bundles/<run>_gen<G>_step<S>_<n>.tar.gz` per publish and each
+  manifest shard entry records its `bundle`; restores download the referenced
+  bundles in parallel and extract only the listed shards.
 - Shard metadata (records, crc32, generation, result, reason, adjudicated,
   plies) is carried into the manifest so a restore can detect mismatches
   between the manifest and the actual files.

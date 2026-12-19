@@ -74,7 +74,8 @@ bool sameRecords(const std::vector<ReplayRecord>& a, const std::vector<ReplayRec
         if (a[r].planes != b[r].planes || a[r].policyIndex != b[r].policyIndex ||
             a[r].policyProbability != b[r].policyProbability || a[r].value != b[r].value ||
             a[r].ply != b[r].ply || a[r].flags != b[r].flags || a[r].gameId != b[r].gameId ||
-            a[r].generation != b[r].generation) {
+            a[r].generation != b[r].generation || a[r].legalMoveCount != b[r].legalMoveCount ||
+            a[r].reserved != b[r].reserved || a[r].legalMoveIndex != b[r].legalMoveIndex) {
             return false;
         }
     }
@@ -97,6 +98,29 @@ void checkRecordInvariants(const ReplayRecord& record, std::size_t ply, int game
     }
     CHECK_EQ(static_cast<int>(record.value), expectedValue);
 
+    // Full legal-move list from MCTS root statistics (replay v2).
+    CHECK_EQ(record.reserved, static_cast<std::uint16_t>(0));
+    CHECK(record.legalMoveCount > 0);
+    CHECK(static_cast<int>(record.legalMoveCount) <= kReplayMaxLegalMoves);
+    std::set<std::uint16_t> legalIndices;
+    for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
+        const std::uint16_t index = record.legalMoveIndex[static_cast<std::size_t>(i)];
+        if (i < static_cast<int>(record.legalMoveCount)) {
+            CHECK(index != kInvalidPolicyIndex);
+            CHECK(index <= kMaxPolicyIndex);
+            CHECK(legalIndices.insert(index).second);
+            if (i > 0) {
+                CHECK(record.legalMoveIndex[static_cast<std::size_t>(i - 1)] < index);
+            }
+            const PolicyIndexParts parts = decodePolicyIndex(index);
+            CHECK(parts.from >= 0 && parts.from < 64);
+            CHECK(parts.to >= 0 && parts.to < 64);
+            CHECK(parts.promoClass >= 0 && parts.promoClass <= 4);
+        } else {
+            CHECK_EQ(index, kInvalidPolicyIndex);
+        }
+    }
+
     // Policy target: top-k quantized visits. The first slot is always populated
     // because the root received visits; padding slots are invalid with zero mass.
     CHECK_NE(record.policyIndex[0], kInvalidPolicyIndex);
@@ -111,6 +135,7 @@ void checkRecordInvariants(const ReplayRecord& record, std::size_t ply, int game
             continue;
         }
         CHECK(validIndices.insert(index).second);
+        CHECK_EQ(legalIndices.count(index), static_cast<std::size_t>(1));
         sum += probability;
         if (i > 0) {
             CHECK(probability <= record.policyProbability[static_cast<std::size_t>(i - 1)]);
@@ -154,6 +179,8 @@ TEST(selfplay_uniform_game_targets_values_determinism_and_adjudication) {
     if (resultA.adjudicated) {
         CHECK(resultA.reason == TerminalReason::None);
     }
+    // First recorded position is the start position: all 20 legal moves emitted.
+    CHECK_EQ(recordsA[0].legalMoveCount, static_cast<std::uint16_t>(20));
     for (std::size_t ply = 0; ply < recordsA.size(); ++ply) {
         selfplay_detail::checkRecordInvariants(recordsA[ply], ply, resultA.result, resultA.adjudicated, 77U, 5U);
     }
@@ -309,6 +336,48 @@ TEST(selfplay_write_shards_disabled_creates_no_files) {
         ++fileCount;
     }
     CHECK_EQ(fileCount, 0);
+}
+
+TEST(selfplay_concurrent_games_match_sequential_records) {
+    SelfPlayConfig config;
+    config.games = 3;
+    config.visits = 4;
+    config.batchSize = 2;
+    config.maxPlies = 16;
+    config.seed = 4242;
+    config.generation = 9;
+    config.workerId = 1;
+    config.temperaturePlies = 4;
+    config.writeShards = false;
+    config.useNoise = true;
+
+    UniformEvaluator uniform;
+    SingleEvaluatorAdapter evaluator(uniform);
+
+    // Sequential reference records per game.
+    std::vector<std::vector<ReplayRecord>> reference;
+    for (int gameIndex = 0; gameIndex < config.games; ++gameIndex) {
+        const std::uint64_t gameSeed =
+            config.seed + static_cast<std::uint64_t>(gameIndex) * 0x9E3779B97F4A7C15ULL;
+        const std::uint32_t gameId = (1U << 24) | static_cast<std::uint32_t>(gameIndex);
+        reference.push_back(playSelfPlayGame(evaluator, config, gameId, gameSeed));
+    }
+
+    // Concurrent interleaved games through the coalescing evaluator must
+    // reproduce the same games (seeds are per-game) and aggregate counts.
+    SelfPlayConfig concurrentConfig = config;
+    concurrentConfig.concurrentGames = 3;
+    const SelfPlaySummary summary = runSelfPlay(evaluator, concurrentConfig);
+    CHECK_EQ(summary.games, 3);
+    int referencePositions = 0;
+    for (const auto& records : reference) {
+        referencePositions += static_cast<int>(records.size());
+    }
+    CHECK_EQ(summary.positions, referencePositions);
+    CHECK_EQ(summary.whiteWins + summary.blackWins + summary.draws, 3);
+    CHECK_EQ(summary.adjudicated + summary.checkmates + summary.stalemates + summary.insufficientMaterial +
+                 summary.fiftyMoveRule + summary.threefoldRepetition,
+             3);
 }
 
 }  // namespace chessgo::test

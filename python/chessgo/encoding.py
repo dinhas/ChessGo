@@ -40,6 +40,11 @@ def unpack_planes(raw: bytes | bytearray | memoryview | np.ndarray) -> np.ndarra
     return np.unpackbits(buf, axis=1, bitorder="little").reshape(INPUT_PLANES, 8, 8)
 
 
+_UNPACK_LUT_F32 = np.unpackbits(
+    np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little"
+).astype(np.float32)
+
+
 def unpack_planes_batch(raw: np.ndarray) -> np.ndarray:
     """Unpack (B, 448) uint8 bytes into (B, 56, 8, 8) uint8 planes."""
     arr = np.asarray(raw, dtype=np.uint8)
@@ -49,6 +54,15 @@ def unpack_planes_batch(raw: np.ndarray) -> np.ndarray:
     return np.unpackbits(arr.reshape(b, INPUT_PLANES, PLANE_BYTES), axis=2, bitorder="little").reshape(
         b, INPUT_PLANES, 8, 8
     )
+
+
+def unpack_planes_batch_float32(raw: np.ndarray) -> np.ndarray:
+    """Fast LUT unpack of (B, 448) uint8 bytes directly into (B, 56, 8, 8) float32."""
+    arr = np.asarray(raw, dtype=np.uint8)
+    if arr.ndim != 2 or arr.shape[1] != ENCODED_BYTES:
+        raise ValueError(f"expected shape (B, {ENCODED_BYTES}), got {arr.shape}")
+    b = arr.shape[0]
+    return _UNPACK_LUT_F32[arr].reshape(b, INPUT_PLANES, 8, 8)
 
 
 @dataclass(frozen=True)

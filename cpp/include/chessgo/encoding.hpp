@@ -21,7 +21,15 @@ namespace chessgo {
 //   Plane  52:     en-passant target square.
 //   Plane  53:     halfmove clock >= 50.
 //   Plane  54:     current position has occurred before (twofold).
-//   Plane  55:     padding (always zero).
+//   Plane  55:     clock/repetition metadata (formerly padding): bits
+//                  0..62 are a unary thermometer for the halfmove clock
+//                  scaled to the 100-ply fifty-move horizon (bit i set iff
+//                  i < ceil(63 * clock / 100), so the popcount grows with
+//                  the clock), and bit 63 is set iff the position has
+//                  occurred at least twice before (threefold available).
+//                  The popcount therefore gives a graded clock signal
+//                  instead of only the binary >= 50 flag, within the fixed
+//                  56-plane bit-packed format (replay size unchanged).
 //
 // The board is oriented from the side-to-move perspective. For Black this is a
 // rank flip only (square ^ 56), which keeps files stable so kingside remains the
@@ -35,6 +43,9 @@ inline constexpr int kPolicySquares = 64;
 inline constexpr int kPolicyBaseLogits = kPolicySquares * kPolicySquares;  // 4096
 inline constexpr int kPolicyPromoClasses = 4;  // queen, rook, bishop, knight
 inline constexpr std::uint16_t kInvalidPolicyIndex = 0xFFFF;
+inline constexpr std::uint16_t kMaxPolicyIndex =
+    static_cast<std::uint16_t>((kPolicyPromoClasses << 12) | (63 << 6) | 63);  // 20479
+inline constexpr int kMaxLegalMoves = 256;
 
 // Compact snapshot of the piece placement, used to build the 4-ply history
 // without copying a full chess::Board (which also carries repetition state).
@@ -109,5 +120,12 @@ struct PolicyTargetEntry {
 // kInvalidPolicyIndex / 0.
 std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& visits, Color perspective,
                                                 int topK = 32);
+
+// Returns every legal root move's canonical policy index in ascending order.
+// Self-play stores this full legal list (replay v2) alongside the top-k target
+// so the trainer can compute cross-entropy over all legal moves without
+// re-deriving move legality. Throws std::runtime_error if visits contain more
+// than kMaxLegalMoves moves.
+std::vector<std::uint16_t> makeLegalMoveIndices(const std::vector<MoveVisit>& visits, Color perspective);
 
 }  // namespace chessgo

@@ -78,15 +78,26 @@ int MCTS::selectChild(int parent) const {
     const Node& p = tree_[parent];
     const int parentVisits = p.visits + p.virtualLoss;
     const float sqrtN = std::sqrt(static_cast<float>(parentVisits) + 1.0f);
+    // Parent mean value (parent perspective) for first-play urgency.
+    const double parentQ = p.visits > 0 ? p.valueSum / static_cast<double>(p.visits) : 0.0;
+    const double fpuReduction =
+        std::isfinite(config_.fpuReduction) && config_.fpuReduction > 0.0f ? config_.fpuReduction : 0.0;
+    const double fpuValue = std::isfinite(config_.fpuValue) ? config_.fpuValue : 0.0;
 
     int best = -1;
     double bestScore = -std::numeric_limits<double>::infinity();
     for (const int childIndex : p.children) {
         const Node& c = tree_[childIndex];
-        // c.meanValue() is from the child's side to move; negate for the parent's view.
-        // Virtual loss makes an in-flight child temporarily less attractive.
-        const double q = -c.meanValue() - static_cast<double>(c.virtualLoss);
         const int childVisits = c.visits + c.virtualLoss;
+        double q = 0.0;
+        if (childVisits == 0) {
+            // First-play urgency: never-played children are not neutral.
+            q = fpuReduction > 0.0 ? std::clamp(parentQ - fpuReduction, -1.0, 1.0) : fpuValue;
+        } else {
+            // c.meanValue() is from the child's side to move; negate for the
+            // parent's view. Virtual loss makes an in-flight child worse.
+            q = -c.meanValue() - static_cast<double>(c.virtualLoss);
+        }
         const double u = static_cast<double>(config_.cPuct) * static_cast<double>(c.prior) * sqrtN /
                          (1.0 + static_cast<double>(childVisits));
         const double score = q + u;
@@ -100,6 +111,14 @@ int MCTS::selectChild(int parent) const {
 
 float MCTS::expand(int index) {
     Node& node = tree_[index];
+    if (node.terminal) {
+        return node.terminalValue;
+    }
+    if (node.expanded) {
+        // Already expanded (e.g. re-expanding a reused root): never evaluate
+        // or materialise children twice.
+        return static_cast<float>(node.meanValue());
+    }
     std::vector<Move> legal = legalMoves(node.board);
     const TerminalStatus status = terminalStatus(node.board, legal);
 
@@ -126,6 +145,12 @@ float MCTS::expand(int index) {
 
 void MCTS::expandNode(int index, const Evaluation& evaluation, const std::vector<Move>& legal) {
     Node& node = tree_[index];
+    if (node.expanded || node.terminal) {
+        // Guard: a node expands at most once. Duplicate leaves in a batched
+        // pass are deduped before this point, but never double-expand (which
+        // would duplicate children) even if a caller bypasses the dedupe.
+        return;
+    }
     const std::size_t moveCount = legal.size();
 
     // Sanitize and normalize the policy into priors over legal moves.
@@ -272,7 +297,24 @@ void MCTS::simulateBatch(int batchSize) {
         expandNode(evaluationNodes[i], evaluations[i], evaluationLegal[i]);
     }
 
+    // Back up each distinct leaf at most once per pass. A leaf collected
+    // twice (virtual loss discourages but cannot always prevent this, e.g.
+    // forced moves) shares one evaluation; backing it up twice would count
+    // that single evaluation twice and inflate visits within the pass before
+    // any of its information could influence selection. Duplicate paths
+    // still have their virtual loss removed below.
+    std::unordered_map<int, bool> backedUp;
+    backedUp.reserve(leaves.size() * 2);
     for (const Leaf& leaf : leaves) {
+        if (backedUp.find(leaf.node) != backedUp.end()) {
+            for (std::size_t p = 1; p < leaf.path.size(); ++p) {
+                Node& pendingNode = tree_[leaf.path[p]];
+                if (pendingNode.virtualLoss > 0) {
+                    --pendingNode.virtualLoss;
+                }
+            }
+            continue;
+        }
         float value = 0.0f;
         if (leaf.terminal) {
             value = leaf.terminalValue;
@@ -283,17 +325,18 @@ void MCTS::simulateBatch(int batchSize) {
             }
             value = sanitizedValue(evaluations[it->second].value);
         }
+        backedUp.emplace(leaf.node, true);
 
         int current = leaf.node;
-        float backedUp = value;
+        float backedUpValue = value;
         while (current != -1) {
             Node& node = tree_[current];
             if (current != root_ && node.virtualLoss > 0) {
                 --node.virtualLoss;
             }
             node.visits += 1;
-            node.valueSum += static_cast<double>(backedUp);
-            backedUp = -backedUp;
+            node.valueSum += static_cast<double>(backedUpValue);
+            backedUpValue = -backedUpValue;
             current = node.parent;
         }
     }
@@ -309,11 +352,18 @@ void MCTS::searchBatched(int simulations, int batchSize) {
     if (batchSize <= 0) {
         batchSize = 1;
     }
-    int done = 0;
-    while (done < simulations) {
-        const int batch = std::min(batchSize, simulations - done);
+    // Loop on actual backed-up visits, not requested leaves: a pass whose
+    // leaves were deduped (see simulateBatch) contributes fewer visits, so
+    // counting requested leaves would silently under-search. Simulations are
+    // *additional* visits on top of the root's current count (tree reuse).
+    const int targetVisits = root_ >= 0 ? rootVisits() + std::max(0, simulations) : 0;
+    while (root_ >= 0 && !tree_[root_].terminal && rootVisits() < targetVisits) {
+        const int batch = std::min(batchSize, targetVisits - rootVisits());
+        const int before = rootVisits();
         simulateBatch(batch);
-        done += batch;
+        if (rootVisits() == before) {
+            break;  // no progress possible (e.g. terminal root)
+        }
     }
 }
 

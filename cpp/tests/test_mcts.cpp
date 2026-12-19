@@ -537,4 +537,64 @@ TEST(mcts_invalid_evaluator_outputs_are_sanitized) {
     }
 }
 
+TEST(mcts_fpu_reduction_discourages_unvisited_children) {
+    const MctsConfig defaults;
+    CHECK_NEAR(defaults.fpuReduction, 0.15, 1e-6);
+    CHECK_NEAR(defaults.fpuValue, 0.0, 1e-9);
+
+    UniformEvaluator evaluator;
+
+    // With FPU disabled (historical neutral Q), PUCT's exploration bonus
+    // spreads the first simulations over many distinct root children.
+    MctsConfig noFpu;
+    noFpu.fpuReduction = 0.0f;
+    noFpu.fpuValue = 0.0f;
+    MCTS neutral(evaluator, noFpu);
+    neutral.seed(42);
+    neutral.reset();
+    neutral.search(20);
+    int neutralVisited = 0;
+    for (const RootChildStats& s : neutral.rootStats()) {
+        if (s.visits > 0) {
+            ++neutralVisited;
+        }
+    }
+    CHECK(neutralVisited > 1);
+
+    // With a large FPU reduction every unvisited child looks worse than the
+    // already-visited child (whose backed-up value is 0 here), so search
+    // concentrates on a single root child instead of opening new ones.
+    MctsConfig strongFpu;
+    strongFpu.fpuReduction = 2.0f;
+    MCTS focused(evaluator, strongFpu);
+    focused.seed(42);
+    focused.reset();
+    focused.search(20);
+    CHECK_EQ(focused.rootVisits(), 20);
+    int focusedVisited = 0;
+    for (const RootChildStats& s : focused.rootStats()) {
+        if (s.visits > 0) {
+            ++focusedVisited;
+        }
+    }
+    CHECK_EQ(focusedVisited, 1);
+
+    // Absolute-value mode (reduction 0, fpuValue set) also works: a very
+    // negative absolute Q for unvisited children concentrates search too.
+    MctsConfig absoluteFpu;
+    absoluteFpu.fpuReduction = 0.0f;
+    absoluteFpu.fpuValue = -2.0f;
+    MCTS absolute(evaluator, absoluteFpu);
+    absolute.seed(42);
+    absolute.reset();
+    absolute.search(20);
+    int absoluteVisited = 0;
+    for (const RootChildStats& s : absolute.rootStats()) {
+        if (s.visits > 0) {
+            ++absoluteVisited;
+        }
+    }
+    CHECK_EQ(absoluteVisited, 1);
+}
+
 }  // namespace chessgo::test

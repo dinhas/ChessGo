@@ -16,6 +16,13 @@ namespace chessgo {
 struct MctsConfig {
     // PUCT exploration constant: score = Q(s,a) + c * P(s,a) * sqrt(N(s)+1) / (1 + N(s,a)).
     float cPuct = 1.5f;
+    // First-play urgency for unvisited children. When fpuReduction > 0 an
+    // unvisited child's Q (parent perspective) is parentMeanQ - fpuReduction
+    // (clamped to [-1, 1]); otherwise fpuValue is its absolute Q. The default
+    // reduction (0.15) treats never-played children as slightly worse than
+    // the parent estimate instead of neutral.
+    float fpuReduction = 0.15f;
+    float fpuValue = 0.0f;
     // Dirichlet root noise for self-play exploration (used by addDirichletNoise()).
     float dirichletAlpha = 0.3f;
     float dirichletEpsilon = 0.25f;
@@ -40,7 +47,10 @@ struct RootChildStats {
 //    0 (draw), or -1 (side to move is checkmated) and are never expanded.
 //  * A node is evaluated once when first reached ("expanded"): the evaluator's
 //    value is backed up through the path and its policy becomes the children's
-//    priors. Unvisited children have Q = 0 in the selection formula above.
+//    priors. Unvisited children use first-play urgency (see MctsConfig)
+//    instead of a neutral Q = 0. Within one batched pass duplicate leaf
+//    paths share a single evaluation collected via a node->request map;
+//    each distinct node is expanded and backed up at most once.
 //  * Root is expanded on reset(); its own evaluation value is represented by its
 //    children's priors and is not stored as a visit (root.visits == 0 initially).
 //

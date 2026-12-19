@@ -11,9 +11,10 @@ max_minutes: 110.0
 finalize_reserve_seconds: 300.0
 publish_every_generations: 2
 publish_every_minutes: 15.0
-# Defer all HF uploads until session finalize (single batched commit + replay .tar.gz bundle).
-# Override with --set publish_only_at_end=false for periodic mid-session safety checkpoints.
-publish_only_at_end: true
+# Periodic publishing stays ON by default for crash safety: a Kaggle timeout
+# or crash loses at most the unpublished tail since the last periodic commit.
+# (publish_only_at_end: true remains available for tests / single-commit runs.)
+publish_only_at_end: false
 trainer_device: cuda:0
 inference_device: cuda:1
 inference_amp: true
@@ -35,45 +36,77 @@ model:
   value_channels: 16
   value_hidden: 64
   groups: 8
+  use_se: false
 
 train:
   batch_size: 512
   lr_max: 0.05
   lr_min: 0.005
   warmup_steps: 300
-  decay_steps: 200000
+  # decay_steps is in successful optimizer steps. A 110-min session will run
+  # far fewer steps than 200k (dynamic steps at replay_ratio 3 are ~tens per
+  # generation); 20000 aligns the cosine decay with a realistic multi-session
+  # campaign instead of pinning LR near lr_max forever.
+  decay_steps: 20000
   momentum: 0.9
+  nesterov: true
   weight_decay: 0.0001
+  optimizer: sgd
+  gradient_accumulation_steps: 1
   value_weight: 1.0
   policy_weight: 1.0
   grad_clip: 1.0
   amp: true
-  train_steps_per_generation: 80
+  # Dynamic optimizer steps: replay_ratio * new_positions / (batch_size *
+  # gradient_accumulation_steps) (target
+  # 2-4 presentations per new position), with recent/older replay mixing.
+  replay_ratio: 3.0
+  min_train_steps_per_generation: 1
+  recent_fraction: 0.6
+  recent_generations: 4
+  adjudicated_value_weight: 0.0
 
 selfplay:
-  workers: 3
-  games_per_worker: 4
+  workers: 4
+  games_per_worker: 8
+  # Interleave 4 games per C++ worker through one coalescing evaluator so
+  # leaf batches merge across games (with batch_size 4 held low per game,
+  # PLAN.md warns 16-way intra-game parallelism at 64 visits costs ~235 Elo).
+  concurrent_games: 4
   visits: 64
-  batch_size: 16
-  temperature_plies: 12
+  batch_size: 4
+  temperature_plies: 20
   temperature: 1.0
   c_puct: 1.5
   dirichlet_alpha: 0.3
   dirichlet_epsilon: 0.25
+  fpu_reduction: 0.15
+  fpu_value: 0.0
   max_plies: 512
   timeout_seconds: 1800.0
 
 eval:
   enabled: true
-  every_generations: 2
-  visits: 32
-  batch_size: 16
+  every_generations: 5
+  # Promotion matches run at the self-play visit budget (64). The cheaper
+  # screening_visits budget is used only for the vs-random sanity block,
+  # which never promotes anyone.
+  visits: 64
+  screening_visits: 32
+  batch_size: 4
   c_puct: 1.5
+  fpu_reduction: 0.15
+  fpu_value: 0.0
   max_plies: 256
   opening_plies: 4
   seed: 9001
   games_vs_random: 20
-  games_vs_champion: 20
+  # SPRT promotion (H0 50% vs H1 55%, alpha=beta=0.05) needs on the order of
+  # hundreds of games to reach a boundary; 20 games cannot distinguish them.
+  games_vs_champion: 200
+  promote_method: sprt
   promote_score: 0.55
-  promote_min_games: 16
+  promote_min_games: 100
+  promote_alpha: 0.05
+  promote_beta: 0.05
   timeout_seconds: 1200.0

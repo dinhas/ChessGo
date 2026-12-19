@@ -1,0 +1,53 @@
+[Event "White win scholar mate"]
+[Site "https://example.org/g1"]
+[White "A"]
+[Black "B"]
+[WhiteElo "1800"]
+[BlackElo "1750"]
+[Result "1-0"]
+
+1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0
+
+[Event "Black win with castling and en passant"]
+[Site "https://example.org/g2"]
+[White "C"]
+[Black "D"]
+[WhiteElo "1900"]
+[BlackElo "1950"]
+[Result "0-1"]
+
+1. e4 c5 2. Nf3 d6 3. Bc4 Nf6 4. O-O Nc6 5. e5 d5 6. Bb5 Nd7 7. d4 cxd4 8. Re1 e6 9. Nxd4 Nxd4 10. Qxd4 a6 11. Bxd7+ Bxd7 12. c4 dxc4 13. Qxc4 Rc8 0-1
+
+[Event "Draw from custom FEN with promotion"]
+[Site "https://example.org/g3"]
+[White "E"]
+[Black "F"]
+[WhiteElo "2000"]
+[BlackElo "2000"]
+[SetUp "1"]
+[FEN "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"]
+[Result "1/2-1/2"]
+
+1. a8=Q+ Ke7 2. Qd5 1/2-1/2
+
+[Event "En passant capture"]
+[Site "https://example.org/g4"]
+[White "G"]
+[Black "H"]
+[WhiteElo "1600"]
+[BlackElo "1600"]
+[Result "1-0"]
+
+1. e4 a6 2. e5 d5 3. exd6 exd6 1-0
+
+[Event "Unfinished skipped"]
+[Site "https://example.org/g5"]
+[Result "*"]
+
+1. d4 d5 *
+
+[Event "Malformed skipped"]
+[Site "https://example.org/g6"]
+[Result "1-0"]
+
+1. e4 e5 2. Ke2e9 1-0

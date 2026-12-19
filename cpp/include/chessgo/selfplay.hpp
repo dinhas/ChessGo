@@ -11,13 +11,20 @@ namespace chessgo {
 
 struct SelfPlayConfig {
     int games = 1;
+    // Games played concurrently by interleaved threads inside this worker,
+    // sharing one coalescing wrapper around the evaluator so their leaf
+    // batches merge into single underlying evaluateBatch calls
+    // (1 = sequential, the historical behaviour).
+    int concurrentGames = 1;
     int visits = 64;
-    int batchSize = 8;
+    int batchSize = 4;
     int temperaturePlies = 12;
     float temperature = 1.0f;
     float cPuct = 1.5f;
     float dirichletAlpha = 0.3f;
     float dirichletEpsilon = 0.25f;
+    float fpuReduction = 0.15f;
+    float fpuValue = 0.0f;
     int maxPlies = kAdjudicationPlyCap;
     std::uint64_t seed = 0;
     int workerId = 0;
@@ -42,6 +49,11 @@ struct SelfPlaySummary {
     int blackWins = 0;
     int draws = 0;
     int adjudicated = 0;
+    int checkmates = 0;
+    int stalemates = 0;
+    int insufficientMaterial = 0;
+    int fiftyMoveRule = 0;
+    int threefoldRepetition = 0;
     long long elapsedMs = 0;
 };
 

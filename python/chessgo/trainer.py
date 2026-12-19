@@ -1,11 +1,28 @@
 """Trainer for the Mini network.
 
-* Optimizer: SGD with Nesterov momentum and decoupled param-group weight decay.
+* Optimizer: SGD with Nesterov momentum (default, AlphaZero-style) or AdamW
+  (``optimizer="adamw"`` A/B option; use a much lower ``lr_max`` for AdamW).
+  Note SGD weight decay in PyTorch is *coupled* L2 added to the gradient
+  (it is not decoupled AdamW-style decay); decay is applied only to params
+  with ``ndim >= 2`` via a separate param group.
+* AMP overflow: a ``GradScaler`` skip (inf/nan gradients/loss) does not count
+  as an optimizer step -- ``global_step`` and the LR schedule only advance
+  on successful steps, and skipped steps are tracked separately.
+* Checkpoint resume validates/reapplies the full optimizer-relevant train
+  config (LR schedule, momentum/nesterov, weight decay, optimizer type)
+  and records a code/version identifier (``CODE_VERSION``).
 * Schedule: linear warmup + cosine decay to ``lr_min`` as a pure function of the
   global optimizer step, so stateless sessions resume deterministically.
-* Policy loss: cross-entropy against the sparse top-32 replay target over the
-  target's support (see docs/replay.md and ADR-004).
-* Value loss: 3-way cross-entropy against the game outcome (WDL).
+* Policy loss: cross-entropy over the full legal-move set stored in replay v2;
+  legal moves outside the sparse top-32 target receive target probability 0
+  (see docs/replay.md and ADR-004).
+* Value loss: 3-way cross-entropy against the game outcome (WDL) for regular
+  positions; adjudicated ``max_plies`` records are excluded/downweighted by
+  ``adjudicated_value_weight``.
+* Training steps per generation are dynamic: ``replay_ratio`` presentations of
+  each newly generated position (using the effective batch size
+  ``batch_size * gradient_accumulation_steps``, clamped to at least
+  ``min_train_steps_per_generation``).
 * Checkpoint: model, optimizer, AMP scaler, global step, RNG states and configs
   in a single atomically written ``.pt`` file.
 """
@@ -24,10 +41,33 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .constants import INVALID_POLICY_INDEX
+from .constants import MAX_POLICY_INDEX
 from .model import ChessNet, ModelConfig, build_model, gather_action_logits
 
 CHECKPOINT_FORMAT = "chessgo-checkpoint-v1"
+# Bump when training/checkpoint semantics change incompatibly so restored
+# checkpoints/manifests/reports can tell which code produced them. Older
+# checkpoints without this field load with ``code_version=None``.
+CODE_VERSION = "chessgo-council-3456-v1"
+
+# Train-config fields that define optimizer dynamics. On strict checkpoint
+# resume these must match the saved values (sampling/session fields such as
+# batch_size/replay_ratio may be retuned between sessions).
+OPTIMIZER_CONFIG_FIELDS = (
+    "optimizer",
+    "lr_max",
+    "lr_min",
+    "warmup_steps",
+    "decay_steps",
+    "momentum",
+    "nesterov",
+    "weight_decay",
+    "adam_beta1",
+    "adam_beta2",
+    "adam_eps",
+    "grad_clip",
+    "gradient_accumulation_steps",
+)
 
 
 @dataclass
@@ -36,14 +76,31 @@ class TrainConfig:
     lr_max: float = 0.05
     lr_min: float = 0.005
     warmup_steps: int = 100
+    # Expressed in *successful optimizer steps*. Align with the expected
+    # campaign step count (generations x steps/generation), not wall clock.
     decay_steps: int = 100_000
     momentum: float = 0.9
+    nesterov: bool = True
     weight_decay: float = 1e-4
+    # "sgd" (default, coupled-L2 weight decay) or "adamw" (decoupled decay).
+    optimizer: str = "sgd"
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.999
+    adam_eps: float = 1e-8
+    gradient_accumulation_steps: int = 1
     value_weight: float = 1.0
     policy_weight: float = 1.0
     grad_clip: float = 1.0
     amp: bool = True
-    train_steps_per_generation: int = 50
+    replay_ratio: float = 3.0
+    min_train_steps_per_generation: int = 1
+    recent_fraction: float = 0.6
+    recent_generations: int = 4
+    adjudicated_value_weight: float = 0.0
+    # Optional checkpoint path to warm-start a fresh RL session (weights only;
+    # resets optimizer, AMP scaler, LR schedule and global step). Deliberately
+    # excluded from OPTIMIZER_CONFIG_FIELDS so strict RL resume is unaffected.
+    init_checkpoint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -52,6 +109,23 @@ class TrainConfig:
     def from_dict(cls, data: dict[str, Any]) -> "TrainConfig":
         known = {field: data[field] for field in cls.__dataclass_fields__ if field in data}
         return cls(**known)
+
+
+def training_steps_for_generation(new_positions: int, config: TrainConfig) -> int:
+    """Number of optimizer steps targeting ``replay_ratio`` presentations/new position.
+
+    One optimizer step consumes ``batch_size * gradient_accumulation_steps``
+    micro-batch samples, so the effective batch is used in the ratio.
+    """
+    new_positions = max(0, int(new_positions))
+    if new_positions == 0:
+        return 0
+    batch_size = max(1, int(config.batch_size))
+    accumulation = max(1, int(getattr(config, "gradient_accumulation_steps", 1)))
+    effective_batch = batch_size * accumulation
+    raw = float(config.replay_ratio) * float(new_positions) / float(effective_batch)
+    steps = int(math.floor(raw + 0.5))
+    return max(int(config.min_train_steps_per_generation), steps)
 
 
 def learning_rate(step: int, config: TrainConfig) -> float:
@@ -81,7 +155,24 @@ def resolve_device(name: str | torch.device | None) -> torch.device:
     return device
 
 
-def seed_everything(seed: int) -> None:
+def make_rng(seed: int) -> np.random.Generator:
+    """Return an explicit local NumPy Generator for a seed.
+
+    This is the supported sampling RNG (replay sampling in ``Trainer``):
+    callers pass the returned generator around explicitly instead of relying
+    on the legacy global ``np.random`` stream seeded by ``seed_everything``.
+    Keeping the two apart avoids the easy misuse of seeding one and then
+    sampling from the other.
+    """
+    return np.random.default_rng(int(seed))
+
+
+def seed_everything(seed: int) -> np.random.Generator:
+    """Seed torch/python (and legacy global numpy) and return a local RNG.
+
+    The returned generator is independent of the global NumPy RNG; pass it
+    to ``Trainer(numpy_rng=...)`` for replay sampling.
+    """
     seed = int(seed)
     torch_seed = seed & 0x7FFFFFFFFFFFFFFF
     random.seed(seed)
@@ -89,6 +180,7 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(torch_seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(torch_seed)
+    return make_rng(seed)
 
 
 class Trainer:
@@ -101,16 +193,26 @@ class Trainer:
         seed: int | None = None,
         model: ChessNet | None = None,
         numpy_rng: np.random.Generator | None = None,
+        memory_format: str = "contiguous",
+        cpu_bf16: bool = False,
     ) -> None:
         self.model_config = model_config or ModelConfig()
         self.train_config = train_config or TrainConfig()
         self.device = resolve_device(device)
+        if memory_format not in ("contiguous", "channels_last"):
+            raise ValueError(f"memory_format must be 'contiguous' or 'channels_last', got {memory_format!r}")
+        self.memory_format = memory_format
+        self.use_channels_last = memory_format == "channels_last"
         if model is not None:
             self.model = model
         else:
             self.model = build_model(self.model_config)
         self.model.to(self.device)
-        self.numpy_rng = numpy_rng if numpy_rng is not None else np.random.default_rng(0 if seed is None else int(seed))
+        if self.use_channels_last:
+            self.model.to(memory_format=torch.channels_last)
+        self.numpy_rng = (
+            numpy_rng if numpy_rng is not None else make_rng(0 if seed is None else int(seed))
+        )
 
         decay_params: list[torch.nn.Parameter] = []
         no_decay_params: list[torch.nn.Parameter] = []
@@ -126,20 +228,55 @@ class Trainer:
             param_groups.append({"params": decay_params, "weight_decay": self.train_config.weight_decay})
         if no_decay_params:
             param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
-        self.optimizer = torch.optim.SGD(
-            param_groups,
-            lr=self.train_config.lr_max,
-            momentum=self.train_config.momentum,
-            nesterov=True,
-        )
+        optimizer_name = str(self.train_config.optimizer).lower()
+        if optimizer_name == "sgd":
+            # torch.optim.SGD weight_decay is coupled L2 (added to the grad),
+            # not decoupled decay -- see AdamW below for the decoupled kind.
+            try:
+                self.optimizer: torch.optim.Optimizer = torch.optim.SGD(
+                    param_groups,
+                    lr=self.train_config.lr_max,
+                    momentum=self.train_config.momentum,
+                    nesterov=bool(self.train_config.nesterov),
+                    foreach=True,
+                )
+            except TypeError:  # pragma: no cover - older PyTorch fallback
+                self.optimizer = torch.optim.SGD(
+                    param_groups,
+                    lr=self.train_config.lr_max,
+                    momentum=self.train_config.momentum,
+                    nesterov=bool(self.train_config.nesterov),
+                )
+        elif optimizer_name == "adamw":
+            try:
+                self.optimizer = torch.optim.AdamW(
+                    param_groups,
+                    lr=self.train_config.lr_max,
+                    betas=(float(self.train_config.adam_beta1), float(self.train_config.adam_beta2)),
+                    eps=float(self.train_config.adam_eps),
+                    foreach=True,
+                )
+            except TypeError:  # pragma: no cover - older PyTorch fallback
+                self.optimizer = torch.optim.AdamW(
+                    param_groups,
+                    lr=self.train_config.lr_max,
+                    betas=(float(self.train_config.adam_beta1), float(self.train_config.adam_beta2)),
+                    eps=float(self.train_config.adam_eps),
+                )
+        else:
+            raise ValueError(f"unknown optimizer {self.train_config.optimizer!r}; expected 'sgd' or 'adamw'")
 
         self.use_amp = bool(self.train_config.amp and self.device.type == "cuda")
+        self.use_cpu_bf16 = bool(cpu_bf16 and self.device.type == "cpu")
         if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
             self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
         else:  # pragma: no cover - older PyTorch fallback
             self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp)
 
         self.global_step = 0
+        # Attempts skipped by AMP overflow (inf/nan). These never advance
+        # global_step or the LR schedule; persisted in checkpoints.
+        self.amp_skipped_steps = 0
         self.history: list[dict[str, float]] = []
         self._apply_lr()
 
@@ -153,9 +290,32 @@ class Trainer:
             group["lr"] = lr
         return lr
 
+    def _reapply_optimizer_config(self) -> None:
+        """Re-impose the current train config on optimizer param groups.
+
+        ``optimizer.load_state_dict`` restores hyperparameters saved in the
+        checkpoint; without this, a changed momentum/weight-decay/nesterov
+        in the session config would be silently ignored (only LR was
+        reapplied). Weight decay stays on the ``ndim >= 2`` group only.
+        """
+        cfg = self.train_config
+        for index, group in enumerate(self.optimizer.param_groups):
+            group["weight_decay"] = float(cfg.weight_decay) if index == 0 else 0.0
+            if "momentum" in group:
+                group["momentum"] = float(cfg.momentum)
+            if "nesterov" in group:
+                group["nesterov"] = bool(cfg.nesterov)
+            if "betas" in group:
+                group["betas"] = (float(cfg.adam_beta1), float(cfg.adam_beta2))
+            if "eps" in group:
+                group["eps"] = float(cfg.adam_eps)
+        self._apply_lr()
+
     def _autocast(self):
         if self.use_amp:
             return torch.autocast(device_type="cuda", dtype=torch.float16)
+        if self.use_cpu_bf16:
+            return torch.autocast(device_type="cpu", dtype=torch.bfloat16)
         return contextlib.nullcontext()
 
     # -------------------------------------------------------------------- losses
@@ -166,102 +326,402 @@ class Trainer:
         policy_probability: torch.Tensor,
         value: torch.Tensor,
         *,
+        legal_move_index: torch.Tensor,
+        legal_move_count: torch.Tensor,
+        flags: torch.Tensor | None = None,
         policy_weight: float = 1.0,
         value_weight: float = 1.0,
+        adjudicated_value_weight: float = 0.0,
+        compute_diagnostics: bool = True,
     ) -> dict[str, torch.Tensor]:
         base_logits, promo_bias, wdl_logits = output
         base_logits = base_logits.float()
         promo_bias = promo_bias.float()
         wdl_logits = wdl_logits.float()
 
-        idx = policy_index.long()
-        valid = idx != INVALID_POLICY_INDEX
-        safe_idx = torch.where(valid, idx, torch.zeros_like(idx))
-        action_logits = gather_action_logits(base_logits, promo_bias, safe_idx)
-        action_logits = action_logits.masked_fill(~valid, float("-inf"))
+        legal_idx_full = legal_move_index.long()
+        legal_count = legal_move_count.long()
+        if legal_idx_full.ndim != 2 or legal_count.ndim != 1 or legal_idx_full.shape[0] != legal_count.shape[0]:
+            raise ValueError("legal_move_index must be (B, max_legal) and legal_move_count (B,)")
+
+        # Dynamically trim the legal dimension to the batch's actual max legal
+        # count (real chess averages ~33 vs 256 padded slots) -- exact math.
+        max_legal = int(legal_count.max().item()) if legal_count.numel() else 1
+        max_legal = max(1, min(max_legal, int(legal_idx_full.shape[1])))
+        legal_idx = legal_idx_full[:, :max_legal]
+
+        slot_positions = torch.arange(max_legal, device=legal_idx.device).unsqueeze(0)
+        legal_valid = (
+            (slot_positions < legal_count.unsqueeze(1))
+            & (legal_idx >= 0)
+            & (legal_idx <= MAX_POLICY_INDEX)
+        )
+        safe_legal_idx = torch.where(legal_valid, legal_idx, torch.zeros_like(legal_idx))
+
+        target_idx_full = policy_index.long()
+        target_valid_full = (target_idx_full >= 0) & (target_idx_full <= MAX_POLICY_INDEX)
+        # Dynamically trim sparse target width k (one-hot SL -> max_k == 1).
+        if target_valid_full.any():
+            any_per_col = target_valid_full.any(dim=0)
+            max_k = int(torch.nonzero(any_per_col, as_tuple=False)[-1].item()) + 1
+        else:
+            max_k = 1
+        target_idx = target_idx_full[:, :max_k]
+        target_valid = target_valid_full[:, :max_k]
+        safe_target_idx = torch.where(target_valid, target_idx, torch.zeros_like(target_idx))
+
+        action_logits = gather_action_logits(base_logits, promo_bias, safe_legal_idx)
+        action_logits = action_logits.masked_fill(~legal_valid, float("-inf"))
         log_probs = F.log_softmax(action_logits, dim=-1)
         log_probs = torch.nan_to_num(log_probs, nan=0.0, neginf=0.0, posinf=0.0)
-        log_probs = log_probs.masked_fill(~valid, 0.0)
+        log_probs = log_probs.masked_fill(~legal_valid, 0.0)
 
-        targets = policy_probability.float().masked_fill(~valid, 0.0).clamp_min(0.0)
-        target_sum = targets.sum(dim=-1, keepdim=True)
-        targets = targets / target_sum.clamp_min(1e-12)
-        policy_loss = -(targets * log_probs).sum(dim=-1).mean()
-        target_entropy = -(targets * torch.log(targets.clamp_min(1e-12))).sum(dim=-1).mean()
+        if max_k == 1:
+            # One-hot fast path (standard PGN / top-1 engine SL): avoids the
+            # (B, 32, 256) broadcast and bmm completely.
+            match_2d = (
+                (safe_target_idx == legal_idx)
+                & target_valid
+                & legal_valid
+            )
+            matched_any = match_2d.any(dim=-1)
+            raw_p0 = policy_probability[:, :1].float().masked_fill(~target_valid, 0.0).clamp_min(0.0)
+            has_pos_p0 = raw_p0.squeeze(-1) > 0.0
+            has_target = (matched_any & has_pos_p0).unsqueeze(-1)
+            targets = torch.where(
+                has_target,
+                match_2d.to(log_probs.dtype),
+                torch.zeros_like(log_probs),
+            )
+            policy_loss = -(targets * log_probs).sum(dim=-1).mean()
+        else:
+            raw_targets = policy_probability[:, :max_k].float().masked_fill(~target_valid, 0.0).clamp_min(0.0)
+            target_sum = raw_targets.sum(dim=-1, keepdim=True)
+            normalized_targets = raw_targets / target_sum.clamp_min(1e-12)
+            match = (
+                (safe_target_idx[:, :, None] == legal_idx[:, None, :])
+                & target_valid[:, :, None]
+                & legal_valid[:, None, :]
+            ).to(normalized_targets.dtype)
+            targets = torch.bmm(normalized_targets.unsqueeze(1), match).squeeze(1)
+            matched_sum = targets.sum(dim=-1, keepdim=True)
+            has_target = matched_sum > 0.0
+            targets = torch.where(
+                has_target,
+                targets / matched_sum.clamp_min(1e-12),
+                torch.zeros_like(targets),
+            )
+            policy_loss = -(targets * log_probs).sum(dim=-1).mean()
 
         with torch.no_grad():
-            policy_top1 = (log_probs.argmax(dim=-1) == targets.argmax(dim=-1)).float().mean()
+            top1_matches = action_logits.argmax(dim=-1) == targets.argmax(dim=-1)
+            top1_valid = has_target.squeeze(-1) & legal_valid.any(dim=-1)
+            policy_top1 = (top1_matches & top1_valid).float().mean()
+            if compute_diagnostics:
+                if max_k == 1:
+                    target_entropy = log_probs.new_zeros(())
+                else:
+                    target_entropy = -(
+                        targets * torch.log(targets.clamp_min(1e-12))
+                    ).sum(dim=-1).mean()
+                # Reuse log_probs.exp() instead of running a second softmax.
+                predicted = log_probs.exp().masked_fill(~legal_valid, 0.0)
+                policy_confidence = predicted.max(dim=-1).values.mean()
+                predicted_entropy = -(predicted * log_probs).sum(dim=-1)
+                policy_entropy = predicted_entropy.clamp_min(0.0).mean()
+                outside_target = predicted * (targets <= 0.0).to(predicted.dtype)
+                policy_mass_outside_target = outside_target.sum(dim=-1).mean()
 
         target_class = (value.long() + 1).clamp(0, 2)
-        value_loss = F.cross_entropy(wdl_logits, target_class)
+        per_row_value = F.cross_entropy(wdl_logits, target_class, reduction="none")
+        if flags is not None:
+            adjudicated = (flags.long() & 2) != 0
+            adjudicated_weight = torch.full_like(per_row_value, float(adjudicated_value_weight))
+            value_row_weights = torch.where(adjudicated, adjudicated_weight, torch.ones_like(per_row_value))
+        else:
+            value_row_weights = torch.ones_like(per_row_value)
+        value_weight_sum = value_row_weights.sum()
+        value_loss = (per_row_value * value_row_weights).sum() / value_weight_sum.clamp_min(1e-12)
         with torch.no_grad():
-            value_accuracy = (wdl_logits.argmax(dim=-1) == target_class).float().mean()
+            value_correct = (wdl_logits.argmax(dim=-1) == target_class).float()
+            value_accuracy = (value_correct * value_row_weights).sum() / value_weight_sum.clamp_min(1e-12)
 
         total_loss = policy_weight * policy_loss + value_weight * value_loss
-        return {
+        out: dict[str, torch.Tensor] = {
             "total_loss": total_loss,
             "policy_loss": policy_loss,
+            "weighted_policy_loss": policy_weight * policy_loss,
             "value_loss": value_loss,
+            "weighted_value_loss": value_weight * value_loss,
             "value_accuracy": value_accuracy,
             "policy_top1_accuracy": policy_top1,
-            "policy_target_entropy": target_entropy,
         }
+        if compute_diagnostics:
+            out["policy_confidence"] = policy_confidence
+            out["policy_entropy"] = policy_entropy
+            out["policy_target_entropy"] = target_entropy
+            out["policy_mass_outside_target"] = policy_mass_outside_target
+        return out
 
     # ------------------------------------------------------------------- training
-    def train_step(self, batch: dict[str, np.ndarray]) -> dict[str, float]:
-        cfg = self.train_config
+    def _batch_tensors(self, batch: dict[str, np.ndarray]) -> dict[str, Any]:
+        flags_arr = batch.get("flags")
         planes = torch.from_numpy(np.ascontiguousarray(batch["planes"], dtype=np.float32)).to(self.device)
-        policy_index = torch.from_numpy(np.ascontiguousarray(batch["policy_index"], dtype=np.int64)).to(self.device)
-        policy_probability = torch.from_numpy(
-            np.ascontiguousarray(batch["policy_probability"], dtype=np.float32)
-        ).to(self.device)
-        value = torch.from_numpy(np.ascontiguousarray(batch["value"], dtype=np.int64)).to(self.device)
+        if self.use_channels_last:
+            planes = planes.contiguous(memory_format=torch.channels_last)
+        return {
+            "planes": planes,
+            "policy_index": torch.from_numpy(np.ascontiguousarray(batch["policy_index"], dtype=np.int64)).to(self.device),
+            "policy_probability": torch.from_numpy(
+                np.ascontiguousarray(batch["policy_probability"], dtype=np.float32)
+            ).to(self.device),
+            "legal_move_count": torch.from_numpy(
+                np.ascontiguousarray(batch["legal_move_count"], dtype=np.int64)
+            ).to(self.device),
+            "legal_move_index": torch.from_numpy(
+                np.ascontiguousarray(batch["legal_move_index"], dtype=np.int64)
+            ).to(self.device),
+            "flags": (
+                torch.from_numpy(np.ascontiguousarray(flags_arr, dtype=np.int64)).to(self.device)
+                if flags_arr is not None
+                else None
+            ),
+            "value": torch.from_numpy(np.ascontiguousarray(batch["value"], dtype=np.int64)).to(self.device),
+        }
 
-        lr_used = self._apply_lr()
-        self.model.train()
-        self.optimizer.zero_grad(set_to_none=True)
+    def _forward_losses(
+        self, tensors: dict[str, Any], *, compute_diagnostics: bool = True
+    ) -> dict[str, torch.Tensor]:
+        cfg = self.train_config
         with self._autocast():
-            output = self.model(planes)
-            losses = self.compute_losses(
+            output = self.model(tensors["planes"])
+            return self.compute_losses(
                 output,
-                policy_index,
-                policy_probability,
-                value,
+                tensors["policy_index"],
+                tensors["policy_probability"],
+                tensors["value"],
+                legal_move_index=tensors["legal_move_index"],
+                legal_move_count=tensors["legal_move_count"],
+                flags=tensors["flags"],
                 policy_weight=cfg.policy_weight,
                 value_weight=cfg.value_weight,
+                adjudicated_value_weight=cfg.adjudicated_value_weight,
+                compute_diagnostics=compute_diagnostics,
             )
 
-        self.scaler.scale(losses["total_loss"]).backward()
+    @staticmethod
+    def _aux_metrics(batch: dict[str, np.ndarray]) -> dict[str, float]:
+        aux: dict[str, float] = {}
+        flags_arr = batch.get("flags")
+        if flags_arr is not None:
+            flags_np = np.asarray(flags_arr, dtype=np.int64)
+            aux["adjudicated_fraction"] = float(np.mean((flags_np & 2) != 0)) if flags_np.size else 0.0
+        if "generation" in batch:
+            generations = np.asarray(batch["generation"], dtype=np.float64)
+            if generations.size:
+                aux["replay_generation_mean"] = float(generations.mean())
+                aux["replay_generation_min"] = float(generations.min())
+                aux["replay_generation_max"] = float(generations.max())
+        return aux
+
+    def _finite_metrics(self, losses: dict[str, torch.Tensor]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for name, value_tensor in losses.items():
+            value = float(value_tensor.detach().cpu())
+            out[name] = value if math.isfinite(value) else 0.0
+        return out
+
+    def _register_skipped_step(
+        self, lr_used: float, losses: dict[str, torch.Tensor], reason_metrics: dict[str, float] | None = None
+    ) -> dict[str, float]:
+        """Record an AMP-overflow skip: no global_step/history advance."""
+        self.amp_skipped_steps += 1
+        metrics: dict[str, float] = {
+            "step": float(self.global_step),
+            "lr": float(lr_used),
+            "grad_norm": 0.0,
+            "optimizer_stepped": 0.0,
+            "amp_skipped": 1.0,
+            "policy_weight_used": float(self.train_config.policy_weight),
+            "value_weight_used": float(self.train_config.value_weight),
+        }
+        metrics.update(self._finite_metrics(losses))
+        if reason_metrics:
+            metrics.update(reason_metrics)
+        metrics.update({k: v for k, v in (reason_metrics or {}).items() if math.isfinite(v)})
+        if "grad_norm" in metrics and not math.isfinite(metrics["grad_norm"]):
+            metrics["grad_norm"] = 0.0
+        return metrics
+
+    def _clip_and_step(self) -> tuple[bool, float]:
+        """Unscale, clip, and step; ``False`` iff the optimizer step was skipped.
+
+        With AMP, ``GradScaler.unscale_`` may flag inf/nan and ``scaler.step``
+        skips the update; ``scaler.update`` must still run so the scale backs
+        off (otherwise every following attempt keeps overflowing at the same
+        scale). Non-AMP non-finite gradients are skipped directly.
+        """
+        cfg = self.train_config
         self.scaler.unscale_(self.optimizer)
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.grad_clip)
+        grad_norm_tensor = torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.grad_clip)
+        grad_norm = (
+            float(grad_norm_tensor.detach().cpu())
+            if isinstance(grad_norm_tensor, torch.Tensor)
+            else float(grad_norm_tensor)
+        )
+        scale_before = float(self.scaler.get_scale()) if self.use_amp else 1.0
+        if not self.use_amp and not math.isfinite(grad_norm):
+            self.optimizer.zero_grad(set_to_none=True)
+            return False, grad_norm
         self.scaler.step(self.optimizer)
         self.scaler.update()
+        if self.use_amp:
+            scale_after = float(self.scaler.get_scale())
+            if scale_after < scale_before or not math.isfinite(grad_norm):
+                # GradScaler skipped the update (inf/nan) and backed off its
+                # scale; leave the optimizer unchanged for the retry.
+                self.optimizer.zero_grad(set_to_none=True)
+                return False, grad_norm
+        return True, grad_norm
 
+    def _finish_successful_step(
+        self, lr_used: float, grad_norm: float, loss_metrics: dict[str, float], aux: dict[str, float]
+    ) -> dict[str, float]:
         self.global_step += 1
         metrics: dict[str, float] = {
             "step": float(self.global_step),
             "lr": float(lr_used),
-            "grad_norm": float(grad_norm.detach().cpu()) if isinstance(grad_norm, torch.Tensor) else float(grad_norm),
+            "grad_norm": float(grad_norm) if math.isfinite(float(grad_norm)) else 0.0,
+            "optimizer_stepped": 1.0,
+            "amp_skipped": 0.0,
+            "policy_weight_used": float(self.train_config.policy_weight),
+            "value_weight_used": float(self.train_config.value_weight),
         }
-        for name, value_tensor in losses.items():
-            metrics[name] = float(value_tensor.detach().cpu())
+        metrics.update(loss_metrics)
+        metrics.update(aux)
         self._apply_lr()
         self.history.append(metrics)
         if len(self.history) > 1000:
             self.history = self.history[-1000:]
         return metrics
 
+    def train_step(
+        self, batch: dict[str, np.ndarray], *, compute_diagnostics: bool = True
+    ) -> dict[str, float]:
+        """Run one micro-batch as a single optimizer step.
+
+        Gradient accumulation (``gradient_accumulation_steps > 1``) is
+        handled by :meth:`train_steps`, which calls the internal helpers
+        per micro-batch; a direct ``train_step`` call always steps once.
+        AMP-overflow attempts return ``optimizer_stepped=0`` metrics without
+        advancing ``global_step`` and are not added to ``history``.
+        """
+        tensors = self._batch_tensors(batch)
+        lr_used = self._apply_lr()
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        losses = self._forward_losses(tensors, compute_diagnostics=compute_diagnostics)
+        if not math.isfinite(float(losses["total_loss"].detach().cpu())):
+            self.optimizer.zero_grad(set_to_none=True)
+            return self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+        self.scaler.scale(losses["total_loss"]).backward()
+        stepped, grad_norm = self._clip_and_step()
+        if not stepped:
+            return self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+        return self._finish_successful_step(
+            lr_used, grad_norm, self._finite_metrics(losses), self._aux_metrics(batch)
+        )
+
+    @torch.no_grad()
+    def evaluate_step(
+        self, batch: dict[str, np.ndarray], *, compute_diagnostics: bool = True
+    ) -> dict[str, float]:
+        """Evaluate one batch in eval mode without touching optimizer or step."""
+        self.model.eval()
+        tensors = self._batch_tensors(batch)
+        losses = self._forward_losses(tensors, compute_diagnostics=compute_diagnostics)
+        return self._finite_metrics(losses)
+
     def train_steps(
         self, replay, steps: int, *, batch_size: int | None = None, should_stop=None
     ) -> list[dict[str, float]]:
-        """Run up to ``steps`` optimizer updates sampling from ``replay``."""
+        """Run up to ``steps`` *successful* optimizer updates from ``replay``.
+
+        Returns metrics for successful steps only. AMP-overflow attempts
+        increment ``amp_skipped_steps`` (see that counter / the checkpoint)
+        and are retried with a fresh batch, bounded by a generous attempt
+        cap so a permanently-inf loss cannot loop forever. With
+        ``gradient_accumulation_steps = k > 1`` each optimizer step
+        consumes ``k`` micro-batches (loss scaled by ``1/k``).
+        """
         size = int(batch_size or self.train_config.batch_size)
+        accum = max(1, int(self.train_config.gradient_accumulation_steps))
+        target = max(0, int(steps))
         results: list[dict[str, float]] = []
-        for _ in range(int(steps)):
+        if target == 0:
+            return results
+        max_micro_attempts = target * accum * 3 + accum
+        micro_attempts = 0
+        while len(results) < target and micro_attempts < max_micro_attempts:
             if should_stop is not None and should_stop():
                 break
-            batch = replay.sample_batch(size, rng=self.numpy_rng)
-            metrics = self.train_step(batch)
+            if accum == 1:
+                batch = replay.sample_batch(size, rng=self.numpy_rng)
+                micro_attempts += 1
+                metrics = self.train_step(batch)
+                if metrics.get("optimizer_stepped"):
+                    results.append(metrics)
+                continue
+
+            # Gradient accumulation path.
+            lr_used = self._apply_lr()
+            self.model.train()
+            self.optimizer.zero_grad(set_to_none=True)
+            micro_losses: list[dict[str, float]] = []
+            micro_aux: list[dict[str, float]] = []
+            aborted = False
+            for _ in range(accum):
+                if should_stop is not None and should_stop():
+                    aborted = True
+                    break
+                batch = replay.sample_batch(size, rng=self.numpy_rng)
+                micro_attempts += 1
+                tensors = self._batch_tensors(batch)
+                losses = self._forward_losses(tensors)
+                if not math.isfinite(float(losses["total_loss"].detach().cpu())):
+                    self.optimizer.zero_grad(set_to_none=True)
+                    self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+                    aborted = True
+                    break
+                self.scaler.scale(losses["total_loss"] / float(accum)).backward()
+                micro_losses.append(self._finite_metrics(losses))
+                micro_aux.append(self._aux_metrics(batch))
+            if aborted or not micro_losses:
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
+            stepped, grad_norm = self._clip_and_step()
+            if not stepped:
+                merged_losses = {
+                    key: float(sum(item[key] for item in micro_losses) / len(micro_losses))
+                    for key in micro_losses[0]
+                }
+                self.amp_skipped_steps += 1
+                continue
+            merged_losses = {
+                key: float(sum(item[key] for item in micro_losses) / len(micro_losses))
+                for key in micro_losses[0]
+            }
+            merged_aux: dict[str, float] = {}
+            for key in micro_aux[0]:
+                values = [item[key] for item in micro_aux if key in item]
+                if values:
+                    merged_aux[key] = float(sum(values) / len(values))
+                    if key == "replay_generation_min":
+                        merged_aux[key] = float(min(values))
+                    elif key == "replay_generation_max":
+                        merged_aux[key] = float(max(values))
+            metrics = self._finish_successful_step(lr_used, grad_norm, merged_losses, merged_aux)
+            metrics["accumulation_steps"] = float(accum)
             results.append(metrics)
         return results
 
@@ -281,6 +741,9 @@ class Trainer:
         target.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "format": CHECKPOINT_FORMAT,
+            "code_version": CODE_VERSION,
+            "torch_version": torch.__version__,
+            "amp_skipped_steps": int(self.amp_skipped_steps),
             "model_config": self.model_config.to_dict(),
             "train_config": self.train_config.to_dict(),
             "model_state": self.model.state_dict(),
@@ -308,9 +771,11 @@ class Trainer:
             raise
         return {
             "format": CHECKPOINT_FORMAT,
+            "code_version": CODE_VERSION,
             "path": str(target),
             "generation": int(generation),
             "global_step": int(self.global_step),
+            "amp_skipped_steps": int(self.amp_skipped_steps),
             "model_config": self.model_config.to_dict(),
             "train_config": self.train_config.to_dict(),
             "num_parameters": self.num_parameters,
@@ -328,26 +793,62 @@ class Trainer:
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
         if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
             raise ValueError(f"not a {CHECKPOINT_FORMAT} checkpoint: {path}")
-        saved_model_config = payload.get("model_config", {})
+        saved_model_config_raw = payload.get("model_config", {})
+        # Normalise through ModelConfig so checkpoints written before a
+        # field was added (e.g. use_se) compare equal to current defaults.
+        try:
+            saved_model_config = ModelConfig.from_dict(saved_model_config_raw).to_dict()
+        except Exception:
+            saved_model_config = saved_model_config_raw  # type: ignore[assignment]
         if strict_config and saved_model_config != self.model_config.to_dict():
             raise ValueError(
                 "checkpoint model_config does not match current config: "
                 f"saved={saved_model_config} current={self.model_config.to_dict()}"
             )
+        # Validate the optimizer-relevant train config, not just the model
+        # config: silently inheriting saved momentum/weight-decay/etc. (or
+        # a saved optimizer type) from optimizer_state would defeat config
+        # changes. Sampling/session fields may differ and are retuned live.
+        saved_train_config = payload.get("train_config", {}) or {}
+        if strict_config and saved_train_config:
+            normalized_saved_train = TrainConfig.from_dict(saved_train_config).to_dict()
+            mismatches = {
+                field_name: (normalized_saved_train.get(field_name), self.train_config.to_dict().get(field_name))
+                for field_name in OPTIMIZER_CONFIG_FIELDS
+                if normalized_saved_train.get(field_name) != self.train_config.to_dict().get(field_name)
+            }
+            if mismatches:
+                raise ValueError(
+                    "checkpoint train_config optimizer fields do not match current config: "
+                    f"{mismatches} (saved, current); retune sampling fields only, or start a fresh run"
+                )
         self.model.load_state_dict(payload["model_state"], strict=True)
         self.model.to(self.device)
+        if self.use_channels_last:
+            self.model.to(memory_format=torch.channels_last)
         if load_optimizer and payload.get("optimizer_state") is not None:
-            self.optimizer.load_state_dict(payload["optimizer_state"])
+            try:
+                self.optimizer.load_state_dict(payload["optimizer_state"])
+            except (ValueError, RuntimeError):
+                if strict_config:
+                    raise
+                # Non-strict load (e.g. switching sgd<->adamw for an A/B):
+                # keep the freshly constructed optimizer for the new config.
+                self._reapply_optimizer_config()
             for state in self.optimizer.state.values():
                 for key, value in list(state.items()):
                     if isinstance(value, torch.Tensor):
                         state[key] = value.to(self.device)
+            # Reapply current hyperparameters over whatever load_state_dict
+            # restored, so the session config is authoritative.
+            self._reapply_optimizer_config()
         if payload.get("scaler_state"):
             try:
                 self.scaler.load_state_dict(payload["scaler_state"])
             except (RuntimeError, ValueError):
                 pass
         self.global_step = int(payload.get("global_step", 0))
+        self.amp_skipped_steps = int(payload.get("amp_skipped_steps", 0))
         self._apply_lr()
         if restore_rng:
             if payload.get("torch_rng_state") is not None:
@@ -374,10 +875,55 @@ class Trainer:
         self.history = list(payload.get("metrics_history", []))
         return {
             "format": payload["format"],
+            "code_version": payload.get("code_version"),
+            "torch_version": payload.get("torch_version"),
             "generation": int(payload.get("generation", 0)),
             "global_step": self.global_step,
+            "amp_skipped_steps": int(self.amp_skipped_steps),
             "model_config": saved_model_config,
             "train_config": payload.get("train_config", {}),
+            "extra": payload.get("extra", {}),
+        }
+
+    def load_weights_only(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        strict_model_config: bool = True,
+    ) -> dict[str, Any]:
+        """Load only model weights from a checkpoint (e.g. SL -> RL warm-start).
+
+        Keeps the freshly constructed optimizer, AMP scaler, RNG states,
+        ``global_step = 0``, ``amp_skipped_steps = 0``, and LR schedule intact.
+        """
+        payload = torch.load(Path(path), map_location=self.device, weights_only=False)
+        if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
+            raise ValueError(f"not a {CHECKPOINT_FORMAT} checkpoint: {path}")
+        saved_model_config_raw = payload.get("model_config", {})
+        try:
+            saved_model_config = ModelConfig.from_dict(saved_model_config_raw).to_dict()
+        except Exception:
+            saved_model_config = saved_model_config_raw  # type: ignore[assignment]
+        if strict_model_config and saved_model_config != self.model_config.to_dict():
+            raise ValueError(
+                "init checkpoint model_config does not match current config: "
+                f"saved={saved_model_config} current={self.model_config.to_dict()}"
+            )
+        self.model.load_state_dict(payload["model_state"], strict=True)
+        self.model.to(self.device)
+        if self.use_channels_last:
+            self.model.to(memory_format=torch.channels_last)
+        self.global_step = 0
+        self.amp_skipped_steps = 0
+        self.history = []
+        self._apply_lr()
+        return {
+            "format": payload["format"],
+            "code_version": payload.get("code_version"),
+            "torch_version": payload.get("torch_version"),
+            "source_generation": int(payload.get("generation", 0)),
+            "source_global_step": int(payload.get("global_step", 0)),
+            "model_config": saved_model_config,
             "extra": payload.get("extra", {}),
         }
 
@@ -400,8 +946,11 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         raise ValueError(f"not a {CHECKPOINT_FORMAT} checkpoint: {path}")
     return {
         "format": payload["format"],
+        "code_version": payload.get("code_version"),
+        "torch_version": payload.get("torch_version"),
         "generation": int(payload.get("generation", 0)),
         "global_step": int(payload.get("global_step", 0)),
+        "amp_skipped_steps": int(payload.get("amp_skipped_steps", 0)),
         "model_config": payload.get("model_config", {}),
         "train_config": payload.get("train_config", {}),
         "extra": payload.get("extra", {}),

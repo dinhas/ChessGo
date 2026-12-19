@@ -17,8 +17,10 @@ struct MatchSideConfig {
     MatchPlayerKind kind = MatchPlayerKind::Random;
     const BatchedEvaluator* evaluator = nullptr;  // required when kind == Mcts
     int visits = 64;
-    int batchSize = 8;
+    int batchSize = 4;
     float cPuct = 1.5f;
+    float fpuReduction = 0.15f;
+    float fpuValue = 0.0f;
 };
 
 struct MatchConfig {

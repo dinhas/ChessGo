@@ -28,6 +28,7 @@ model:
   value_channels: 16
   value_hidden: 64
   groups: 8
+  use_se: false
 
 train:
   batch_size: 128
@@ -36,37 +37,60 @@ train:
   warmup_steps: 20
   decay_steps: 5000
   momentum: 0.9
+  nesterov: true
   weight_decay: 0.0001
+  optimizer: sgd
+  gradient_accumulation_steps: 1
   value_weight: 1.0
   policy_weight: 1.0
   grad_clip: 1.0
   amp: true
-  train_steps_per_generation: 20
+  # Dynamic steps: replay_ratio * new_positions / (batch_size *
+  # gradient_accumulation_steps), targeting 2-4
+  # presentations per newly generated position; mixed recent/older sampling.
+  replay_ratio: 3.0
+  min_train_steps_per_generation: 1
+  recent_fraction: 0.6
+  recent_generations: 4
+  adjudicated_value_weight: 0.0
 
 selfplay:
   workers: 1
   games_per_worker: 1
+  concurrent_games: 1
   visits: 16
-  batch_size: 8
+  batch_size: 2
   temperature_plies: 8
   temperature: 1.0
   c_puct: 1.5
   dirichlet_alpha: 0.3
   dirichlet_epsilon: 0.25
+  fpu_reduction: 0.15
+  fpu_value: 0.0
   max_plies: 80
   timeout_seconds: 300.0
 
 eval:
   enabled: true
   every_generations: 1
-  visits: 8
-  batch_size: 8
+  # Champion matches align with the self-play visit budget (16); the
+  # vs-random screening block uses the cheaper screening budget.
+  visits: 16
+  screening_visits: 8
+  batch_size: 2
   c_puct: 1.5
+  fpu_reduction: 0.15
+  fpu_value: 0.0
   max_plies: 120
   opening_plies: 4
   seed: 9001
   games_vs_random: 6
   games_vs_champion: 6
+  # Tiny smoke blocks cannot support SPRT; the CI gate still requires the
+  # 95% CI to clear 50% (a 6-0 sweep qualifies, ordinary edges do not).
+  promote_method: ci
   promote_score: 0.6
   promote_min_games: 4
+  promote_alpha: 0.05
+  promote_beta: 0.05
   timeout_seconds: 300.0

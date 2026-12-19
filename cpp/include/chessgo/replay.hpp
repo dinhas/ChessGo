@@ -13,13 +13,18 @@ namespace chessgo {
 // Compact, fixed-size replay shards. The format is documented in
 // docs/replay.md and mirrored by python/chessgo/replay.py.
 inline constexpr std::uint32_t kReplayMagic = 0x31524743;  // bytes "CGR1"
-inline constexpr std::uint16_t kReplayVersion = 1;
+inline constexpr std::uint16_t kReplayVersion = 2;
 inline constexpr int kReplayTopK = 32;
+inline constexpr int kReplayMaxLegalMoves = kMaxLegalMoves;  // 256
 inline constexpr std::size_t kReplayHeaderSize = 64;
-inline constexpr std::size_t kReplayRecordSize = 592;
+inline constexpr std::size_t kReplayRecordSize = 1108;
+inline constexpr std::size_t kReplayRecordCrcOffset = 1104;
 
 struct ReplayRecord {
-    ReplayRecord() { policyIndex.fill(kInvalidPolicyIndex); }
+    ReplayRecord() {
+        policyIndex.fill(kInvalidPolicyIndex);
+        legalMoveIndex.fill(kInvalidPolicyIndex);
+    }
 
     std::array<std::uint8_t, kEncodedBytes> planes{};
     std::array<std::uint16_t, kReplayTopK> policyIndex{};
@@ -29,6 +34,9 @@ struct ReplayRecord {
     std::uint8_t flags = 0;  // bit 0: side to move is Black; bit 1: adjudicated
     std::uint32_t gameId = 0;
     std::uint32_t generation = 0;
+    std::uint16_t legalMoveCount = 0;
+    std::uint16_t reserved = 0;
+    std::array<std::uint16_t, kReplayMaxLegalMoves> legalMoveIndex;
     std::uint32_t crc32 = 0;
 };
 

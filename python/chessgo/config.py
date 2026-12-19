@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -19,13 +20,23 @@ from .trainer import TrainConfig
 class SelfPlaySettings:
     workers: int = 1
     games_per_worker: int = 1
+    # Games interleaved inside each C++ worker process via a coalescing
+    # evaluator wrapper (1 = classic sequential one-game-at-a-time).
+    concurrent_games: int = 1
     visits: int = 64
-    batch_size: int = 8
+    # Intra-game leaves per MCTS batch; keep low (2-4 early) and let
+    # concurrent games/workers fill GPU batches instead.
+    batch_size: int = 4
     temperature_plies: int = 12
     temperature: float = 1.0
     c_puct: float = 1.5
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
+    # First-play urgency: unvisited-child Q = parent_Q - fpu_reduction when
+    # fpu_reduction > 0; otherwise fpu_value is the absolute unvisited Q
+    # (0.0 preserves the historical neutral-Q behaviour).
+    fpu_reduction: float = 0.15
+    fpu_value: float = 0.0
     max_plies: int = 512
     timeout_seconds: float = 900.0
 
@@ -34,16 +45,26 @@ class SelfPlaySettings:
 class EvalSettings:
     enabled: bool = True
     every_generations: int = 1
+    # Promotion matches vs the champion use this visit budget; align it with
+    # selfplay.visits in configs. screening_visits (0 = use visits) is a
+    # cheaper budget used only for the vs-random sanity/screening block,
+    # whose result never promotes anyone.
     visits: int = 32
-    batch_size: int = 8
+    screening_visits: int = 0
+    batch_size: int = 4
     c_puct: float = 1.5
     max_plies: int = 256
     opening_plies: int = 4
     seed: int = 9001
     games_vs_random: int = 20
     games_vs_champion: int = 20
+    promote_method: str = "sprt"
     promote_score: float = 0.55
     promote_min_games: int = 16
+    promote_alpha: float = 0.05
+    promote_beta: float = 0.05
+    fpu_reduction: float = 0.15
+    fpu_value: float = 0.0
     timeout_seconds: float = 900.0
 
 
@@ -128,6 +149,18 @@ def config_from_dict(data: dict[str, Any] | None) -> SessionConfig:
     data = data or {}
     if not isinstance(data, dict):
         raise ValueError("config root must be a mapping")
+    data = dict(data)
+    eval_data = data.get("eval")
+    if isinstance(eval_data, dict):
+        eval_data = dict(eval_data)
+        # Accept SPRT-style aliases for the promotion SPRT error bounds while
+        # keeping one canonical field pair in serialized configs.
+        for alias, canonical in (("sprt_alpha", "promote_alpha"), ("sprt_beta", "promote_beta")):
+            if alias in eval_data:
+                if canonical in eval_data and eval_data[canonical] != eval_data[alias]:
+                    raise ValueError(f"conflicting eval.{canonical} and eval.{alias}")
+                eval_data[canonical] = eval_data.pop(alias)
+        data["eval"] = eval_data
     config = _build_dataclass(SessionConfig, data, "")
     validate_config(config)
     return config
@@ -204,6 +237,8 @@ def validate_config(config: SessionConfig) -> None:
 
     if sp.workers < 1 or sp.games_per_worker < 1:
         raise ValueError("selfplay workers and games_per_worker must be >= 1")
+    if not 1 <= sp.concurrent_games <= 64:
+        raise ValueError("selfplay.concurrent_games must be in [1, 64]")
     if sp.visits < 1 or sp.batch_size < 1 or sp.max_plies < 1:
         raise ValueError("selfplay visits, batch_size and max_plies must be >= 1")
     if sp.temperature_plies < 0:
@@ -212,6 +247,8 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("selfplay temperature and c_puct must be > 0")
     if sp.dirichlet_alpha <= 0 or not 0 <= sp.dirichlet_epsilon <= 1:
         raise ValueError("invalid selfplay Dirichlet settings")
+    if not math.isfinite(sp.fpu_reduction) or sp.fpu_reduction < 0 or not math.isfinite(sp.fpu_value):
+        raise ValueError("invalid selfplay FPU settings")
     if sp.timeout_seconds <= 0:
         raise ValueError("selfplay timeout_seconds must be > 0")
 
@@ -219,27 +256,57 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("eval.every_generations must be >= 1")
     if ev.visits < 1 or ev.batch_size < 1 or ev.max_plies < 1:
         raise ValueError("eval visits, batch_size and max_plies must be >= 1")
+    if ev.screening_visits < 0:
+        raise ValueError("eval.screening_visits must be >= 0 (0 means use eval.visits)")
     if ev.opening_plies < 0:
         raise ValueError("eval.opening_plies must be >= 0")
     if ev.games_vs_random < 0 or ev.games_vs_champion < 0:
         raise ValueError("eval game counts must be >= 0")
+    if ev.promote_method not in ("sprt", "ci"):
+        raise ValueError("eval.promote_method must be 'sprt' or 'ci'")
     if not 0 <= ev.promote_score <= 1 or ev.promote_min_games < 0:
         raise ValueError("invalid eval promotion settings")
+    if ev.promote_method == "sprt" and not 0.5 < ev.promote_score < 1.0:
+        raise ValueError("eval.promote_score must be in (0.5, 1) for SPRT promotion")
+    if ev.games_vs_champion > 0 and ev.games_vs_champion < ev.promote_min_games:
+        raise ValueError("eval.games_vs_champion must be >= eval.promote_min_games")
+    if not (0 < ev.promote_alpha < 1 and 0 < ev.promote_beta < 1):
+        raise ValueError("eval.promote_alpha and eval.promote_beta must be in (0, 1)")
+    if ev.promote_alpha + ev.promote_beta >= 1:
+        raise ValueError("eval.promote_alpha + eval.promote_beta must be < 1 for SPRT")
+    if not math.isfinite(ev.fpu_reduction) or ev.fpu_reduction < 0 or not math.isfinite(ev.fpu_value):
+        raise ValueError("invalid eval FPU settings")
     if ev.timeout_seconds <= 0:
         raise ValueError("eval.timeout_seconds must be > 0")
 
-    if tr.batch_size < 1 or tr.train_steps_per_generation < 1:
-        raise ValueError("train.batch_size and train.train_steps_per_generation must be >= 1")
+    if tr.batch_size < 1 or tr.min_train_steps_per_generation < 1:
+        raise ValueError("train.batch_size and train.min_train_steps_per_generation must be >= 1")
+    if not (math.isfinite(tr.replay_ratio) and tr.replay_ratio > 0):
+        raise ValueError("train.replay_ratio must be > 0")
+    if not (math.isfinite(tr.recent_fraction) and 0 <= tr.recent_fraction <= 1):
+        raise ValueError("train.recent_fraction must be in [0, 1]")
+    if tr.recent_generations < 1:
+        raise ValueError("train.recent_generations must be >= 1")
+    if not (math.isfinite(tr.adjudicated_value_weight) and 0 <= tr.adjudicated_value_weight <= 1):
+        raise ValueError("train.adjudicated_value_weight must be in [0, 1]")
     if tr.lr_max <= 0 or tr.lr_min <= 0 or tr.lr_min > tr.lr_max:
         raise ValueError("train requires 0 < lr_min <= lr_max")
     if tr.warmup_steps < 0 or tr.decay_steps < 1:
         raise ValueError("invalid train warmup/decay steps")
-    if not 0 <= tr.momentum < 1:
-        raise ValueError("train.momentum must be in [0, 1)")
     if tr.weight_decay < 0 or tr.grad_clip <= 0:
         raise ValueError("train weight_decay must be >= 0 and grad_clip > 0")
     if tr.policy_weight < 0 or tr.value_weight < 0 or (tr.policy_weight == 0 and tr.value_weight == 0):
         raise ValueError("train loss weights must be non-negative and not both zero")
+    if str(tr.optimizer).lower() not in ("sgd", "adamw"):
+        raise ValueError("train.optimizer must be 'sgd' or 'adamw'")
+    if not math.isfinite(tr.momentum) or not (0 <= tr.momentum < 1):
+        raise ValueError("train.momentum must be in [0, 1)")
+    if not (math.isfinite(tr.adam_beta1) and math.isfinite(tr.adam_beta2) and 0 <= tr.adam_beta1 < 1 and 0 <= tr.adam_beta2 < 1):
+        raise ValueError("train adam betas must be in [0, 1)")
+    if not (math.isfinite(tr.adam_eps) and tr.adam_eps > 0):
+        raise ValueError("train.adam_eps must be > 0")
+    if tr.gradient_accumulation_steps < 1:
+        raise ValueError("train.gradient_accumulation_steps must be >= 1")
 
     if md.channels < 1 or md.blocks < 0 or md.embedding < 1:
         raise ValueError("invalid model channels/blocks/embedding")

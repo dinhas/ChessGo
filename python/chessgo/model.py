@@ -12,6 +12,14 @@ Matches PLAN.md sections 5.3-5.4 and docs/encoding.md:
   non-promotions).
 * Value head: 3 logits for loss / draw / win from the side-to-move perspective.
   Search uses Q = P(win) - P(loss).
+* Scaling: ``ModelConfig`` is fully configurable (channels/blocks/embedding/
+  value head); ``MINI_CONFIG``/``BASE_CONFIG``/``MAIN_CONFIG`` presets and
+  ``model_config_for_size`` give tested starting points beyond Mini.
+* Init: He/Kaiming on convolutions, small-gain (LayerScale-style) second
+  convolution in each residual block (blocks start near identity), and
+  *non-zero* Kaiming
+  init on both policy embedding projections (zeroing both would make their
+  bilinear product stuck at zero gradient).
 """
 
 from __future__ import annotations
@@ -23,7 +31,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .constants import INPUT_PLANES, POLICY_BASE_LOGITS, POLICY_PROMO_CLASSES
+from .constants import INPUT_PLANES, MAX_POLICY_INDEX, POLICY_BASE_LOGITS, POLICY_PROMO_CLASSES
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,9 @@ class ModelConfig:
     value_channels: int = 16
     value_hidden: int = 64
     groups: int = 8
+    # Optional squeeze-excitation in each residual block (default off so the
+    # Mini checkpoint/state-dict layout is unchanged). Enable per preset.
+    use_se: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -42,6 +53,25 @@ class ModelConfig:
     def from_dict(cls, data: dict) -> "ModelConfig":
         known = {field: data[field] for field in cls.__dataclass_fields__ if field in data}
         return cls(**known)
+
+
+# Tested size presets (PLAN.md section 5.4). Mini is the default/config-file
+# architecture; Base/Main are starting points for real campaigns and only
+# differ by the configurable fields above, so checkpoint strict-loading
+# works unchanged when the same preset is used consistently.
+MINI_CONFIG = ModelConfig(channels=64, blocks=4, embedding=16, value_channels=16, value_hidden=64, groups=8)
+BASE_CONFIG = ModelConfig(channels=96, blocks=8, embedding=32, value_channels=32, value_hidden=128, groups=8)
+MAIN_CONFIG = ModelConfig(channels=128, blocks=10, embedding=32, value_channels=32, value_hidden=128, groups=8)
+MODEL_PRESETS: dict[str, ModelConfig] = {"mini": MINI_CONFIG, "base": BASE_CONFIG, "main": MAIN_CONFIG}
+
+
+def model_config_for_size(name: str) -> ModelConfig:
+    """Return a fresh copy of a named size preset (``mini``/``base``/``main``)."""
+    key = str(name).lower()
+    if key not in MODEL_PRESETS:
+        raise ValueError(f"unknown model size {name!r}; expected one of {sorted(MODEL_PRESETS)}")
+    preset = MODEL_PRESETS[key]
+    return ModelConfig(**preset.to_dict())
 
 
 class ModelOutput(NamedTuple):
@@ -57,21 +87,54 @@ def _group_norm(channels: int, groups: int) -> nn.GroupNorm:
     return nn.GroupNorm(divisor, channels)
 
 
-class ResidualBlock(nn.Module):
-    """Pre-activation residual block: x + conv(relu(norm(conv(relu(norm(x))))))."""
+def _kaiming(conv: nn.Conv2d) -> None:
+    nn.init.kaiming_normal_(conv.weight, mode="fan_out", nonlinearity="relu")
+    if conv.bias is not None:
+        nn.init.zeros_(conv.bias)
 
-    def __init__(self, channels: int, groups: int) -> None:
+
+class SqueezeExcite(nn.Module):
+    """Cheap global-context gate: pool -> reduce -> ReLU -> expand -> sigmoid."""
+
+    def __init__(self, channels: int, reduce: int = 8) -> None:
+        super().__init__()
+        hidden = max(4, channels // max(1, int(reduce)))
+        self.fc1 = nn.Linear(channels, hidden)
+        self.fc2 = nn.Linear(hidden, channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scale = x.mean(dim=(2, 3))
+        scale = torch.sigmoid(self.fc2(F.relu(self.fc1(scale))))
+        return x * scale[:, :, None, None]
+
+
+class ResidualBlock(nn.Module):
+    """Pre-activation residual block: x + conv(relu(norm(conv(relu(norm(x)))))).
+
+    The second convolution gets a small LayerScale-style gain (0.1x its
+    He-init weights) so every block starts near the identity while still
+    passing gradient to the first convolution immediately.
+    """
+
+    def __init__(self, channels: int, groups: int, use_se: bool = False) -> None:
         super().__init__()
         self.norm1 = _group_norm(channels, groups)
         self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
         self.norm2 = _group_norm(channels, groups)
         self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.se = SqueezeExcite(channels) if use_se else None
+        _kaiming(self.conv1)
+        _kaiming(self.conv2)
+        with torch.no_grad():
+            self.conv2.weight.mul_(0.1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = F.relu(self.norm1(x))
         h = self.conv1(h)
         h = F.relu(self.norm2(h))
         h = self.conv2(h)
+        if self.se is not None:
+            h = self.se(h)
         return x + h
 
 
@@ -86,11 +149,18 @@ class ChessNet(nn.Module):
             raise ValueError(f"invalid model config: {cfg}")
 
         self.stem = nn.Conv2d(INPUT_PLANES, cfg.channels, kernel_size=3, padding=1, bias=False)
-        self.blocks = nn.ModuleList([ResidualBlock(cfg.channels, cfg.groups) for _ in range(cfg.blocks)])
+        _kaiming(self.stem)
+        self.blocks = nn.ModuleList(
+            [ResidualBlock(cfg.channels, cfg.groups, use_se=cfg.use_se) for _ in range(cfg.blocks)]
+        )
         self.trunk_norm = _group_norm(cfg.channels, cfg.groups)
 
+        # Both policy projections get non-zero He init: zeroing both would
+        # give the bilinear from/to product zero gradient at init.
         self.from_conv = nn.Conv2d(cfg.channels, cfg.embedding, kernel_size=1)
         self.to_conv = nn.Conv2d(cfg.channels, cfg.embedding, kernel_size=1)
+        _kaiming(self.from_conv)
+        _kaiming(self.to_conv)
         self.embedding_scale = cfg.embedding**-0.5
         # Global promotion biases (queen, rook, bishop, knight). They start at
         # zero so an untrained network has no promotion preference; unlike
@@ -98,7 +168,10 @@ class ChessNet(nn.Module):
         self.promo_bias = nn.Parameter(torch.zeros(POLICY_PROMO_CLASSES))
 
         self.value_conv = nn.Conv2d(cfg.channels, cfg.value_channels, kernel_size=1)
+        _kaiming(self.value_conv)
         self.value_fc1 = nn.Linear(cfg.value_channels * 64, cfg.value_hidden)
+        nn.init.kaiming_normal_(self.value_fc1.weight, nonlinearity="relu")
+        nn.init.zeros_(self.value_fc1.bias)
         self.value_fc2 = nn.Linear(cfg.value_hidden, 3)
 
         # Start with low-confidence value logits so the untrained network's
@@ -109,7 +182,8 @@ class ChessNet(nn.Module):
     def forward(self, x: torch.Tensor) -> ModelOutput:
         if x.ndim != 4 or x.shape[1] != INPUT_PLANES or x.shape[2:] != (8, 8):
             raise ValueError(f"expected input shape (B, {INPUT_PLANES}, 8, 8), got {tuple(x.shape)}")
-        x = x.float()
+        if not x.is_floating_point():
+            x = x.float()
         h = self.stem(x)
         for block in self.blocks:
             h = block(h)
@@ -153,13 +227,18 @@ def gather_action_logits(
 ) -> torch.Tensor:
     """Gather policy logits for canonical 16-bit policy indices.
 
-    ``policy_index`` holds values in ``[0, 20479]`` (or ``0xFFFF`` padding,
-    which callers mask afterwards). Invalid padding maps to in-range dummy
-    indices so gathering never fails.
+    Valid indices are ``[0, MAX_POLICY_INDEX]`` (promotion classes 0..4).
+    Anything else -- ``0xFFFF`` padding, negative values, or promotion
+    classes 5..7 -- is an invalid/padding slot: it maps to dummy base index
+    0 with *no* promotion bias (never the knight-bias slot), so gathering
+    cannot fail or silently borrow a promotion logit. Callers must mask
+    invalid slots out of softmaxes/losses as they already do.
     """
     idx = policy_index.long()
-    base_index = idx & 0xFFF
-    promo_class = (idx >> 12) & 0x7
+    valid = (idx >= 0) & (idx <= MAX_POLICY_INDEX)
+    safe_idx = torch.where(valid, idx, torch.zeros_like(idx))
+    base_index = safe_idx & 0xFFF
+    promo_class = (safe_idx >> 12) & 0x7
     logits = base_logits.float().gather(-1, base_index)
     bias = promo_bias.float()
     if bias.dim() == 1:
@@ -169,7 +248,7 @@ def gather_action_logits(
     gathered_bias = torch.gather(bias, 1, promo_index.reshape(base_logits.shape[0], -1)).reshape(
         promo_index.shape
     )
-    return logits + gathered_bias * (promo_class > 0)
+    return logits + gathered_bias * (promo_class > 0) * valid.to(logits.dtype)
 
 
 def wdl_to_value(wdl_logits: torch.Tensor) -> torch.Tensor:

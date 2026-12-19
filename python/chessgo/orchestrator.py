@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import secrets
 import shutil
 import subprocess
@@ -39,7 +40,8 @@ import torch
 from .config import SessionConfig, config_hash
 from .constants import INPUT_PLANES
 from .inference_server import InferenceServer
-from .match_runner import MatchSettings, MatchSide, run_match
+from .match_runner import MatchSettings, MatchSide, paired_candidate_scores, promotion_decision, run_match
+from .model import ModelConfig
 from .replay import ReplayBuffer, load_sidecar_entries
 from .selfplay_bridge import make_worker_specs, run_selfplay_workers
 from .state import (
@@ -54,11 +56,14 @@ from .state import (
     write_json_atomic,
 )
 from .trainer import (
+    CODE_VERSION,
     Trainer,
     load_model_from_checkpoint,
+    make_rng,
     read_checkpoint_metadata,
     resolve_device,
     seed_everything,
+    training_steps_for_generation,
 )
 
 LOGGER = logging.getLogger("chessgo.orchestrator")
@@ -67,6 +72,11 @@ MODEL_LATEST = 0
 MODEL_CHAMPION = 2
 
 REPORT_FORMAT = "chessgo-session-report-v1"
+
+# Minimum remaining soft-deadline time before launching a self-play/eval
+# phase. Below this, phases are skipped gracefully instead of timing out
+# mid-flight and losing the session's final publish.
+MIN_PHASE_SECONDS = 5.0
 
 
 @dataclass
@@ -175,34 +185,62 @@ def _server_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, An
 
 
 def _aggregate_train_metrics(
-    metrics: list[dict[str, float]], elapsed_seconds: float, batch_size: int, trainer: Trainer
+    metrics: list[dict[str, float]],
+    elapsed_seconds: float,
+    batch_size: int,
+    trainer: Trainer,
+    new_positions: int = 0,
 ) -> dict[str, Any]:
-    steps = len(metrics)
-    samples = steps * int(batch_size)
+    # train_steps returns successful-step metrics only; anything carrying
+    # optimizer_stepped=0 (direct train_step callers) is excluded here too.
+    successful = [item for item in metrics if float(item.get("optimizer_stepped", 1.0)) > 0]
+    steps = len(successful)
+    samples = steps * int(batch_size) * max(1, int(getattr(trainer.train_config, "gradient_accumulation_steps", 1)))
+    new_positions = max(0, int(new_positions))
     result: dict[str, Any] = {
         "steps": steps,
+        "successfulSteps": steps,
+        "ampSkippedSteps": int(
+            sum(1 for item in metrics if not float(item.get("optimizer_stepped", 1.0)) > 0)
+        ),
+        "optimizer": str(getattr(trainer.train_config, "optimizer", "sgd")),
+        "gradientAccumulationSteps": int(getattr(trainer.train_config, "gradient_accumulation_steps", 1)),
         "samples": samples,
+        "newPositions": new_positions,
+        "presentationsPerNewPosition": round(samples / new_positions, 4) if new_positions > 0 else 0.0,
         "batchSize": int(batch_size),
         "elapsedSeconds": round(elapsed_seconds, 4),
         "samplesPerSecond": round(samples / elapsed_seconds, 2) if elapsed_seconds > 0 else 0.0,
         "globalStep": int(trainer.global_step),
     }
-    if not metrics:
+    if not successful:
         return result
     mean_keys = [
         "total_loss",
         "policy_loss",
+        "weighted_policy_loss",
         "value_loss",
+        "weighted_value_loss",
         "value_accuracy",
         "policy_top1_accuracy",
+        "policy_confidence",
+        "policy_entropy",
         "policy_target_entropy",
+        "policy_mass_outside_target",
         "grad_norm",
+        "adjudicated_fraction",
+        "replay_generation_mean",
+        "replay_generation_min",
+        "replay_generation_max",
     ]
     for key in mean_keys:
-        values = [float(item[key]) for item in metrics if key in item]
+        values = [float(item[key]) for item in successful if key in item and math.isfinite(float(item[key]))]
         if values:
             result[key] = round(sum(values) / len(values), 6)
-    result["lr"] = round(float(metrics[-1]["lr"]), 8)
+    result["policy_weight"] = float(trainer.train_config.policy_weight)
+    result["value_weight"] = float(trainer.train_config.value_weight)
+    result["adjudicated_value_weight"] = float(trainer.train_config.adjudicated_value_weight)
+    result["lr"] = round(float(successful[-1]["lr"]), 8)
     return result
 
 
@@ -256,6 +294,11 @@ class SessionRunner:
         self.eval_history: list[dict[str, Any]] = []
         self.publish_history: list[dict[str, Any]] = []
         self._last_eval_generation: int | None = None
+        # Last eval attempt outcome per generation: "completed" | "skipped" |
+        # "failed" | "partial". _last_eval_generation is only set on a fully
+        # completed attempt so finalize can retry skipped/failed evals.
+        self._eval_status: dict[int, str] = {}
+        self._last_eval_status: str | None = None
         self.final_evals: list[dict[str, Any]] = []
         self.stop_reason: str | None = None
         self.verified_restore = False
@@ -266,6 +309,14 @@ class SessionRunner:
         self.started_at = ""
 
     # ------------------------------------------------------------------ helpers
+    def _make_replay_buffer(self) -> ReplayBuffer:
+        tr = self.config.train
+        return ReplayBuffer(
+            max_positions=self.config.state.max_replay_positions,
+            recent_fraction=tr.recent_fraction,
+            recent_generations=tr.recent_generations,
+        )
+
     def _ensure_uploaded(self, local_path: str | Path, remote_path: str) -> None:
         key = (str(local_path), str(remote_path))
         if key in self._uploaded:
@@ -300,7 +351,8 @@ class SessionRunner:
     # ------------------------------------------------------------------ restore
     def _restore_or_initialise(self) -> None:
         remote = self.store.load_manifest()
-        seed_everything(self.config.seed)
+        # Explicit local RNG for replay sampling (not the global NumPy RNG).
+        local_rng = seed_everything(self.config.seed)
         if remote is None:
             self.session_number = 1
             self.generation = 0
@@ -309,13 +361,28 @@ class SessionRunner:
                 self.config.model,
                 self.config.train,
                 device=self.trainer_device,
-                seed=self.config.seed,
+                numpy_rng=local_rng,
             )
-            self.replay = ReplayBuffer(max_positions=self.config.state.max_replay_positions)
+            init_extra: dict[str, Any] = {"run_id": self.run_id, "kind": "initial", "session": 1}
+            init_ckpt = str(getattr(self.config.train, "init_checkpoint", "") or "").strip()
+            if init_ckpt:
+                src_meta = self.trainer.load_weights_only(init_ckpt, strict_model_config=True)
+                init_extra.update(
+                    {
+                        "init_checkpoint": init_ckpt,
+                        "init_source_global_step": int(src_meta["source_global_step"]),
+                        "init_source_generation": int(src_meta["source_generation"]),
+                        "init_source_kind": src_meta.get("extra", {}).get("kind"),
+                    }
+                )
+                self.logger.info(
+                    "warm-started fresh RL weights from %s (source_step=%d, optimizer/LR/step reset to 0)",
+                    init_ckpt,
+                    src_meta["source_global_step"],
+                )
+            self.replay = self._make_replay_buffer()
             local = self.work_dir / "checkpoints" / "gen_000000_init.pt"
-            self.trainer.save_checkpoint(
-                local, generation=0, extra={"run_id": self.run_id, "kind": "initial", "session": 1}
-            )
+            self.trainer.save_checkpoint(local, generation=0, extra=init_extra)
             self.latest_checkpoint_local = local
             self.latest_checkpoint_remote = f"{CHECKPOINT_PREFIX}/{local.name}"
             self.latest_checkpoint_generation = 0
@@ -325,7 +392,9 @@ class SessionRunner:
                 "local": str(local),
                 "generation": 0,
                 "global_step": 0,
-                "restored": True,
+                # Not uploaded yet when the init publish is deferred; the first
+                # publish uploads it if it is still the champion.
+                "restored": False,
             }
             self.logger.info(
                 "fresh state: run=%s model=%s params=%d trainer_device=%s inference_device=%s",
@@ -348,31 +417,59 @@ class SessionRunner:
         checkpoint_entry = remote.get("checkpoint")
         if not isinstance(checkpoint_entry, dict) or not checkpoint_entry.get("path"):
             raise ValueError("remote manifest has no checkpoint entry")
+        # A generation that ran zero successful training steps publishes
+        # replay/eval state without a new checkpoint, so manifest.generation
+        # may legitimately lead checkpoint.generation. The checkpoint entry's
+        # own generation is authoritative for the downloaded file.
+        checkpoint_generation = int(checkpoint_entry.get("generation", manifest_generation))
+        if checkpoint_generation > manifest_generation:
+            raise RuntimeError(
+                f"manifest generation {manifest_generation} precedes checkpoint generation "
+                f"{checkpoint_generation}"
+            )
         remote_checkpoint = str(checkpoint_entry["path"])
         local_checkpoint = self.work_dir / "checkpoints" / Path(remote_checkpoint).name
         self.store.download(remote_checkpoint, local_checkpoint)
         metadata = read_checkpoint_metadata(local_checkpoint)
-        if metadata["model_config"] != self.config.model.to_dict():
+        if ModelConfig.from_dict(metadata["model_config"]).to_dict() != self.config.model.to_dict():
             raise ValueError(
                 "checkpoint model_config does not match the configured model: "
                 f"saved={metadata['model_config']} configured={self.config.model.to_dict()}"
             )
-        if int(metadata["generation"]) != manifest_generation:
+        if int(metadata["generation"]) != checkpoint_generation:
             raise RuntimeError(
-                f"manifest generation {manifest_generation} != checkpoint generation {metadata['generation']}"
+                f"manifest checkpoint generation {checkpoint_generation} != checkpoint generation "
+                f"{metadata['generation']}"
+            )
+        if remote.get("config_hash") and remote.get("config_hash") != self.config_hash:
+            # Not fatal: sampling/session fields may be retuned between
+            # sessions. Model config and optimizer-relevant train config
+            # are strictly checked by the checkpoint load below.
+            self.logger.warning(
+                "restored manifest config_hash differs from current config (saved code_version=%s); "
+                "retuned fields take effect, model/optimizer fields are validated on load",
+                remote.get("code_version"),
             )
 
-        self.trainer = Trainer(self.config.model, self.config.train, device=self.trainer_device, seed=None)
+        self.trainer = Trainer(
+            self.config.model, self.config.train, device=self.trainer_device, numpy_rng=make_rng(self.config.seed)
+        )
+        if str(getattr(self.config.train, "init_checkpoint", "") or "").strip():
+            self.logger.info(
+                "resuming existing RL state (gen=%d); ignoring train.init_checkpoint=%s",
+                manifest_generation,
+                self.config.train.init_checkpoint,
+            )
         info = self.trainer.load_checkpoint(
             local_checkpoint, load_optimizer=True, restore_rng=True, strict_config=True
         )
-        if int(info["generation"]) != manifest_generation:
+        if int(info["generation"]) != checkpoint_generation:
             raise RuntimeError("checkpoint generation mismatch after load")
         self.generation = manifest_generation
         self._restored_generation = manifest_generation
         self.latest_checkpoint_local = local_checkpoint
         self.latest_checkpoint_remote = remote_checkpoint
-        self.latest_checkpoint_generation = int(checkpoint_entry.get("generation", manifest_generation))
+        self.latest_checkpoint_generation = checkpoint_generation
         self.latest_checkpoint_global_step = int(self.trainer.global_step)
         self._uploaded.add((str(local_checkpoint), remote_checkpoint))
 
@@ -426,7 +523,7 @@ class SessionRunner:
                         shutil.copyfileobj(extracted, out_handle)
                     temporary.replace(target)
 
-        replay = ReplayBuffer(max_positions=self.config.state.max_replay_positions)
+        replay = self._make_replay_buffer()
         shard_meta: dict[Path, dict[str, Any]] = {}
         for entry in replay_entries:
             remote_path = str(entry["path"])
@@ -457,8 +554,9 @@ class SessionRunner:
         else:
             champion_local = self.work_dir / "checkpoints" / f"champion_{Path(champion_remote).name}"
             self.store.download(champion_remote, champion_local)
+            self._uploaded.add((str(champion_local), champion_remote))
             champion_meta = read_checkpoint_metadata(champion_local)
-            if champion_meta["model_config"] != self.config.model.to_dict():
+            if ModelConfig.from_dict(champion_meta["model_config"]).to_dict() != self.config.model.to_dict():
                 raise ValueError("champion checkpoint model_config does not match configured model")
         self.champion = {
             "path": champion_remote,
@@ -503,8 +601,44 @@ class SessionRunner:
         )
 
     # ------------------------------------------------------------------ selfplay
+    def _remaining_soft_seconds(self) -> float:
+        return self._soft_deadline - time.monotonic() if self._soft_deadline else float("inf")
+
+    def _skipped_selfplay_record(self, generation: int, reason: str) -> dict[str, Any]:
+        self.logger.warning("skipping self-play at generation %d: %s", generation, reason)
+        return {
+            "workers": self.config.selfplay.workers,
+            "games": 0,
+            "positions": 0,
+            "whiteWins": 0,
+            "blackWins": 0,
+            "draws": 0,
+            "adjudicated": 0,
+            "adjudicatedFraction": 0.0,
+            "outcomeMix": {},
+            "drawReasonMix": {},
+            "gameLengthPlies": {"games": 0, "mean": 0.0, "min": 0, "max": 0},
+            "elapsedSeconds": 0.0,
+            "positionsPerSecond": 0.0,
+            "gamesPerHour": 0.0,
+            "skipped": True,
+            "skipReason": reason,
+            "inference": _server_delta(self.server.stats(), self.server.stats()) if self.server else {},
+            "workersDetail": [],
+        }
+
     def _run_selfplay(self, generation: int) -> dict[str, Any]:
         sp = self.config.selfplay
+        # Cap the worker timeout to the time actually remaining before the
+        # soft deadline (which already excludes the finalize reserve), and
+        # skip gracefully below a minimum-time guard instead of launching
+        # workers that are guaranteed to be killed mid-generation.
+        remaining = self._remaining_soft_seconds()
+        if remaining <= MIN_PHASE_SECONDS:
+            return self._skipped_selfplay_record(
+                generation, f"only {max(0.0, remaining):.1f}s before the finalize reserve"
+            )
+        effective_timeout = min(float(sp.timeout_seconds), float(remaining))
         output_dir = self.work_dir / "selfplay" / f"gen_{generation:06d}"
         if output_dir.exists():
             raise RuntimeError(f"self-play output directory already exists: {output_dir}")
@@ -527,8 +661,11 @@ class SessionRunner:
             dirichlet_alpha=sp.dirichlet_alpha,
             dirichlet_epsilon=sp.dirichlet_epsilon,
             max_plies=sp.max_plies,
-            timeout_seconds=sp.timeout_seconds,
+            timeout_seconds=effective_timeout,
             session_salt=self.session_number,
+            fpu_reduction=sp.fpu_reduction,
+            fpu_value=sp.fpu_value,
+            concurrent_games=sp.concurrent_games,
         )
         server_before = self.server.stats()
         started = time.monotonic()
@@ -546,6 +683,9 @@ class SessionRunner:
                 f"expected {expected_shards} replay shards from self-play, found {len(entries)} in {output_dir}"
             )
         new_positions = 0
+        outcome_mix: dict[str, int] = {}
+        draw_reason_mix: dict[str, int] = {}
+        game_lengths: list[int] = []
         for entry in entries:
             shard_local = (output_dir / str(entry["file"])).resolve()
             shard_info = self.replay.add_shard_file(shard_local, verify_records=True)
@@ -574,10 +714,25 @@ class SessionRunner:
                 "plies": entry.get("plies"),
             }
             new_positions += shard_info.record_count
+            reason = str(entry.get("reason") or "unknown")
+            outcome_mix[reason] = outcome_mix.get(reason, 0) + 1
+            if int(entry.get("result", 0)) == 0:
+                draw_reason_mix[reason] = draw_reason_mix.get(reason, 0) + 1
+            if entry.get("plies") is not None:
+                game_lengths.append(int(entry["plies"]))
+            elif entry.get("records") is not None:
+                game_lengths.append(int(entry["records"]))
 
+        adjudicated_games = sum(int(item["adjudicated"]) for item in summaries)
+        game_length_stats = {
+            "games": len(game_lengths),
+            "mean": round(sum(game_lengths) / len(game_lengths), 2) if game_lengths else 0.0,
+            "min": min(game_lengths) if game_lengths else 0,
+            "max": max(game_lengths) if game_lengths else 0,
+        }
         self.logger.info(
             "generation %d self-play: %d games, %d positions in %.2fs (%.1f pos/s, %.1f games/h), "
-            "inference %.1f pos/s in %d batches (mean %.1f)",
+            "inference %.1f pos/s in %d batches (mean %.1f), mean game %.1f plies, adjudicated %d/%d",
             generation,
             total_games,
             new_positions,
@@ -587,6 +742,9 @@ class SessionRunner:
             inference["positionsPerSecond"],
             inference["batches"],
             inference["meanBatchPositions"],
+            game_length_stats["mean"],
+            adjudicated_games,
+            total_games,
         )
         return {
             "workers": sp.workers,
@@ -595,7 +753,13 @@ class SessionRunner:
             "whiteWins": sum(int(item["whiteWins"]) for item in summaries),
             "blackWins": sum(int(item["blackWins"]) for item in summaries),
             "draws": sum(int(item["draws"]) for item in summaries),
-            "adjudicated": sum(int(item["adjudicated"]) for item in summaries),
+            "adjudicated": adjudicated_games,
+            "adjudicatedFraction": round(adjudicated_games / total_games, 6) if total_games else 0.0,
+            "outcomeMix": outcome_mix,
+            "drawReasonMix": draw_reason_mix,
+            "gameLengthPlies": game_length_stats,
+            "concurrentGames": int(sp.concurrent_games),
+            "effectiveTimeoutSeconds": round(float(effective_timeout), 3),
             "elapsedSeconds": round(wall_seconds, 4),
             "positionsPerSecond": round(new_positions / wall_seconds, 2) if wall_seconds > 0 else 0.0,
             "gamesPerHour": round(total_games * 3600.0 / wall_seconds, 2) if wall_seconds > 0 else 0.0,
@@ -604,17 +768,39 @@ class SessionRunner:
         }
 
     # ------------------------------------------------------------------- training
-    def _run_training(self, generation: int) -> dict[str, Any]:
+    def _run_training(self, generation: int, new_positions: int) -> dict[str, Any]:
         tr = self.config.train
+        steps = training_steps_for_generation(new_positions, tr)
+        skipped_before = int(self.trainer.amp_skipped_steps)
         started = time.monotonic()
         metrics = self.trainer.train_steps(
             self.replay,
-            tr.train_steps_per_generation,
+            steps,
             batch_size=tr.batch_size,
             should_stop=lambda: time.monotonic() >= self._soft_deadline,
         )
         elapsed = time.monotonic() - started
-        aggregate = _aggregate_train_metrics(metrics, elapsed, tr.batch_size, self.trainer)
+        aggregate = _aggregate_train_metrics(
+            metrics, elapsed, tr.batch_size, self.trainer, new_positions=new_positions
+        )
+        aggregate["ampSkippedSteps"] = int(self.trainer.amp_skipped_steps) - skipped_before
+        aggregate["ampSkippedStepsTotal"] = int(self.trainer.amp_skipped_steps)
+        if int(aggregate["steps"]) == 0:
+            # Zero successful steps (deadline reached before the first step,
+            # no new positions, or every attempt overflowed): do not save or
+            # register a "latest" checkpoint -- the previous checkpoint and
+            # server model remain authoritative for this generation.
+            aggregate["checkpoint"] = None
+            aggregate["checkpointRegistered"] = False
+            self.logger.warning(
+                "generation %d train: zero successful steps (requested %d, new positions %d); "
+                "keeping previous checkpoint %s",
+                generation,
+                steps,
+                new_positions,
+                self.latest_checkpoint_remote,
+            )
+            return aggregate
 
         local = self.work_dir / "checkpoints" / f"gen_{generation:06d}_step_{self.trainer.global_step:06d}.pt"
         self.trainer.save_checkpoint(
@@ -629,63 +815,83 @@ class SessionRunner:
         self.latest_checkpoint_global_step = int(self.trainer.global_step)
         self.server.register_checkpoint(MODEL_LATEST, str(local))
         aggregate["checkpoint"] = remote
+        aggregate["checkpointRegistered"] = True
         aggregate["policyLoss"] = aggregate.get("policy_loss")
         aggregate["valueLoss"] = aggregate.get("value_loss")
         aggregate["totalLoss"] = aggregate.get("total_loss")
         self.logger.info(
-            "generation %d train: %d steps (%d samples) in %.2fs; loss total=%.4f policy=%.4f "
-            "value=%.4f value_acc=%.3f lr=%.5f",
+            "generation %d train: %d steps (%d samples, %d new positions) in %.2fs; "
+            "loss total=%.4f policy=%.4f value=%.4f value_acc=%.3f top1=%.3f conf=%.3f lr=%.5f",
             generation,
             aggregate["steps"],
             aggregate["samples"],
+            aggregate["newPositions"],
             elapsed,
             aggregate.get("total_loss", float("nan")),
             aggregate.get("policy_loss", float("nan")),
             aggregate.get("value_loss", float("nan")),
             aggregate.get("value_accuracy", float("nan")),
+            aggregate.get("policy_top1_accuracy", float("nan")),
+            aggregate.get("policy_confidence", float("nan")),
             aggregate.get("lr", 0.0),
         )
         return aggregate
 
     # ------------------------------------------------------------------- eval
+    def _record_eval_status(self, generation: int, status: str) -> None:
+        self._eval_status[generation] = status
+        self._last_eval_status = status
+
     def _run_eval(self, generation: int) -> list[dict[str, Any]]:
         ev = self.config.eval
         if not ev.enabled:
             return []
-        self._last_eval_generation = generation
+        # NOTE: _last_eval_generation is deliberately NOT set here. It is
+        # set only after every requested block completes, so a skipped
+        # (time budget) or failed (match error) eval is retried by
+        # _finalize() instead of being marked done. Track the attempt
+        # outcome in _eval_status either way.
         if self.server is None or self.trainer is None:
+            self._record_eval_status(generation, "failed")
             return []
         results: list[dict[str, Any]] = []
+        completed_blocks = 0
+        requested_blocks = 0
 
-        def execute(kind: str, opponent: MatchSide, seed: int) -> tuple[dict[str, Any], str] | None:
+        def execute(
+            kind: str, opponent: MatchSide, seed: int, visits: int
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            """Run one eval block; on no result returns the failure status."""
             remaining = self._soft_deadline - time.monotonic()
-            if remaining <= 5.0:
+            if remaining <= MIN_PHASE_SECONDS:
                 self.logger.warning(
                     "skipping eval vs %s at generation %d: %.1fs left before the finalize reserve",
                     kind,
                     generation,
                     max(0.0, remaining),
                 )
-                return None
+                return None, "skipped"
             local_path = self.work_dir / "eval" / f"{self.run_id}_gen{generation:06d}_vs_{kind}.json"
             settings = MatchSettings(
                 games=ev.games_vs_random if kind == "random" else ev.games_vs_champion,
-                visits=ev.visits,
+                visits=int(visits),
                 batch_size=ev.batch_size,
                 c_puct=ev.c_puct,
+                fpu_reduction=ev.fpu_reduction,
+                fpu_value=ev.fpu_value,
                 max_plies=ev.max_plies,
                 opening_plies=ev.opening_plies,
                 seed=seed,
                 swap_colors=True,
                 details_out=local_path.with_suffix(".jsonl"),
-                timeout_seconds=min(ev.timeout_seconds, max(5.0, remaining)),
+                timeout_seconds=min(ev.timeout_seconds, max(MIN_PHASE_SECONDS, remaining)),
             )
             candidate = MatchSide(
                 kind="neural",
                 host="127.0.0.1",
                 port=self.server.port,
                 model_id=MODEL_LATEST,
-                visits=ev.visits,
+                visits=int(visits),
                 timeout_ms=60000,
             )
             try:
@@ -694,28 +900,37 @@ class SessionRunner:
                 # Evaluation never gates training data or publishing; a timed-out
                 # or failed match is logged and skipped so the session can finish.
                 self.logger.warning("eval vs %s failed at generation %d: %s", kind, generation, error)
-                return None
+                return None, "failed"
             write_json_atomic(local_path, result)
             remote_path = f"{EVAL_PREFIX}/{local_path.name}"
             self._pending_uploads.append((local_path, remote_path))
             compact = {key: value for key, value in result.items() if key != "details"}
+            pair_scores = paired_candidate_scores(result.get("details"))
+            if pair_scores is not None:
+                compact["pairedCandidateScores"] = pair_scores
             compact["reportPath"] = remote_path
             compact["opponentLabel"] = kind
             compact["candidateModel"] = "latest"
-            return compact, remote_path
+            return compact, None
 
+        screening_visits = int(ev.screening_visits) if int(ev.screening_visits) > 0 else int(ev.visits)
         if ev.games_vs_random > 0:
+            requested_blocks += 1
             opponent = MatchSide(kind="random", visits=None)
-            outcome = execute("random", opponent, ev.seed + generation * 2)
-            if outcome is None:
+            compact, failure = execute("random", opponent, ev.seed + generation * 2, screening_visits)
+            if failure is not None:
+                self._record_eval_status(generation, "partial" if completed_blocks else failure)
                 return results
-            compact, _ = outcome
             compact["generation"] = generation
+            compact["screening"] = True
+            compact["visitsUsed"] = screening_visits
+            completed_blocks += 1
             results.append(compact)
             self.eval_history.append(compact)
             self.logger.info(
-                "generation %d eval vs random: score %.3f (%dW/%dD/%dL) CI [%.3f, %.3f]",
+                "generation %d eval vs random (screening, %d visits): score %.3f (%dW/%dD/%dL) CI [%.3f, %.3f]",
                 generation,
+                screening_visits,
                 compact["score"],
                 compact["wins"],
                 compact["draws"],
@@ -725,28 +940,43 @@ class SessionRunner:
             )
 
         champion_path = self.champion["path"] if self.champion else None
-        if ev.games_vs_champion > 0 and champion_path and champion_path != self.latest_checkpoint_remote:
+        champion_requested = bool(
+            ev.games_vs_champion > 0 and champion_path and champion_path != self.latest_checkpoint_remote
+        )
+        if champion_requested:
+            requested_blocks += 1
             opponent = MatchSide(
                 kind="neural",
                 host="127.0.0.1",
                 port=self.server.port,
                 model_id=MODEL_CHAMPION,
-                visits=ev.visits,
+                visits=int(ev.visits),
                 timeout_ms=60000,
             )
-            outcome = execute("champion", opponent, ev.seed + generation * 2 + 1)
-            if outcome is None:
+            compact, failure = execute("champion", opponent, ev.seed + generation * 2 + 1, int(ev.visits))
+            if failure is not None:
+                self._record_eval_status(generation, "partial" if completed_blocks else failure)
                 return results
-            compact, _ = outcome
             compact["generation"] = generation
+            compact["screening"] = False
+            compact["visitsUsed"] = int(ev.visits)
             champion_generation = self.champion.get("generation")
             compact["opponentChampionGeneration"] = champion_generation
-            promoted = (
-                int(compact["games"]) >= int(ev.promote_min_games)
-                and int(compact["games"]) > 0
-                and float(compact["score"]) >= float(ev.promote_score)
+            decision = promotion_decision(
+                int(compact["wins"]),
+                int(compact["draws"]),
+                int(compact["losses"]),
+                method=ev.promote_method,
+                promote_score=float(ev.promote_score),
+                promote_min_games=int(ev.promote_min_games),
+                promote_alpha=float(ev.promote_alpha),
+                promote_beta=float(ev.promote_beta),
+                paired_scores=compact.get("pairedCandidateScores"),
             )
-            compact["promoted"] = bool(promoted)
+            compact["promotion"] = decision
+            promoted = bool(decision["promoted"])
+            compact["promoted"] = promoted
+            completed_blocks += 1
             if promoted:
                 current_model = self.server.get_model(MODEL_LATEST)
                 assert current_model is not None
@@ -762,7 +992,8 @@ class SessionRunner:
             results.append(compact)
             self.eval_history.append(compact)
             self.logger.info(
-                "generation %d eval vs champion(gen %s): score %.3f (%dW/%dD/%dL) CI [%.3f, %.3f] promoted=%s",
+                "generation %d eval vs champion(gen %s): score %.3f (%dW/%dD/%dL) CI [%.3f, %.3f] "
+                "promotion=%s decision=%s promoted=%s",
                 generation,
                 champion_generation,
                 compact["score"],
@@ -771,8 +1002,16 @@ class SessionRunner:
                 compact["losses"],
                 compact["score_ci95"][0],
                 compact["score_ci95"][1],
+                ev.promote_method,
+                decision["decision"],
                 promoted,
             )
+        if completed_blocks >= requested_blocks:
+            # Only a fully completed eval counts for finalization; skipped
+            # or failed attempts above return early without setting this,
+            # so _finalize() retries them (subject to the time guard).
+            self._last_eval_generation = generation
+            self._record_eval_status(generation, "completed")
         return results
 
     # ------------------------------------------------------------------ publish
@@ -883,7 +1122,11 @@ class SessionRunner:
             "generation": self.latest_checkpoint_generation,
             "global_step": self.latest_checkpoint_global_step,
         }
-        if champion.get("path") != self.latest_checkpoint_remote and not champion.get("restored"):
+        # If the champion differs from the latest checkpoint it must exist
+        # remotely too. Do not trust the ``restored`` flag here: a fresh
+        # session's initial champion was never uploaded when the init publish
+        # was deferred (publish_only_at_end=True).
+        if champion.get("path") != self.latest_checkpoint_remote:
             local_champion = champion.get("local")
             if local_champion and Path(local_champion).is_file():
                 champ_key = (str(local_champion), str(champion["path"]))
@@ -902,6 +1145,7 @@ class SessionRunner:
         last_generation = self.generation_history[-1] if self.generation_history else None
         manifest = {
             "format": STATE_FORMAT,
+            "code_version": CODE_VERSION,
             "generation": int(self.generation),
             "global_step": int(self.trainer.global_step),
             "session": int(self.session_number),
@@ -1013,7 +1257,7 @@ class SessionRunner:
         # Self-play uses the current (pre-training) model before it is swapped.
         record["selfplay"] = self._run_selfplay(generation)
         self.generation = generation
-        record["train"] = self._run_training(generation)
+        record["train"] = self._run_training(generation, int(record["selfplay"]["positions"]))
         if self.config.eval.enabled and generation % int(self.config.eval.every_generations) == 0:
             record["eval"] = self._run_eval(generation)
         else:
@@ -1027,7 +1271,7 @@ class SessionRunner:
     def _session_loop(self) -> None:
         done = 0
         while done < int(self.config.max_generations):
-            if time.monotonic() >= self._soft_deadline:
+            if self._remaining_soft_seconds() <= MIN_PHASE_SECONDS:
                 self.stop_reason = "time_budget"
                 self.logger.info("time budget reached; stopping before generation %d", self.generation + 1)
                 break
@@ -1075,9 +1319,15 @@ class SessionRunner:
 
         report: dict[str, Any] = {
             "format": REPORT_FORMAT,
+            "codeVersion": CODE_VERSION,
             "runId": self.run_id,
             "configName": self.config.name,
             "configHash": self.config_hash,
+            "ampSkippedSteps": int(self.trainer.amp_skipped_steps),
+            "lastEvalGeneration": self._last_eval_generation,
+            "lastEvalStatus": self._last_eval_status,
+            "evalStatusByGeneration": {str(k): v for k, v in sorted(self._eval_status.items())},
+            "replay": self.replay.stats(),
             "session": self.session_number,
             "startedAt": self.started_at,
             "finishedAt": utc_now_iso(),
@@ -1112,17 +1362,49 @@ class SessionRunner:
                 },
                 "training": {
                     "steps": total_train_steps,
+                    "successfulSteps": total_train_steps,
+                    "ampSkippedSteps": sum(int(item.get("ampSkippedSteps", 0)) for item in train_entries),
                     "samples": total_train_samples,
+                    "newPositions": total_selfplay_positions,
+                    "presentationsPerNewPosition": round(
+                        total_train_samples / total_selfplay_positions, 4
+                    )
+                    if total_selfplay_positions > 0
+                    else 0.0,
                     "seconds": round(total_train_seconds, 3),
                     "samplesPerSecond": round(total_train_samples / total_train_seconds, 2)
                     if total_train_seconds > 0
                     else 0.0,
                 },
                 "loss": {
-                    "first": {key: train_non_empty[0].get(key) for key in ("total_loss", "policy_loss", "value_loss", "value_accuracy")}
+                    "first": {
+                        key: train_non_empty[0].get(key)
+                        for key in (
+                            "total_loss",
+                            "policy_loss",
+                            "value_loss",
+                            "value_accuracy",
+                            "policy_top1_accuracy",
+                            "policy_confidence",
+                            "policy_entropy",
+                            "adjudicated_fraction",
+                        )
+                    }
                     if train_non_empty
                     else None,
-                    "last": {key: train_non_empty[-1].get(key) for key in ("total_loss", "policy_loss", "value_loss", "value_accuracy")}
+                    "last": {
+                        key: train_non_empty[-1].get(key)
+                        for key in (
+                            "total_loss",
+                            "policy_loss",
+                            "value_loss",
+                            "value_accuracy",
+                            "policy_top1_accuracy",
+                            "policy_confidence",
+                            "policy_entropy",
+                            "adjudicated_fraction",
+                        )
+                    }
                     if train_non_empty
                     else None,
                 },

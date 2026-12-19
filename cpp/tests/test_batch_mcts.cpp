@@ -176,14 +176,18 @@ TEST(batched_mcts_forced_move_dedupes_with_virtual_loss_and_flips_perspective) {
     REQUIRE(evaluator.batchSizes.size() == 1);  // root expansion
     evaluator.resetCounters();
 
-    // All eight collected leaves hit the same unexpanded child; it is evaluated once.
+    // All eight collected leaves hit the same unexpanded child; it is evaluated
+    // once and backed up once (duplicate leaves in one pass are deduped, so
+    // their virtual loss is removed without a second backup of the same
+    // evaluation). searchBatched() loops until the requested visit count is
+    // actually reached.
     mcts.simulateBatch(8);
-    CHECK_EQ(mcts.rootVisits(), 8);
+    CHECK_EQ(mcts.rootVisits(), 1);
     REQUIRE(evaluator.batchSizes.size() == 1);
     CHECK_EQ(evaluator.batchSizes[0], static_cast<std::size_t>(1));
     auto stats = mcts.rootStats();
     REQUIRE(stats.size() == 1);
-    CHECK_EQ(stats[0].visits, 8);
+    CHECK_EQ(stats[0].visits, 1);
     CHECK_NEAR(stats[0].prior, 1.0, 1e-6);
     CHECK_NEAR(stats[0].q, -0.25, 1e-9);
     CHECK_NEAR(mcts.rootValue(), -0.25, 1e-9);
@@ -192,7 +196,7 @@ TEST(batched_mcts_forced_move_dedupes_with_virtual_loss_and_flips_perspective) {
     // Re-rooting at the forced child makes +0.25 the root value and exposes the
     // opponent's three king moves from the expansion already performed.
     REQUIRE(mcts.advanceRoot(onlyMove));
-    CHECK_EQ(mcts.rootVisits(), 8);
+    CHECK_EQ(mcts.rootVisits(), 1);
     CHECK_NEAR(mcts.rootValue(), 0.25, 1e-9);
     const auto reused = mcts.rootStats();
     CHECK_EQ(reused.size(), static_cast<std::size_t>(3));

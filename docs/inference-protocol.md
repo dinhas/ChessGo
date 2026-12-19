@@ -147,7 +147,10 @@ the `InferenceServer` API).
 - `model_id` in the request removes the need to restart clients when weights
   are updated, and enables candidate-vs-champion matches on one server.
 
-Phase 2 deliberately keeps one game per self-play worker and runs self-play,
-training and evaluation sequentially (see ADR-005). Multi-game batched
-self-play, larger visit campaigns and a UCI neural evaluator are Phase 3+
-work.
+Self-play workers may interleave several games (`--concurrent-games`): a
+C++ coalescing evaluator merges the per-game leaf batches into single
+protocol requests (<= 256 positions, the protocol max above), so the wire
+format is unchanged; the Python server further coalesces across workers.
+Training and evaluation still run sequentially per generation (see
+ADR-005/ADR-008). Larger visit campaigns, neural UCI evaluation and optional
+post-v1 RL work remain Phase 3+/post-v1 work.

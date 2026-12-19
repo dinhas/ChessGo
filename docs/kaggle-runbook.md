@@ -5,6 +5,14 @@ stateless session after it: restore state from Hugging Face, run generations of
 self-play → train → evaluate, publish a new manifest, verify it, and stop
 cleanly inside the Kaggle limits.
 
+> **Scope note (2026-12-19, ADR-009):** the v1 plan is now
+> supervised-learning-first (public data/engine labels, optional self-play RL
+> fine-tuning afterwards). This runbook remains the operational guide for the
+> existing self-play RL loop, optional RL fine-tuning, and the shared
+> Kaggle/HF state and time-budget mechanics. SL training uses the planned
+> `python/scripts/train_sl.py` with the same state/time-budget discipline; see
+> `PLAN.md` Phases 3–4.
+
 Target accelerator: **2× T4**, 4 CPU cores, ~30 GB RAM, 9 h hard session cap,
 20 h/week quota (40 T4-GPU-hours). The smoke config budgets ~2 h
 (`max_minutes: 110` plus finalization reserve).
@@ -119,22 +127,40 @@ only source of truth.
      use model 0 through the inference protocol and write shards + sidecars;
      each shard is verified record-by-record against its sidecar and added to
      the replay window;
-   - training: `train.train_steps_per_generation` SGD steps sampling uniformly
-     from the replay window; save the checkpoint and register it as model 0 for
-     the next generation;
+   - training: dynamic SGD steps `round(train.replay_ratio *
+     new_positions / (train.batch_size * train.gradient_accumulation_steps))` clamped to at least
+     `train.min_train_steps_per_generation` (`replay_ratio` defaults to `3.0`,
+     `min_train_steps_per_generation` to `1`). Each step samples a recency
+     mixture: ~`train.recent_fraction` (default `0.6`) of positions from the
+     newest `train.recent_generations` (default `4`) generations and the rest
+     uniformly from older replay, without replacement within a batch; save the
+     checkpoint and register it as model 0 for the next generation;
    - evaluation (when `eval.enabled` and `generation % eval.every_generations ==
-     0`): candidate (model 0) vs random and candidate vs champion (model 2),
-     colour-swapped paired games with shared random openings; a candidate
-     scoring `>= promote_score` over `>= promote_min_games` games is promoted
-     to champion. Eval never feeds training data. Failures/timeouts are logged
-     and skipped, and each match is bounded by `eval.timeout_seconds` and the
-     remaining time budget; eval JSONs are staged and uploaded with the next
-     batched manifest commit;
+     0`): candidate (model 0) vs random (screening block at
+     `eval.screening_visits` when set, never promotes) and candidate vs
+     champion (model 2) at the full `eval.visits` budget (aligned with
+     `selfplay.visits` in the shipped configs), colour-swapped paired games
+     with shared random openings. Promotion uses a statistically credible
+     gate (`eval.promote_method`: `sprt` Wald test H0 50% vs H1
+     `promote_score`, or `ci` requiring the 95% CI — paired when pair scores
+     are available — to clear 50%); the full decision (LLR/boundaries or CI)
+     is recorded in the eval entry's `promotion` field. Eval never feeds
+     training data. Failures/timeouts are logged and skipped *without*
+     marking the generation evaluated, so finalization retries the block;
+     each match is bounded by `eval.timeout_seconds` and the remaining time
+     budget; eval JSONs are staged and uploaded with the next batched
+     manifest commit;
    - periodic publish when `publish_only_at_end` is `false` and either
      `generation % publish_every_generations == 0` or `publish_every_minutes`
-     have elapsed since the last publish. `configs/kaggle_smoke.yaml` sets
-     `publish_only_at_end: true`, so zero uploads happen during training and
-     everything is committed once at session end.
+     have elapsed since the last publish. `configs/kaggle_smoke.yaml` keeps
+     periodic publishing **on** (`publish_only_at_end: false`) for crash
+     safety, with the final publish as an extra commit. Self-play worker
+     timeouts are capped to the time remaining before the soft deadline and
+     phases are skipped below a 5 s minimum-time guard, so self-play cannot
+     overrun the finalize reserve. Search uses a low intra-game
+     `batch_size` (4) with `selfplay.concurrent_games` interleaved games per
+     worker merged by a coalescing evaluator, plus configurable FPU
+     (`fpu_reduction`/`fpu_value`) in both self-play and matches.
 4. **Finalize.** Run a final evaluation if the last generation was not
    evaluated; publish a `final` manifest (checkpoint, champion if changed,
    replay `.tar.gz` bundle on HF, staged eval JSONs, updated run log, and
@@ -157,8 +183,13 @@ bundle, checkpoint, staged eval JSONs, updated run log, and `manifest.json` in
 rate limits). Restore downloads bundles/shards in parallel. `publish_manifest()`
 loads the remote manifest first and refuses to overwrite a newer generation or
 a generation published by another run (`StateConflictError`), so do not run two
-sessions against the same repo concurrently. For long 8–9 h runs where you want
-mid-session crash protection, pass `--set publish_only_at_end=false`.
+sessions against the same repo concurrently. Periodic publishing is on by
+default in `kaggle_smoke.yaml` so a crash/timeout loses at most the tail since
+the last periodic commit; pass `--set publish_only_at_end=true` only for
+deliberate single-commit test runs. Checkpoint resume strictly validates the
+model config and the optimizer-relevant train config (LR/momentum/weight
+decay/optimizer), reapplies them over the restored optimizer state, and every
+checkpoint/manifest/report records a `code_version`.
 
 ## 3. Reading the output
 
@@ -169,10 +200,21 @@ log lines report per generation:
 
 - `generation N self-play: G games, P positions in S s (pos/s, games/h),
   inference ... pos/s in B batches (mean ...)`
-- `generation N train: steps (samples) in time; loss total=... policy=...
-  value=... value_acc=... lr=...`
-- `generation N eval vs random/champion: score (W/D/L) CI [lo, hi] promoted=True/False`
-- `published manifest (periodic|final|init): generation=... global_step=... replay=...`
+- `generation N train: steps (samples, new positions) in time; loss
+  total=... policy=... value=... value_acc=... top1=... conf=... lr=...`
+  (policy loss, `top1` accuracy and `conf` are computed over the full legal
+  move set stored in the replay v2 records, not only the sparse top-32
+  target: `top1` compares the argmax legal action logit with the target
+  distribution; `conf` is the network's mean maximum policy probability over
+  the legal moves, so it rises as the policy sharpens but stays low early -
+  see below)
+- `generation N eval vs random/champion: score (W/D/L) CI [lo, hi]
+  promotion=sprt|ci decision=promote|reject|continue|insufficient_games promoted=True/False`
+  (per-generation self-play logs also report mean game length and the
+  adjudicated count; the report carries `outcomeMix`/`drawReasonMix`,
+  `gameLengthPlies`, replay generation range/adjudicated fraction,
+  `ampSkippedSteps`, and unweighted+weighted loss components)
+- `published manifest (periodic|final|init): generation=... global_step=... replay=... files=...`
 - `restore verification passed`
 
 The full report is written to `<work-dir>/report.json` and uploaded to
@@ -182,8 +224,8 @@ The full report is written to `<work-dir>/report.json` and uploaded to
 |---|---|
 | `throughput.selfplay` | games, positions, seconds, positions/s, games/h |
 | `throughput.inference` | positions, batches, inference seconds, positions/s, mean batch size, server cumulative stats |
-| `throughput.training` | steps, samples, seconds, samples/s |
-| `throughput.loss.first` / `.last` | mean total/policy/value loss and value accuracy of the first and last non-empty generation (use to confirm loss decreases) |
+| `throughput.training` | steps, samples, newPositions, presentationsPerNewPosition, seconds, samples/s |
+| `throughput.loss.first` / `.last` | mean total/policy/value loss, value accuracy, policy top-1 accuracy, policy confidence/entropy of the first and last non-empty generation (use to confirm loss decreases and policy confidence rises) |
 | `generations` | per-generation self-play/train/eval detail and timing |
 | `evalHistory` | score, 95% CI, logistic Elo diff, details path, promotion flags |
 | `publishHistory` | every publish reason, generation, global step, elapsed time |
@@ -203,7 +245,21 @@ The Phase 2 exit criteria to read off the first smoke run:
    the previous champion enough to be promoted (`evalHistory` entries with
    `promoted: true`, scores and CIs); record the first throughput numbers
    (inference positions/s, games/h, training samples/s, GPU utilization) and
-   use them to re-forecast Phase 3.
+   use them to re-forecast the optional RL stage.
+
+**Why policy confidence is low early:** generation 1 self-play uses an
+untrained network, so its policy softmax over ~20–40 legal moves is nearly
+uniform and max probability is naturally ~5% (highest ~11% across positions).
+The MCTS visit targets stored in replay shards are also flat at 64 visits, and
+the replay viewer shows those target percentages, not network confidence.
+Training starts at the bottom of the 300-step warmup and a single generation's
+dynamic step count (`replay_ratio * new_positions / (batch_size * gradient_accumulation_steps)`) can be modest
+early on, so expect `conf` (a few percent, growing with the policy's sharpness)
+and `policy_top1_accuracy` (near chance, ~1/legal moves) to move slowly at
+first. Policy metrics now cover all legal moves rather than only the top-32
+target support; value loss excludes adjudicated ply-cap draws by default
+(`train.adjudicated_value_weight: 0.0`). Judge learning by the trend across many generations of
+policy/value loss, `conf`/entropy, and eval scores — not by generation 1 alone.
 
 ## 4. Remote state layout (HF repo)
 
@@ -211,8 +267,11 @@ The Phase 2 exit criteria to read off the first smoke run:
 state/latest/manifest.json                    latest published manifest (commit point)
 state/checkpoints/gen_000000_init.pt          initial checkpoint (fresh state)
 state/checkpoints/gen_<G>_step_<S>.pt         latest checkpoint after generation G
-state/replay/shard_<G>_<w>_<g>.cgr (+ .json)  replay shards in the current window
-state/eval/<run>_gen<G>_vs_<kind>.json(.jsonl) eval summaries and per-game details
+state/replay/bundles/<run>_gen<G>_step<S>_<n>.tar.gz
+                                              new replay shards + sidecars per publish (HF backend)
+state/replay/shard_<G>_<w>_<g>.cgr (+ .json)  replay shards in the current window (local store, or
+                                              extracted from bundles on restore)
+state/eval/<run>_gen<G>_vs_<kind>.json(.jsonl) eval summaries and per-game details (staged until publish)
 state/runs/<run_id>.jsonl                     append-only per-generation metrics
 state/runs/<run_id>_report.json               final session report
 ```
@@ -260,4 +319,5 @@ baselines only and must never be used to generate training data.
 - Watch the first `restored state: ... session=N generation=G global_step=S
   replay_positions=... shards=...` log line to confirm continuity.
 - After the session, download `report.json` (or read it from the HF repo) and
-  record throughput and evaluation numbers before deciding on Phase 3 scale-up.
+  record throughput and evaluation numbers before deciding on optional RL
+  fine-tuning or further scale-up.

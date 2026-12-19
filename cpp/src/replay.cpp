@@ -6,6 +6,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
 
 namespace chessgo {
 
@@ -48,6 +49,58 @@ std::uint64_t readLe64(const std::uint8_t* in) {
     return value;
 }
 
+bool isCanonicalPolicyIndex(std::uint16_t index) {
+    return index != kInvalidPolicyIndex && index <= kMaxPolicyIndex;
+}
+
+void validateRecord(const ReplayRecord& record) {
+    if (record.reserved != 0) {
+        throw std::runtime_error("non-zero reserved field in replay record");
+    }
+    if (record.legalMoveCount > static_cast<std::uint16_t>(kReplayMaxLegalMoves)) {
+        throw std::runtime_error("legalMoveCount exceeds replay record capacity");
+    }
+
+    std::vector<std::uint16_t> activeLegal;
+    activeLegal.reserve(record.legalMoveCount);
+    for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
+        const std::uint16_t index = record.legalMoveIndex[static_cast<std::size_t>(i)];
+        if (i < static_cast<int>(record.legalMoveCount)) {
+            if (!isCanonicalPolicyIndex(index)) {
+                throw std::runtime_error("active legal move index is not canonical");
+            }
+            activeLegal.push_back(index);
+        } else if (index != kInvalidPolicyIndex) {
+            throw std::runtime_error("unused legal move slot is not padded with 0xFFFF");
+        }
+    }
+    std::sort(activeLegal.begin(), activeLegal.end());
+    if (std::adjacent_find(activeLegal.begin(), activeLegal.end()) != activeLegal.end()) {
+        throw std::runtime_error("duplicate legal move index in replay record");
+    }
+
+    std::vector<std::uint16_t> targetIndices;
+    targetIndices.reserve(kReplayTopK);
+    for (int i = 0; i < kReplayTopK; ++i) {
+        const std::uint16_t index = record.policyIndex[static_cast<std::size_t>(i)];
+        const std::uint16_t probability = record.policyProbability[static_cast<std::size_t>(i)];
+        if (index == kInvalidPolicyIndex) {
+            if (probability != 0) {
+                throw std::runtime_error("unused policy target slot must have zero probability");
+            }
+            continue;
+        }
+        if (!isCanonicalPolicyIndex(index)) {
+            throw std::runtime_error("policy target index is not canonical");
+        }
+        targetIndices.push_back(index);
+    }
+    std::sort(targetIndices.begin(), targetIndices.end());
+    if (std::adjacent_find(targetIndices.begin(), targetIndices.end()) != targetIndices.end()) {
+        throw std::runtime_error("duplicate policy target index in replay record");
+    }
+}
+
 std::array<std::uint8_t, kReplayRecordSize> serializeRecord(const ReplayRecord& record) {
     std::array<std::uint8_t, kReplayRecordSize> buffer{};
     std::copy(record.planes.begin(), record.planes.end(), buffer.begin());
@@ -60,7 +113,12 @@ std::array<std::uint8_t, kReplayRecordSize> serializeRecord(const ReplayRecord& 
     buffer[579] = record.flags;
     writeLe32(buffer.data() + 580, record.gameId);
     writeLe32(buffer.data() + 584, record.generation);
-    writeLe32(buffer.data() + 588, replayCrc32(buffer.data(), 588));
+    writeLe16(buffer.data() + 588, record.legalMoveCount);
+    writeLe16(buffer.data() + 590, record.reserved);
+    for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
+        writeLe16(buffer.data() + 592 + i * 2, record.legalMoveIndex[static_cast<std::size_t>(i)]);
+    }
+    writeLe32(buffer.data() + kReplayRecordCrcOffset, replayCrc32(buffer.data(), kReplayRecordCrcOffset));
     return buffer;
 }
 
@@ -76,7 +134,12 @@ ReplayRecord deserializeRecord(const std::uint8_t* buffer) {
     record.flags = buffer[579];
     record.gameId = readLe32(buffer + 580);
     record.generation = readLe32(buffer + 584);
-    record.crc32 = readLe32(buffer + 588);
+    record.legalMoveCount = readLe16(buffer + 588);
+    record.reserved = readLe16(buffer + 590);
+    for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
+        record.legalMoveIndex[static_cast<std::size_t>(i)] = readLe16(buffer + 592 + i * 2);
+    }
+    record.crc32 = readLe32(buffer + kReplayRecordCrcOffset);
     return record;
 }
 
@@ -106,8 +169,13 @@ ReplayShardInfo writeReplayShard(const std::string& path, const std::vector<Repl
                                  const ReplayShardInfo& info) {
     std::vector<std::uint8_t> recordBytes;
     recordBytes.reserve(records.size() * kReplayRecordSize);
-    for (const ReplayRecord& record : records) {
-        const auto serialized = serializeRecord(record);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        try {
+            validateRecord(records[i]);
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("invalid replay record " + std::to_string(i) + ": " + error.what());
+        }
+        const auto serialized = serializeRecord(records[i]);
         recordBytes.insert(recordBytes.end(), serialized.begin(), serialized.end());
     }
 
@@ -186,6 +254,15 @@ std::vector<ReplayRecord> readReplayShard(const std::string& path, ReplayShardIn
         throw std::runtime_error("unexpected replay shard layout: " + path);
     }
 
+    if (readLe16(header.data() + 10) != 0) {
+        throw std::runtime_error("non-zero reserved replay header field: " + path);
+    }
+    for (std::size_t i = 40; i < kReplayHeaderSize; ++i) {
+        if (header[i] != 0) {
+            throw std::runtime_error("non-zero reserved replay header bytes: " + path);
+        }
+    }
+
     ReplayShardInfo metadata;
     metadata.recordCount = readLe32(header.data() + 12);
     metadata.generation = readLe32(header.data() + 16);
@@ -202,6 +279,10 @@ std::vector<ReplayRecord> readReplayShard(const std::string& path, ReplayShardIn
             throw std::runtime_error("truncated replay shard records: " + path);
         }
     }
+    char trailing = 0;
+    if (in.read(&trailing, 1)) {
+        throw std::runtime_error("unexpected trailing bytes in replay shard: " + path);
+    }
     if (replayCrc32(recordBytes.data(), recordBytes.size()) != metadata.crc32) {
         throw std::runtime_error("replay shard checksum mismatch: " + path);
     }
@@ -210,12 +291,19 @@ std::vector<ReplayRecord> readReplayShard(const std::string& path, ReplayShardIn
     records.reserve(metadata.recordCount);
     for (std::uint32_t i = 0; i < metadata.recordCount; ++i) {
         const std::uint8_t* buffer = recordBytes.data() + static_cast<std::size_t>(i) * kReplayRecordSize;
-        const std::uint32_t expected = readLe32(buffer + 588);
-        if (replayCrc32(buffer, 588) != expected) {
+        const std::uint32_t expected = readLe32(buffer + kReplayRecordCrcOffset);
+        if (replayCrc32(buffer, kReplayRecordCrcOffset) != expected) {
             throw std::runtime_error("replay record checksum mismatch in " + path + " at index " +
                                      std::to_string(i));
         }
-        records.push_back(deserializeRecord(buffer));
+        ReplayRecord record = deserializeRecord(buffer);
+        try {
+            validateRecord(record);
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("invalid replay record in " + path + " at index " + std::to_string(i) +
+                                     ": " + error.what());
+        }
+        records.push_back(std::move(record));
     }
 
     if (info != nullptr) {

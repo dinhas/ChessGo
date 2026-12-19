@@ -30,6 +30,8 @@ Move chooseMctsMove(const MatchSideConfig& side, const Game& game, const Positio
     }
     MctsConfig mctsConfig;
     mctsConfig.cPuct = side.cPuct;
+    mctsConfig.fpuReduction = side.fpuReduction;
+    mctsConfig.fpuValue = side.fpuValue;
     MCTS mcts(*side.evaluator, mctsConfig);
     mcts.seed(seed);
     mcts.reset(game.board(), history);

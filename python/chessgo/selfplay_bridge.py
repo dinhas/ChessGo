@@ -23,12 +23,15 @@ class SelfPlayWorkerSpec:
     seed: int = 1
     games: int = 1
     visits: int = 64
-    batch_size: int = 8
+    batch_size: int = 4
     temperature_plies: int = 12
     temperature: float = 1.0
     c_puct: float = 1.5
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
+    fpu_reduction: float = 0.15
+    fpu_value: float = 0.0
+    concurrent_games: int = 1
     max_plies: int = 512
     timeout_seconds: float | None = 900.0
 
@@ -40,6 +43,8 @@ def build_selfplay_command(spec: SelfPlayWorkerSpec) -> list[str]:
         "neural",
         "--games",
         str(int(spec.games)),
+        "--concurrent-games",
+        str(int(spec.concurrent_games)),
         "--visits",
         str(int(spec.visits)),
         "--batch",
@@ -54,6 +59,10 @@ def build_selfplay_command(spec: SelfPlayWorkerSpec) -> list[str]:
         repr(float(spec.dirichlet_alpha)),
         "--dirichlet-epsilon",
         repr(float(spec.dirichlet_epsilon)),
+        "--fpu-reduction",
+        repr(float(spec.fpu_reduction)),
+        "--fpu-value",
+        repr(float(spec.fpu_value)),
         "--max-plies",
         str(int(spec.max_plies)),
         "--seed",
@@ -166,6 +175,9 @@ def make_worker_specs(
     max_plies: int,
     timeout_seconds: float | None,
     session_salt: int = 0,
+    fpu_reduction: float = 0.15,
+    fpu_value: float = 0.0,
+    concurrent_games: int = 1,
 ) -> list[SelfPlayWorkerSpec]:
     """Build deterministic per-worker seeds (64-bit mixing)."""
     mask = 0xFFFFFFFFFFFFFFFF
@@ -201,6 +213,9 @@ def make_worker_specs(
                 c_puct=c_puct,
                 dirichlet_alpha=dirichlet_alpha,
                 dirichlet_epsilon=dirichlet_epsilon,
+                fpu_reduction=fpu_reduction,
+                fpu_value=fpu_value,
+                concurrent_games=concurrent_games,
                 max_plies=max_plies,
                 timeout_seconds=timeout_seconds,
             )

@@ -226,6 +226,14 @@ def test_session_lifecycle_restore_promote_and_resume(tmp_path, monkeypatch) -> 
     assert store.exists(manifest["checkpoint"]["path"])
     assert store.exists(manifest["champion"]["path"])
     assert store.exists("state/runs/" + report["runId"] + "_report.json")
+    run_log_remote = state_dir / "state" / "runs" / f"{report['runId']}.jsonl"
+    assert run_log_remote.is_file()
+    log_gens = [
+        json.loads(line)["generation"]
+        for line in run_log_remote.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert log_gens == [1, 2]
 
     # Second session resumes from the published manifest and continues at generation 3.
     config2 = config_from_dict(_make_config(state_dir, max_generations=1))
@@ -281,3 +289,94 @@ def test_session_lifecycle_restore_promote_and_resume(tmp_path, monkeypatch) -> 
     assert len(list((tmp_path / "work2" / "selfplay").rglob("*.cgr"))) == 2
     assert len(list((tmp_path / "work2" / "replay").glob("*.cgr"))) == 4
     assert report2_path.is_file()
+
+
+def test_publish_only_at_end_and_replay_bundle_resume(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(orchestrator, "run_selfplay_workers", _fake_selfplay_workers)
+    monkeypatch.setattr(orchestrator, "run_match", _fake_run_match)
+
+    class _BundledCountingStore(LocalStateStore):
+        bundle_replay = True
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.upload_calls: list[str] = []
+            self.upload_many_calls: list[list[str]] = []
+            self._in_batch = False
+
+        def upload(self, local_path, remote_path: str) -> None:
+            if not self._in_batch:
+                self.upload_calls.append(remote_path)
+            super().upload(local_path, remote_path)
+
+        def upload_many(self, items, *, commit_message=None) -> None:
+            self.upload_many_calls.append([remote for _, remote in items])
+            self._in_batch = True
+            try:
+                super().upload_many(items, commit_message=commit_message)
+            finally:
+                self._in_batch = False
+
+    state_dir = tmp_path / "bundled_state"
+    store = _BundledCountingStore(state_dir)
+
+    cfg1 = _make_config(state_dir, max_generations=2)
+    cfg1["publish_only_at_end"] = True
+    runner1 = SessionRunner(
+        config_from_dict(cfg1),
+        Binaries(selfplay="fake-selfplay", match="fake-match"),
+        store,
+        tmp_path / "work1",
+        report_path=tmp_path / "report1.json",
+        gpu_sample_interval_seconds=60.0,
+    )
+    report1 = runner1.run()
+    assert report1["verifiedRestore"] is True
+    assert [entry["reason"] for entry in report1["publishHistory"]] == ["final"]
+    # Exactly one batched state commit + one single-file upload for report.json.
+    assert len(store.upload_many_calls) == 1
+    assert store.upload_calls == [f"state/runs/{report1['runId']}_report.json"]
+    committed = store.upload_many_calls[0]
+    assert committed[-1] == "state/latest/manifest.json"
+    bundle_paths = [p for p in committed if p.startswith("state/replay/bundles/")]
+    assert len(bundle_paths) == 1
+    assert not list((state_dir / "state" / "replay").glob("*.cgr"))
+    manifest1 = store.load_manifest()
+    assert manifest1 is not None
+    assert len(manifest1["replay_shards"]) == 4
+    assert all(entry["bundle"] == bundle_paths[0] for entry in manifest1["replay_shards"])
+    run_log1 = state_dir / "state" / "runs" / f"{report1['runId']}.jsonl"
+    assert [
+        json.loads(line)["generation"]
+        for line in run_log1.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ] == [1, 2]
+
+    # Session 2 restores from session 1's single bundle, runs gen 3, and commits 1 new bundle.
+    store.upload_calls.clear()
+    store.upload_many_calls.clear()
+    cfg2 = _make_config(state_dir, max_generations=1)
+    cfg2["publish_only_at_end"] = True
+    runner2 = SessionRunner(
+        config_from_dict(cfg2),
+        Binaries(selfplay="fake-selfplay", match="fake-match"),
+        store,
+        tmp_path / "work2",
+        report_path=tmp_path / "report2.json",
+        gpu_sample_interval_seconds=60.0,
+    )
+    report2 = runner2.run()
+    assert report2["verifiedRestore"] is True
+    assert report2["session"] == 2 and report2["generation"] == 3
+    assert report2["replayShards"] == 6
+    assert [entry["reason"] for entry in report2["publishHistory"]] == ["final"]
+    assert len(store.upload_many_calls) == 1
+    assert store.upload_calls == [f"state/runs/{report2['runId']}_report.json"]
+    bundle_paths2 = [p for p in store.upload_many_calls[0] if p.startswith("state/replay/bundles/")]
+    assert len(bundle_paths2) == 1
+    assert bundle_paths2[0] != bundle_paths[0]
+    manifest2 = store.load_manifest()
+    assert manifest2 is not None
+    assert len(manifest2["replay_shards"]) == 6
+    assert {entry["bundle"] for entry in manifest2["replay_shards"]} == {bundle_paths[0], bundle_paths2[0]}
+    assert len(list((tmp_path / "work2" / "replay").glob("*.cgr"))) == 4

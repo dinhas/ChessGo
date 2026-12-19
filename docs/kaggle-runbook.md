@@ -128,30 +128,37 @@ only source of truth.
      scoring `>= promote_score` over `>= promote_min_games` games is promoted
      to champion. Eval never feeds training data. Failures/timeouts are logged
      and skipped, and each match is bounded by `eval.timeout_seconds` and the
-     remaining time budget;
-   - periodic publish when `generation % publish_every_generations == 0` or
-     `publish_every_minutes` have elapsed since the last publish.
+     remaining time budget; eval JSONs are staged and uploaded with the next
+     batched manifest commit;
+   - periodic publish when `publish_only_at_end` is `false` and either
+     `generation % publish_every_generations == 0` or `publish_every_minutes`
+     have elapsed since the last publish. `configs/kaggle_smoke.yaml` sets
+     `publish_only_at_end: true`, so zero uploads happen during training and
+     everything is committed once at session end.
 4. **Finalize.** Run a final evaluation if the last generation was not
-   evaluated; publish a `final` manifest if the session advanced or produced
-   final eval data; verify the published manifest (generation, checkpoint
-   generation, checkpoint downloads and runs with finite outputs, champion and
-   latest replay shard exist remotely); upload the JSON report; stop the
-   server.
+   evaluated; publish a `final` manifest (checkpoint, champion if changed,
+   replay `.tar.gz` bundle on HF, staged eval JSONs, updated run log, and
+   `manifest.json` in a single atomic `create_commit`); verify the published
+   manifest (generation, checkpoint generation, checkpoint downloads and runs
+   with finite outputs, champion and latest replay shard/bundle exist
+   remotely); upload the JSON report; stop the server.
 
 **Time guards:** work stops being launched at
-`max_minutes * 60 - finalize_reserve_seconds` (110 min − 120 s in
+`max_minutes * 60 - finalize_reserve_seconds` (110 min − 300 s in
 `kaggle_smoke.yaml`), well inside the 9 h session cap. Training checks the
 deadline between steps; evaluation skips matches with ≤5 s remaining. Stop
 reasons in the report are `max_generations` or `time_budget`.
 
 **Publishing / conflicts:** `state/latest/manifest.json` is the single commit
-point. Data files (checkpoints, new shards, metrics log) are uploaded before
-the manifest. `publish_manifest()` loads the remote manifest first and refuses
-to overwrite a newer generation or a generation published by another run
-(`StateConflictError`), so do not run two sessions against the same repo
-concurrently. If a session dies between publishes, the last manifest remains
-authoritative and the next session resumes from it; unpublished local files are
-simply ignored.
+point. `HFStateStore` packs new replay shards and sidecars into a single
+`gzip`-level-1 `.tar.gz` bundle (`state/replay/bundles/...`) and uploads the
+bundle, checkpoint, staged eval JSONs, updated run log, and `manifest.json` in
+**one** `HfApi.create_commit()` call (eliminating per-file commit latency and
+rate limits). Restore downloads bundles/shards in parallel. `publish_manifest()`
+loads the remote manifest first and refuses to overwrite a newer generation or
+a generation published by another run (`StateConflictError`), so do not run two
+sessions against the same repo concurrently. For long 8–9 h runs where you want
+mid-session crash protection, pass `--set publish_only_at_end=false`.
 
 ## 3. Reading the output
 

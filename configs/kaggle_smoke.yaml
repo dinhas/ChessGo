@@ -8,9 +8,12 @@ name: kaggle_smoke
 seed: 20261219
 max_generations: 1000
 max_minutes: 110.0
-finalize_reserve_seconds: 120.0
+finalize_reserve_seconds: 300.0
 publish_every_generations: 2
 publish_every_minutes: 15.0
+# Defer all HF uploads until session finalize (single batched commit + replay .tar.gz bundle).
+# Override with --set publish_only_at_end=false for periodic mid-session safety checkpoints.
+publish_only_at_end: true
 trainer_device: cuda:0
 inference_device: cuda:1
 inference_amp: true

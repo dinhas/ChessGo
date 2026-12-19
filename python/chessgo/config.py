@@ -66,6 +66,7 @@ class SessionConfig:
     finalize_reserve_seconds: float = 20.0
     publish_every_generations: int = 1
     publish_every_minutes: float = 15.0
+    publish_only_at_end: bool = False
     trainer_device: str = "auto"
     inference_device: str = "auto"
     inference_amp: bool = True

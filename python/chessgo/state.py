@@ -21,9 +21,10 @@ import json
 import os
 import shutil
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 MANIFEST_PATH = "state/latest/manifest.json"
 CHECKPOINT_PREFIX = "state/checkpoints"
@@ -59,6 +60,10 @@ def write_json_atomic(path: str | os.PathLike[str], data: Any) -> Path:
 
 
 class StateStore(ABC):
+    # Remote object stores (HF Hub) prefer bundling many tiny replay shards into
+    # one archive per publish to minimize per-file HTTP/LFS overhead.
+    bundle_replay: bool = False
+
     @abstractmethod
     def load_manifest(self) -> dict[str, Any] | None:
         ...
@@ -74,6 +79,22 @@ class StateStore(ABC):
     @abstractmethod
     def exists(self, remote_path: str) -> bool:
         ...
+
+    def upload_many(
+        self,
+        items: Sequence[tuple[str | os.PathLike[str], str]],
+        *,
+        commit_message: str | None = None,
+    ) -> None:
+        del commit_message
+        for local_path, remote_path in items:
+            self.upload(local_path, remote_path)
+
+    def download_many(
+        self,
+        items: Sequence[tuple[str, str | os.PathLike[str]]],
+    ) -> list[Path]:
+        return [self.download(remote_path, local_path) for remote_path, local_path in items]
 
 
 class LocalStateStore(StateStore):
@@ -123,6 +144,8 @@ class LocalStateStore(StateStore):
 class HFStateStore(StateStore):
     """Hugging Face Hub backed store (private repo, dataset repo by default)."""
 
+    bundle_replay: bool = True
+
     def __init__(
         self,
         repo_id: str,
@@ -130,6 +153,7 @@ class HFStateStore(StateStore):
         token: str | None = None,
         repo_type: str = "dataset",
         revision: str = "main",
+        download_workers: int = 8,
     ) -> None:
         if not repo_id or "/" not in repo_id:
             raise ValueError("hf_repo must look like '<owner>/<repo>'")
@@ -137,6 +161,7 @@ class HFStateStore(StateStore):
         self.token = token
         self.repo_type = repo_type
         self.revision = revision
+        self.download_workers = max(1, int(download_workers))
         self._hf = None
 
     def _module(self):
@@ -226,6 +251,54 @@ class HFStateStore(StateStore):
             commit_message=f"chessgo: upload {remote_path}",
         )
 
+    def upload_many(
+        self,
+        items: Sequence[tuple[str | os.PathLike[str], str]],
+        *,
+        commit_message: str | None = None,
+    ) -> None:
+        if not items:
+            return
+        hf = self._module()
+        # Deduplicate by remote path (last entry wins) while preserving order.
+        dedup: dict[str, Path] = {}
+        for local_path, remote_path in items:
+            source = Path(local_path)
+            if not source.is_file():
+                raise FileNotFoundError(f"local file not found: {local_path}")
+            if remote_path in dedup:
+                del dedup[remote_path]
+            dedup[remote_path] = source
+        operations = [
+            hf.CommitOperationAdd(path_in_repo=remote_path, path_or_fileobj=str(source))
+            for remote_path, source in dedup.items()
+        ]
+        message = commit_message or f"chessgo: upload {len(operations)} file(s)"
+        try:
+            self._api().create_commit(
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                revision=self.revision,
+                operations=operations,
+                commit_message=message,
+            )
+        except Exception as error:
+            raise self._not_found_message(error, f"{len(operations)} file commit") from error
+
+    def download_many(
+        self,
+        items: Sequence[tuple[str, str | os.PathLike[str]]],
+    ) -> list[Path]:
+        if len(items) <= 1 or self.download_workers <= 1:
+            return [self.download(remote_path, local_path) for remote_path, local_path in items]
+        workers = min(self.download_workers, len(items))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(self.download, remote_path, local_path)
+                for remote_path, local_path in items
+            ]
+            return [future.result() for future in futures]
+
     def exists(self, remote_path: str) -> bool:
         try:
             return bool(
@@ -246,8 +319,10 @@ def publish_manifest(
     *,
     expected_generation: int | None = None,
     local_path: str | os.PathLike[str] | None = None,
+    extra_uploads: Sequence[tuple[str | os.PathLike[str], str]] | None = None,
+    commit_message: str | None = None,
 ) -> None:
-    """Upload ``manifest`` after checking it does not clobber newer state."""
+    """Commit ``extra_uploads`` and ``manifest`` together after CAS check."""
     if manifest.get("format") != STATE_FORMAT:
         raise ValueError(f"manifest format must be {STATE_FORMAT}")
     new_generation = int(manifest["generation"])
@@ -278,7 +353,14 @@ def publish_manifest(
         handle.write(payload)
         temporary_name = handle.name
     try:
-        store.upload(temporary_name, MANIFEST_PATH)
+        items: list[tuple[str | os.PathLike[str], str]] = list(extra_uploads or ())
+        # Manifest goes last so non-atomic backends still treat it as the commit point.
+        items.append((temporary_name, MANIFEST_PATH))
+        message = commit_message or (
+            f"chessgo: publish gen {new_generation} step {manifest.get('global_step', 0)} "
+            f"({manifest.get('publish_reason', 'publish')}, {len(items)} file(s))"
+        )
+        store.upload_many(items, commit_message=message)
     finally:
         try:
             os.unlink(temporary_name)

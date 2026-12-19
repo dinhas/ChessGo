@@ -26,11 +26,12 @@ import logging
 import secrets
 import shutil
 import subprocess
+import tarfile
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import torch
@@ -228,7 +229,7 @@ class SessionRunner:
         self.trainer_device = resolve_device(config.trainer_device)
         self.inference_device = resolve_device(config.inference_device)
 
-        for subdir in ("checkpoints", "replay", "selfplay", "eval", "runs", "verify"):
+        for subdir in ("checkpoints", "replay", "replay_bundles", "selfplay", "eval", "runs", "verify"):
             (self.work_dir / subdir).mkdir(parents=True, exist_ok=True)
 
         self.run_id = _make_run_id()
@@ -248,6 +249,7 @@ class SessionRunner:
 
         self.shard_meta: dict[Path, dict[str, Any]] = {}
         self._uploaded: set[tuple[str, str]] = set()
+        self._pending_uploads: list[tuple[Path, str]] = []
         self.run_log_path = self.work_dir / "runs" / f"{self.run_id}.jsonl"
 
         self.generation_history: list[dict[str, Any]] = []
@@ -333,7 +335,10 @@ class SessionRunner:
                 self.trainer_device,
                 self.inference_device,
             )
-            self._publish("init")
+            if not self.config.publish_only_at_end:
+                self._publish("init")
+            else:
+                self.logger.info("publish_only_at_end=True: deferring initial upload until session end")
             return
 
         if remote.get("format") != STATE_FORMAT:
@@ -369,15 +374,65 @@ class SessionRunner:
         self.latest_checkpoint_remote = remote_checkpoint
         self.latest_checkpoint_generation = int(checkpoint_entry.get("generation", manifest_generation))
         self.latest_checkpoint_global_step = int(self.trainer.global_step)
+        self._uploaded.add((str(local_checkpoint), remote_checkpoint))
+
+        replay_entries = list(remote.get("replay_shards", []))
+        for entry in replay_entries:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                raise ValueError(f"malformed replay shard entry in manifest: {entry!r}")
+
+        bundle_dir = self.work_dir / "replay" / "_bundles"
+        bundle_downloads: dict[str, Path] = {}
+        bundle_members: dict[str, set[str]] = {}
+        direct_downloads: list[tuple[str, Path]] = []
+        for entry in replay_entries:
+            remote_path = str(entry["path"])
+            member_name = PurePosixPath(remote_path).name
+            bundle_remote = entry.get("bundle")
+            if bundle_remote:
+                bundle_key = str(bundle_remote)
+                bundle_downloads.setdefault(bundle_key, bundle_dir / PurePosixPath(bundle_key).name)
+                bundle_members.setdefault(bundle_key, set()).add(member_name)
+            else:
+                direct_downloads.append((remote_path, self.work_dir / "replay" / member_name))
+
+        download_items: list[tuple[str, Path]] = [
+            *bundle_downloads.items(),
+            *direct_downloads,
+        ]
+        if download_items:
+            self.store.download_many(download_items)
+
+        replay_dir = (self.work_dir / "replay").resolve()
+        for bundle_key, bundle_local in bundle_downloads.items():
+            wanted = bundle_members[bundle_key]
+            with tarfile.open(bundle_local, "r:*") as archive:
+                for member in archive.getmembers():
+                    if not member.isfile():
+                        continue
+                    pure = PurePosixPath(member.name)
+                    if pure.is_absolute() or ".." in pure.parts or len(pure.parts) != 1:
+                        raise RuntimeError(f"unsafe member name {member.name!r} in replay bundle {bundle_key}")
+                    if pure.name not in wanted:
+                        continue
+                    target = (replay_dir / pure.name).resolve()
+                    if target.parent != replay_dir:
+                        raise RuntimeError(f"unsafe extraction target for {member.name!r} in {bundle_key}")
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        continue
+                    temporary = target.with_name(target.name + ".tmp")
+                    with extracted, temporary.open("wb") as out_handle:
+                        shutil.copyfileobj(extracted, out_handle)
+                    temporary.replace(target)
 
         replay = ReplayBuffer(max_positions=self.config.state.max_replay_positions)
         shard_meta: dict[Path, dict[str, Any]] = {}
-        for entry in remote.get("replay_shards", []):
-            if not isinstance(entry, dict) or not entry.get("path"):
-                raise ValueError(f"malformed replay shard entry in manifest: {entry!r}")
+        for entry in replay_entries:
             remote_path = str(entry["path"])
-            local_shard = self.work_dir / "replay" / Path(remote_path).name
-            self.store.download(remote_path, local_shard)
+            local_shard = self.work_dir / "replay" / PurePosixPath(remote_path).name
+            if not local_shard.is_file():
+                raise FileNotFoundError(f"restored replay shard missing locally: {local_shard}")
             shard_info = replay.add_shard_file(local_shard, verify_records=False)
             if "records" in entry and int(entry["records"]) != shard_info.record_count:
                 raise RuntimeError(f"replay shard record count mismatch for {remote_path}")
@@ -388,6 +443,7 @@ class SessionRunner:
                 "path": remote_path,
                 "local": str(local_shard),
                 "restored": True,
+                "uploaded": True,
             }
         self.replay = replay
         self.shard_meta = shard_meta
@@ -641,7 +697,7 @@ class SessionRunner:
                 return None
             write_json_atomic(local_path, result)
             remote_path = f"{EVAL_PREFIX}/{local_path.name}"
-            self._ensure_uploaded(local_path, remote_path)
+            self._pending_uploads.append((local_path, remote_path))
             compact = {key: value for key, value in result.items() if key != "details"}
             compact["reportPath"] = remote_path
             compact["opponentLabel"] = kind
@@ -720,24 +776,87 @@ class SessionRunner:
         return results
 
     # ------------------------------------------------------------------ publish
-    def _build_manifest(self, reason: str) -> dict[str, Any]:
-        replay_entries: list[dict[str, Any]] = []
+    def _create_replay_bundle(self, metas: list[dict[str, Any]]) -> tuple[Path, str]:
+        bundle_name = (
+            f"{self.run_id}_gen{self.generation:06d}"
+            f"_step{self.trainer.global_step:06d}_{len(self.publish_history)}.tar.gz"
+        )
+        bundle_local = self.work_dir / "replay_bundles" / bundle_name
+        bundle_local.parent.mkdir(parents=True, exist_ok=True)
+        temporary = bundle_local.with_name(bundle_local.name + ".tmp")
+        try:
+            with tarfile.open(temporary, "w:gz", compresslevel=1) as archive:
+                for meta in metas:
+                    shard_local = Path(meta["local"])
+                    member_name = PurePosixPath(meta["path"]).name
+                    archive.add(shard_local, arcname=member_name, recursive=False)
+                    sidecar = meta.get("sidecar")
+                    if sidecar and Path(sidecar).is_file():
+                        archive.add(sidecar, arcname=member_name + ".json", recursive=False)
+            temporary.replace(bundle_local)
+        except BaseException:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return bundle_local, f"{REPLAY_PREFIX}/bundles/{bundle_name}"
+
+    def _build_manifest_and_uploads(
+        self, reason: str
+    ) -> tuple[
+        dict[str, Any],
+        list[tuple[Path, str]],
+        list[tuple[str, str]],
+        list[tuple[dict[str, Any], str | None]],
+    ]:
+        extra_uploads: list[tuple[Path, str]] = []
+        staged_uploaded: list[tuple[str, str]] = []
+        staged_shards: list[tuple[dict[str, Any], str | None]] = []
+
+        ordered_metas: list[dict[str, Any]] = []
+        new_metas: list[dict[str, Any]] = []
         for shard_path in self.replay.shard_paths:
             key = shard_path.resolve()
             meta = self.shard_meta.get(key)
             if meta is None:
                 raise RuntimeError(f"missing manifest metadata for replay shard {shard_path}")
-            if not meta.get("restored"):
-                local_path = meta.get("local")
-                remote_path = meta["path"]
-                self._ensure_uploaded(local_path, remote_path)
+            ordered_metas.append(meta)
+            if not meta.get("restored") and not meta.get("uploaded"):
+                new_metas.append(meta)
+
+        bundle_remote: str | None = None
+        if new_metas and getattr(self.store, "bundle_replay", False):
+            bundle_local, bundle_remote = self._create_replay_bundle(new_metas)
+            extra_uploads.append((bundle_local, bundle_remote))
+            staged_uploaded.append((str(bundle_local), bundle_remote))
+            for meta in new_metas:
+                staged_shards.append((meta, bundle_remote))
+        else:
+            for meta in new_metas:
+                local_path = Path(meta["local"])
+                remote_path = str(meta["path"])
+                upload_key = (str(local_path), remote_path)
+                if upload_key not in self._uploaded:
+                    extra_uploads.append((local_path, remote_path))
+                    staged_uploaded.append(upload_key)
                 sidecar = meta.get("sidecar")
                 if sidecar and Path(sidecar).is_file():
-                    self._ensure_uploaded(sidecar, remote_path + ".json")
+                    sidecar_remote = remote_path + ".json"
+                    sidecar_key = (str(sidecar), sidecar_remote)
+                    if sidecar_key not in self._uploaded:
+                        extra_uploads.append((Path(sidecar), sidecar_remote))
+                        staged_uploaded.append(sidecar_key)
+                staged_shards.append((meta, None))
+
+        new_ids = {id(meta) for meta in new_metas}
+        replay_entries: list[dict[str, Any]] = []
+        for meta in ordered_metas:
             entry = {
                 key_name: meta[key_name]
                 for key_name in (
                     "path",
+                    "bundle",
                     "records",
                     "crc32",
                     "generation",
@@ -751,9 +870,14 @@ class SessionRunner:
                 )
                 if key_name in meta
             }
+            if id(meta) in new_ids and bundle_remote is not None:
+                entry["bundle"] = bundle_remote
             replay_entries.append(entry)
 
-        self._ensure_uploaded(self.latest_checkpoint_local, self.latest_checkpoint_remote)
+        ckpt_key = (str(self.latest_checkpoint_local), str(self.latest_checkpoint_remote))
+        if ckpt_key not in self._uploaded:
+            extra_uploads.append((Path(self.latest_checkpoint_local), str(self.latest_checkpoint_remote)))
+            staged_uploaded.append(ckpt_key)
         champion = self.champion or {
             "path": self.latest_checkpoint_remote,
             "generation": self.latest_checkpoint_generation,
@@ -762,12 +886,21 @@ class SessionRunner:
         if champion.get("path") != self.latest_checkpoint_remote and not champion.get("restored"):
             local_champion = champion.get("local")
             if local_champion and Path(local_champion).is_file():
-                self._ensure_uploaded(local_champion, champion["path"])
+                champ_key = (str(local_champion), str(champion["path"]))
+                if champ_key not in self._uploaded:
+                    extra_uploads.append((Path(local_champion), str(champion["path"])))
+                    staged_uploaded.append(champ_key)
+        for local_pending, remote_pending in self._pending_uploads:
+            pending_key = (str(local_pending), str(remote_pending))
+            if pending_key not in self._uploaded:
+                extra_uploads.append((Path(local_pending), str(remote_pending)))
+                staged_uploaded.append(pending_key)
+        # Always include the latest run log so newly appended generations are uploaded.
         if self.run_log_path.is_file():
-            self._ensure_uploaded(self.run_log_path, f"{RUNS_PREFIX}/{self.run_id}.jsonl")
+            extra_uploads.append((self.run_log_path, f"{RUNS_PREFIX}/{self.run_id}.jsonl"))
 
         last_generation = self.generation_history[-1] if self.generation_history else None
-        return {
+        manifest = {
             "format": STATE_FORMAT,
             "generation": int(self.generation),
             "global_step": int(self.trainer.global_step),
@@ -795,10 +928,22 @@ class SessionRunner:
             "latest_train_metrics": last_generation.get("train") if last_generation else None,
             "latest_eval": self.eval_history[-1] if self.eval_history else None,
         }
+        return manifest, extra_uploads, staged_uploaded, staged_shards
 
     def _publish(self, reason: str) -> dict[str, Any]:
-        manifest = self._build_manifest(reason)
-        publish_manifest(self.store, manifest, local_path=self.work_dir / "manifest.json")
+        manifest, extra_uploads, staged_uploaded, staged_shards = self._build_manifest_and_uploads(reason)
+        publish_manifest(
+            self.store,
+            manifest,
+            local_path=self.work_dir / "manifest.json",
+            extra_uploads=extra_uploads,
+        )
+        self._uploaded.update(staged_uploaded)
+        for meta, bundle_remote in staged_shards:
+            meta["uploaded"] = True
+            if bundle_remote is not None:
+                meta["bundle"] = bundle_remote
+        self._pending_uploads.clear()
         now = time.monotonic()
         entry = {
             "reason": reason,
@@ -806,6 +951,7 @@ class SessionRunner:
             "global_step": int(self.trainer.global_step),
             "replayPositions": int(self.replay.total_positions),
             "replayShards": len(manifest["replay_shards"]),
+            "uploadedFiles": len(extra_uploads) + 1,
             "checkpoint": manifest["checkpoint"]["path"],
             "champion": manifest["champion"]["path"],
             "elapsedSeconds": round(now - self._start_time, 3) if self._start_time else 0.0,
@@ -814,11 +960,12 @@ class SessionRunner:
         self.last_publish_time = now
         self._last_published_generation = int(self.generation)
         self.logger.info(
-            "published manifest (%s): generation=%d global_step=%d replay=%d",
+            "published manifest (%s): generation=%d global_step=%d replay=%d files=%d",
             reason,
             self.generation,
             self.trainer.global_step,
             self.replay.total_positions,
+            len(extra_uploads) + 1,
         )
         return manifest
 
@@ -853,8 +1000,10 @@ class SessionRunner:
         if remote.get("champion") and not self.store.exists(str(remote["champion"]["path"])):
             raise RuntimeError("restore verification failed: champion checkpoint missing from store")
         shards = remote.get("replay_shards") or []
-        if shards and not self.store.exists(str(shards[-1]["path"])):
-            raise RuntimeError("restore verification failed: latest replay shard missing from store")
+        if shards:
+            latest_target = shards[-1].get("bundle") or shards[-1]["path"]
+            if not self.store.exists(str(latest_target)):
+                raise RuntimeError("restore verification failed: latest replay shard missing from store")
         return True
 
     # -------------------------------------------------------------------- loop
@@ -872,7 +1021,7 @@ class SessionRunner:
         record["elapsedSeconds"] = round(time.monotonic() - generation_started, 3)
         self.generation_history.append(record)
         self._append_run_log({"type": "generation", **record})
-        if self._should_publish(generation):
+        if not self.config.publish_only_at_end and self._should_publish(generation):
             self._publish("periodic")
 
     def _session_loop(self) -> None:
@@ -892,9 +1041,15 @@ class SessionRunner:
             self.final_evals = self._run_eval(self.generation)
             if self.final_evals:
                 self._append_run_log({"type": "final_eval", "generation": self.generation, "eval": self.final_evals})
+        fresh_unpublished = self._restored_generation is None and self._last_published_generation is None
         session_advanced = self._restored_generation is None or self.generation > self._restored_generation
-        should_publish = session_advanced and (
-            self._last_published_generation != self.generation or bool(self.final_evals)
+        should_publish = (
+            fresh_unpublished
+            or (
+                session_advanced
+                and (self._last_published_generation != self.generation or bool(self.final_evals))
+            )
+            or bool(self._pending_uploads)
         )
         if should_publish:
             self._publish("final")

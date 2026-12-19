@@ -46,6 +46,7 @@ def test_load_config_yaml_and_overrides() -> None:
 
     kaggle = load_config("configs/kaggle_smoke.yaml")
     assert kaggle.state.backend == "hf"
+    assert kaggle.publish_only_at_end is True
     assert kaggle.selfplay.workers == 3
     assert kaggle.eval.games_vs_random == 20
 
@@ -139,3 +140,102 @@ def test_state_store_factory_and_hf_validation(monkeypatch) -> None:
     assert isinstance(env_store, HFStateStore)
     assert env_store.repo_id == "owner/env-repo"
     assert env_store.token == "env-token"
+
+
+def test_hf_upload_many_single_commit_and_download_many(tmp_path) -> None:
+    calls: list[dict] = []
+
+    class _FakeOp:
+        def __init__(self, path_in_repo: str, path_or_fileobj: str) -> None:
+            self.path_in_repo = path_in_repo
+            self.path_or_fileobj = path_or_fileobj
+
+    class _FakeApi:
+        def __init__(self, token=None) -> None:
+            self.token = token
+
+        def create_commit(self, **kwargs) -> None:
+            calls.append(kwargs)
+
+    class _FakeHF:
+        CommitOperationAdd = _FakeOp
+        HfApi = _FakeApi
+
+        @staticmethod
+        def hf_hub_download(repo_id, filename, repo_type, revision, token, force_download=False):
+            src = tmp_path / "remote_cache" / filename.replace("/", "_")
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_bytes(f"data:{filename}".encode("utf-8"))
+            return str(src)
+
+    file_a = tmp_path / "a.bin"
+    file_b = tmp_path / "b.bin"
+    file_a2 = tmp_path / "a2.bin"
+    file_a.write_bytes(b"a")
+    file_b.write_bytes(b"b")
+    file_a2.write_bytes(b"a2")
+
+    store = HFStateStore("owner/repo", token="tok", download_workers=4)
+    store._hf = _FakeHF()
+    assert store.bundle_replay is True
+
+    store.upload_many(
+        [
+            (file_a, "state/a.bin"),
+            (file_b, "state/b.bin"),
+            (file_a2, "state/a.bin"),  # duplicate path -> last wins
+        ],
+        commit_message="batch test",
+    )
+    assert len(calls) == 1
+    ops = calls[0]["operations"]
+    assert [op.path_in_repo for op in ops] == ["state/b.bin", "state/a.bin"]
+    assert [op.path_or_fileobj for op in ops] == [str(file_b), str(file_a2)]
+    assert calls[0]["commit_message"] == "batch test"
+
+    out_paths = store.download_many(
+        [
+            ("state/x.bin", tmp_path / "dl" / "x.bin"),
+            ("state/y.bin", tmp_path / "dl" / "y.bin"),
+            ("state/z.bin", tmp_path / "dl" / "z.bin"),
+        ]
+    )
+    assert [p.read_bytes() for p in out_paths] == [
+        b"data:state/x.bin",
+        b"data:state/y.bin",
+        b"data:state/z.bin",
+    ]
+
+
+def test_publish_manifest_batches_extra_uploads_and_checks_cas_first(tmp_path) -> None:
+    recorded_batches: list[list[str]] = []
+
+    class _RecordingStore(LocalStateStore):
+        def upload_many(self, items, *, commit_message=None) -> None:
+            recorded_batches.append([remote for _, remote in items])
+            super().upload_many(items, commit_message=commit_message)
+
+    store = _RecordingStore(tmp_path / "state")
+    extra = tmp_path / "ckpt.pt"
+    extra.write_bytes(b"model")
+    manifest = {
+        "format": STATE_FORMAT,
+        "generation": 1,
+        "global_step": 10,
+        "run_id": "run-1",
+        "publish_reason": "final",
+        "created_at": utc_now_iso(),
+    }
+    publish_manifest(store, manifest, extra_uploads=[(extra, "state/checkpoints/ckpt.pt")])
+    assert recorded_batches == [["state/checkpoints/ckpt.pt", MANIFEST_PATH]]
+    assert store.exists("state/checkpoints/ckpt.pt")
+
+    # CAS rejection happens before any upload_many call.
+    with pytest.raises(StateConflictError):
+        publish_manifest(
+            store,
+            {**manifest, "generation": 0},
+            extra_uploads=[(extra, "state/checkpoints/should_not_upload.pt")],
+        )
+    assert len(recorded_batches) == 1
+    assert not store.exists("state/checkpoints/should_not_upload.pt")

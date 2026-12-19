@@ -191,6 +191,12 @@ class Trainer:
 
         with torch.no_grad():
             policy_top1 = (log_probs.argmax(dim=-1) == targets.argmax(dim=-1)).float().mean()
+            # Confidence/entropy of the network's own policy over the same
+            # top-32 support used for the loss (invalid padding gets p=0).
+            predicted = torch.softmax(action_logits, dim=-1)
+            predicted = torch.nan_to_num(predicted, nan=0.0)
+            policy_confidence = predicted.max(dim=-1).values.mean()
+            policy_entropy = -(predicted * torch.log(predicted.clamp_min(1e-12))).sum(dim=-1).mean()
 
         target_class = (value.long() + 1).clamp(0, 2)
         value_loss = F.cross_entropy(wdl_logits, target_class)
@@ -204,6 +210,8 @@ class Trainer:
             "value_loss": value_loss,
             "value_accuracy": value_accuracy,
             "policy_top1_accuracy": policy_top1,
+            "policy_confidence": policy_confidence,
+            "policy_entropy": policy_entropy,
             "policy_target_entropy": target_entropy,
         }
 

@@ -380,3 +380,45 @@ def test_publish_only_at_end_and_replay_bundle_resume(tmp_path, monkeypatch) -> 
     assert len(manifest2["replay_shards"]) == 6
     assert {entry["bundle"] for entry in manifest2["replay_shards"]} == {bundle_paths[0], bundle_paths2[0]}
     assert len(list((tmp_path / "work2" / "replay").glob("*.cgr"))) == 4
+
+
+def test_deferred_publish_uploads_unpromoted_initial_champion(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(orchestrator, "run_selfplay_workers", _fake_selfplay_workers)
+    monkeypatch.setattr(orchestrator, "run_match", _fake_run_match)
+
+    class _BundledStore(LocalStateStore):
+        bundle_replay = True
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.upload_many_calls: list[list[str]] = []
+
+        def upload_many(self, items, *, commit_message=None) -> None:
+            self.upload_many_calls.append([remote for _, remote in items])
+            super().upload_many(items, commit_message=commit_message)
+
+    state_dir = tmp_path / "state"
+    store = _BundledStore(state_dir)
+    cfg = _make_config(state_dir, max_generations=1)
+    cfg["publish_only_at_end"] = True
+    cfg["eval"]["enabled"] = False
+
+    runner = SessionRunner(
+        config_from_dict(cfg),
+        Binaries(selfplay="fake-selfplay", match="fake-match"),
+        store,
+        tmp_path / "work",
+        report_path=tmp_path / "report.json",
+        gpu_sample_interval_seconds=60.0,
+    )
+    report = runner.run()
+    # No promotion happened, so the champion is still the generation-0 init
+    # checkpoint; it must be uploaded even though the init publish was deferred.
+    assert report["verifiedRestore"] is True
+    assert len(store.upload_many_calls) == 1
+    manifest = store.load_manifest()
+    assert manifest is not None
+    assert manifest["champion"]["path"].endswith("gen_000000_init.pt")
+    assert manifest["champion"]["path"] != manifest["checkpoint"]["path"]
+    assert store.exists(manifest["champion"]["path"])
+    assert store.exists(manifest["checkpoint"]["path"])

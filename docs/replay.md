@@ -131,7 +131,11 @@ The orchestrator keeps a window bounded by `state.max_replay_positions`
   always keeping at least one shard.
 - Manifests list only the shards currently in the window, so trimmed shards are
   neither re-downloaded nor re-sampled in later sessions. Files remain in the
-  remote store; there is no remote deletion.
+  remote store; there is no remote deletion. With the HF state backend, new
+  shards and their JSON sidecars are uploaded together in a single
+  `state/replay/bundles/<run>_gen<G>_step<S>_<n>.tar.gz` per publish and each
+  manifest shard entry records its `bundle`; restores download the referenced
+  bundles in parallel and extract only the listed shards.
 - Shard metadata (records, crc32, generation, result, reason, adjudicated,
   plies) is carried into the manifest so a restore can detect mismatches
   between the manifest and the actual files.

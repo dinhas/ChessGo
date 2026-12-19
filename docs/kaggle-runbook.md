@@ -170,9 +170,12 @@ log lines report per generation:
 - `generation N self-play: G games, P positions in S s (pos/s, games/h),
   inference ... pos/s in B batches (mean ...)`
 - `generation N train: steps (samples) in time; loss total=... policy=...
-  value=... value_acc=... lr=...`
+  value=... value_acc=... top1=... conf=... lr=...` (`top1` is policy
+  top-1 accuracy against the MCTS target; `conf` is the network's mean maximum
+  policy probability over the top-32 support, so it rises as the policy
+  sharpens but stays low early — see below)
 - `generation N eval vs random/champion: score (W/D/L) CI [lo, hi] promoted=True/False`
-- `published manifest (periodic|final|init): generation=... global_step=... replay=...`
+- `published manifest (periodic|final|init): generation=... global_step=... replay=... files=...`
 - `restore verification passed`
 
 The full report is written to `<work-dir>/report.json` and uploaded to
@@ -183,7 +186,7 @@ The full report is written to `<work-dir>/report.json` and uploaded to
 | `throughput.selfplay` | games, positions, seconds, positions/s, games/h |
 | `throughput.inference` | positions, batches, inference seconds, positions/s, mean batch size, server cumulative stats |
 | `throughput.training` | steps, samples, seconds, samples/s |
-| `throughput.loss.first` / `.last` | mean total/policy/value loss and value accuracy of the first and last non-empty generation (use to confirm loss decreases) |
+| `throughput.loss.first` / `.last` | mean total/policy/value loss, value accuracy, policy top-1 accuracy, policy confidence/entropy of the first and last non-empty generation (use to confirm loss decreases and policy confidence rises) |
 | `generations` | per-generation self-play/train/eval detail and timing |
 | `evalHistory` | score, 95% CI, logistic Elo diff, details path, promotion flags |
 | `publishHistory` | every publish reason, generation, global step, elapsed time |
@@ -205,14 +208,28 @@ The Phase 2 exit criteria to read off the first smoke run:
    (inference positions/s, games/h, training samples/s, GPU utilization) and
    use them to re-forecast Phase 3.
 
+**Why policy confidence is low early:** generation 1 self-play uses an
+untrained network, so its policy softmax over ~20–40 legal moves is nearly
+uniform and max probability is naturally ~5% (highest ~11% across positions).
+The MCTS visit targets stored in replay shards are also flat at 64 visits, and
+the replay viewer shows those target percentages, not network confidence.
+Training starts at the bottom of the 300-step warmup and a single generation is
+only ~80 optimizer steps, so expect `conf` (a few percent, growing with the
+policy's sharpness) and `policy_top1_accuracy` (near chance, ~1/legal moves) to
+move slowly at first. Judge learning by the trend across many generations of
+policy/value loss, `conf`/entropy, and eval scores — not by generation 1 alone.
+
 ## 4. Remote state layout (HF repo)
 
 ```
 state/latest/manifest.json                    latest published manifest (commit point)
 state/checkpoints/gen_000000_init.pt          initial checkpoint (fresh state)
 state/checkpoints/gen_<G>_step_<S>.pt         latest checkpoint after generation G
-state/replay/shard_<G>_<w>_<g>.cgr (+ .json)  replay shards in the current window
-state/eval/<run>_gen<G>_vs_<kind>.json(.jsonl) eval summaries and per-game details
+state/replay/bundles/<run>_gen<G>_step<S>_<n>.tar.gz
+                                              new replay shards + sidecars per publish (HF backend)
+state/replay/shard_<G>_<w>_<g>.cgr (+ .json)  replay shards in the current window (local store, or
+                                              extracted from bundles on restore)
+state/eval/<run>_gen<G>_vs_<kind>.json(.jsonl) eval summaries and per-game details (staged until publish)
 state/runs/<run_id>.jsonl                     append-only per-generation metrics
 state/runs/<run_id>_report.json               final session report
 ```

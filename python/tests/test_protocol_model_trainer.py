@@ -236,9 +236,18 @@ def test_losses_are_finite_and_trainer_overfits_batch() -> None:
         torch.from_numpy(masked["policy_probability"]),
         torch.from_numpy(masked["value"]),
     )
-    for name in ("total_loss", "policy_loss", "value_loss"):
+    for name in (
+        "total_loss",
+        "policy_loss",
+        "value_loss",
+        "policy_confidence",
+        "policy_entropy",
+        "policy_target_entropy",
+    ):
         assert torch.isfinite(losses[name]), name
     assert losses["policy_loss"].item() >= 0.0
+    assert 0.0 < losses["policy_confidence"].item() <= 1.0
+    assert losses["policy_entropy"].item() >= 0.0
 
     losses_before = []
     for _ in range(30):
@@ -252,6 +261,9 @@ def test_losses_are_finite_and_trainer_overfits_batch() -> None:
     # Both heads improve on the repeated batch (total loss also trends down).
     assert trainer.history[-1]["policy_loss"] < trainer.history[0]["policy_loss"]
     assert trainer.history[-1]["value_loss"] < trainer.history[0]["value_loss"]
+    # Fitting the repeated 3-way targets makes the predicted policy sharper.
+    assert trainer.history[-1]["policy_confidence"] > trainer.history[0]["policy_confidence"]
+    assert trainer.history[-1]["policy_entropy"] < trainer.history[0]["policy_entropy"]
     assert losses_before[-1] < 1.2
 
 

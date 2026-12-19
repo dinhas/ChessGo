@@ -195,6 +195,8 @@ def _aggregate_train_metrics(
         "value_loss",
         "value_accuracy",
         "policy_top1_accuracy",
+        "policy_confidence",
+        "policy_entropy",
         "policy_target_entropy",
         "grad_norm",
     ]
@@ -325,7 +327,9 @@ class SessionRunner:
                 "local": str(local),
                 "generation": 0,
                 "global_step": 0,
-                "restored": True,
+                # Not uploaded yet when the init publish is deferred; the first
+                # publish uploads it if it is still the champion.
+                "restored": False,
             }
             self.logger.info(
                 "fresh state: run=%s model=%s params=%d trainer_device=%s inference_device=%s",
@@ -457,6 +461,7 @@ class SessionRunner:
         else:
             champion_local = self.work_dir / "checkpoints" / f"champion_{Path(champion_remote).name}"
             self.store.download(champion_remote, champion_local)
+            self._uploaded.add((str(champion_local), champion_remote))
             champion_meta = read_checkpoint_metadata(champion_local)
             if champion_meta["model_config"] != self.config.model.to_dict():
                 raise ValueError("champion checkpoint model_config does not match configured model")
@@ -634,7 +639,7 @@ class SessionRunner:
         aggregate["totalLoss"] = aggregate.get("total_loss")
         self.logger.info(
             "generation %d train: %d steps (%d samples) in %.2fs; loss total=%.4f policy=%.4f "
-            "value=%.4f value_acc=%.3f lr=%.5f",
+            "value=%.4f value_acc=%.3f top1=%.3f conf=%.3f lr=%.5f",
             generation,
             aggregate["steps"],
             aggregate["samples"],
@@ -643,6 +648,8 @@ class SessionRunner:
             aggregate.get("policy_loss", float("nan")),
             aggregate.get("value_loss", float("nan")),
             aggregate.get("value_accuracy", float("nan")),
+            aggregate.get("policy_top1_accuracy", float("nan")),
+            aggregate.get("policy_confidence", float("nan")),
             aggregate.get("lr", 0.0),
         )
         return aggregate
@@ -883,7 +890,11 @@ class SessionRunner:
             "generation": self.latest_checkpoint_generation,
             "global_step": self.latest_checkpoint_global_step,
         }
-        if champion.get("path") != self.latest_checkpoint_remote and not champion.get("restored"):
+        # If the champion differs from the latest checkpoint it must exist
+        # remotely too. Do not trust the ``restored`` flag here: a fresh
+        # session's initial champion was never uploaded when the init publish
+        # was deferred (publish_only_at_end=True).
+        if champion.get("path") != self.latest_checkpoint_remote:
             local_champion = champion.get("local")
             if local_champion and Path(local_champion).is_file():
                 champ_key = (str(local_champion), str(champion["path"]))
@@ -1119,10 +1130,32 @@ class SessionRunner:
                     else 0.0,
                 },
                 "loss": {
-                    "first": {key: train_non_empty[0].get(key) for key in ("total_loss", "policy_loss", "value_loss", "value_accuracy")}
+                    "first": {
+                        key: train_non_empty[0].get(key)
+                        for key in (
+                            "total_loss",
+                            "policy_loss",
+                            "value_loss",
+                            "value_accuracy",
+                            "policy_top1_accuracy",
+                            "policy_confidence",
+                            "policy_entropy",
+                        )
+                    }
                     if train_non_empty
                     else None,
-                    "last": {key: train_non_empty[-1].get(key) for key in ("total_loss", "policy_loss", "value_loss", "value_accuracy")}
+                    "last": {
+                        key: train_non_empty[-1].get(key)
+                        for key in (
+                            "total_loss",
+                            "policy_loss",
+                            "value_loss",
+                            "value_accuracy",
+                            "policy_top1_accuracy",
+                            "policy_confidence",
+                            "policy_entropy",
+                        )
+                    }
                     if train_non_empty
                     else None,
                 },

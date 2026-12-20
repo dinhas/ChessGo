@@ -1,0 +1,111 @@
+# Kaggle CPU (free tier) supervised-learning configuration — tuned for the
+# actual Kaggle CPU and for ~1M-game scale data, NOT the generic Mini tuning.
+#
+# Target machine (lscpu on Kaggle):
+#   Intel Xeon @ 2.20 GHz, family 6 model 79 (Broadwell-class)
+#   4 logical CPUs = 2 physical cores x 2 SMT (hyperthreads), 1 socket
+#   L1d 32 KiB/core, L2 256 KiB/core, L3 55 MiB shared
+#   ISA: AVX + AVX2 + FMA (2xFMA/core) — NO AVX-512, NO AMX, NO BF16, NO VNNI
+#   RAM: ~31 GiB total (~21 GiB available); swap: none; /kaggle/working ~20 GB
+#
+# Sizing vs ~1M games (tens of millions of unique positions available):
+#   The old Mini preset (64ch/4blocks/emb16/val16x64, 397,239 params) is
+#   undersized exactly where it is cheap to fix: 4-block depth floor,
+#   rank-16 from/to policy embedding, 16-channel value compression.
+#   This file uses 64ch/6blocks/emb32/val32x128 = 745,191 params at only
+#   ~1.47x Mini forward MACs (heads are ~2% of MACs; depth is the cost).
+#   BASE (96ch/8blk, 1.65M params, 4.2x MACs) and MAIN (128ch/10blk, 3.29M,
+#   9.1x) are rejected for CPU: they would see 3-10x fewer positions/steps
+#   in the same session and end severely undertrained.
+#
+# Run shape: 5M-position POOL (~4.95M train, shuffled epoch order), but
+# time-boxed: the notebook benchmark sets decay_steps to the steps reachable
+# in its 600-min budget (x0.85 safety), so a random ~1-2M-position subset is
+# seen and the cosine fully anneals in-session. A completed epoch over the
+# pool (~39k steps) would take ~28h at 50 pos/s realistic Kaggle throughput — the
+# pool buys diversity, the time-box buys a finished schedule. Fresh
+# positions beat repeats roughly 2:1 while supply is effectively unlimited.
+#
+# CPU consequences:
+#   * threads: 2 (PHYSICAL cores). SMT siblings share FMA units; spare
+#     logical CPUs run the prefetch/unpack threads instead. The notebook
+#     benchmark cell re-measures threads=2 vs 4 on the live kernel and
+#     overrides only on a >15% repeat-verified win.
+#   * cpu_bf16: false. Broadwell has no BF16 unit; autocast would emulate.
+#   * compile: false. Inductor latency is not repaid at this size/session.
+#   * memory_format: channels_last (oneDNN blocked kernels, AVX2+FMA on Xeon).
+#   * batch_size: 128. Step-starved regime: ~2x AdamW steps/hour vs bs256
+#     for an expected <10-25% throughput cost (benchmark cell checks; if
+#     bs256 is >25% faster in pos/s it overrides batch+LR, see notebook).
+#   * lr_min: 0.0. Single finite run: anneal fully instead of stopping at
+#     10% of lr_max with a persistent gradient-noise floor.
+#
+# LOCK-IN WARNING: pick dataset cap / epochs / batch / LR BEFORE the first
+# checkpoint. Resume is strict on optimizer fields (LR changes hard-fail),
+# and changing epochs/dataset afterwards does NOT extend the saved cosine
+# decay. To extend training later, do a weights-only warm restart with a
+# fresh low-LR schedule; do not just bump epochs and resume.
+#
+# Run:
+#   python python/scripts/train_sl.py --config configs/sl_kaggle_cpu.yaml \
+#       --data-dir <data-dir> --work-dir runs/sl_kaggle_cpu
+name: sl_kaggle_cpu
+seed: 20261219
+device: cpu
+threads: 2
+interop_threads: 1
+memory_format: channels_last
+cpu_bf16: false
+compile: false
+
+# Data loading
+mmap: true
+preload: false
+prefetch: 2
+verify_records: false
+drop_last: false
+
+# Training schedule: pool mode (see header). val_every/decay/max_minutes are
+# overridden by the notebook benchmark to the time-boxed horizon; YAML values
+# are fallbacks if the benchmark is disabled.
+epochs: 1
+val_every_steps: 10000
+log_every_steps: 25
+save_every_minutes: 10.0
+max_minutes: 600.0   # 10h budget inside a 12h session; last.pt resumes if stopped early
+publish_state: false
+
+state:
+  backend: local
+  local_dir: state/sl_kaggle_cpu
+  hf_repo: ""
+  hf_repo_type: dataset
+
+model:
+  channels: 64
+  blocks: 6
+  embedding: 32
+  value_channels: 32
+  value_hidden: 128
+  groups: 8
+  use_se: false
+
+train:
+  optimizer: adamw
+  batch_size: 128
+  gradient_accumulation_steps: 1
+  lr_max: 0.0007
+  lr_min: 0.0
+  warmup_steps: 200
+  decay_steps: 0   # 0 = auto full epoch; notebook benchmark overrides with time-boxed planned steps
+  weight_decay: 0.0001
+  momentum: 0.9
+  nesterov: true
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  policy_weight: 1.0
+  value_weight: 0.5
+  adjudicated_value_weight: 0.0
+  grad_clip: 1.0
+  amp: false

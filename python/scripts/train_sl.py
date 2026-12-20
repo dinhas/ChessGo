@@ -389,7 +389,8 @@ def main(argv: list[str] | None = None) -> int:
             sl_state = (loaded.get("extra") or {}).get("sl_state") or {}
             start_epoch = int(sl_state.get("epoch", 0))
             start_cursor = int(sl_state.get("cursor", 0))
-            best_val_loss = float(sl_state.get("best_val_loss", float("inf")))
+            raw_best = sl_state.get("best_val_loss")
+            best_val_loss = float("inf") if raw_best is None else float(raw_best)
             saved_sha = sl_state.get("dataset_manifest_sha256")
             if manifest_sha and saved_sha and saved_sha != manifest_sha:
                 LOGGER.warning("dataset_manifest SHA differs from resumed checkpoint")
@@ -588,39 +589,40 @@ def main(argv: list[str] | None = None) -> int:
                     stop_reason = "benchmark_done"
                     break
 
-                if val_every > 0 and accum_count == 0 and steps_done > 0 and trainer.global_step % val_every == 0:
-                    val_metrics = _evaluate_validation(
-                        trainer, val_ds if val_dir else None, batch_size, prefetch=prefetch
-                    )
-                    if val_metrics is not None:
-                        val_metrics["epoch"] = epoch + 1
-                        val_metrics["global_step"] = trainer.global_step
-                        val_history.append(val_metrics)
-                        is_best = val_metrics["total_loss"] < best_val_loss
-                        if is_best:
-                            best_val_loss = val_metrics["total_loss"]
-                        LOGGER.info(
-                            "VAL ep=%d step=%d loss=%.4f pol=%.4f val=%.4f top1=%.3f val_acc=%.3f best=%s",
-                            epoch + 1,
-                            trainer.global_step,
-                            val_metrics["total_loss"],
-                            val_metrics["policy_loss"],
-                            val_metrics["value_loss"],
-                            val_metrics["policy_top1_accuracy"],
-                            val_metrics["value_accuracy"],
-                            is_best,
+                if benchmark_steps == 0:
+                    if val_every > 0 and accum_count == 0 and steps_done > 0 and trainer.global_step % val_every == 0:
+                        val_metrics = _evaluate_validation(
+                            trainer, val_ds if val_dir else None, batch_size, prefetch=prefetch
                         )
-                        save_state(epoch, last_cursor, is_best=is_best)
+                        if val_metrics is not None:
+                            val_metrics["epoch"] = epoch + 1
+                            val_metrics["global_step"] = trainer.global_step
+                            val_history.append(val_metrics)
+                            is_best = val_metrics["total_loss"] < best_val_loss
+                            if is_best:
+                                best_val_loss = val_metrics["total_loss"]
+                            LOGGER.info(
+                                "VAL ep=%d step=%d loss=%.4f pol=%.4f val=%.4f top1=%.3f val_acc=%.3f best=%s",
+                                epoch + 1,
+                                trainer.global_step,
+                                val_metrics["total_loss"],
+                                val_metrics["policy_loss"],
+                                val_metrics["value_loss"],
+                                val_metrics["policy_top1_accuracy"],
+                                val_metrics["value_accuracy"],
+                                is_best,
+                            )
+                            save_state(epoch, last_cursor, is_best=is_best)
+                            last_save_time = time.monotonic()
+
+                    if save_every_s > 0 and accum_count == 0 and (time.monotonic() - last_save_time) >= save_every_s:
+                        save_state(epoch, last_cursor, is_best=False)
                         last_save_time = time.monotonic()
 
-                if save_every_s > 0 and accum_count == 0 and (time.monotonic() - last_save_time) >= save_every_s:
-                    save_state(epoch, last_cursor, is_best=False)
-                    last_save_time = time.monotonic()
-
-                if time.monotonic() >= deadline:
-                    stop_reason = "time_budget"
-                    save_state(epoch, last_cursor, is_best=False)
-                    break
+                    if time.monotonic() >= deadline:
+                        stop_reason = "time_budget"
+                        save_state(epoch, last_cursor, is_best=False)
+                        break
 
                 t_fetch_start = time.monotonic()
 

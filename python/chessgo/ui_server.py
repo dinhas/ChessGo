@@ -52,6 +52,14 @@ try:  # pydantic ships with fastapi; models must live at module level for FastAP
 except ImportError:  # pragma: no cover - ui_server is unusable without the web stack anyway
     BaseModel = object  # type: ignore[assignment,misc]
 
+try:  # likewise: with `from __future__ import annotations`, FastAPI resolves the
+    # websocket handler's `ws: WebSocket` annotation from MODULE globals — a
+    # function-local import makes get_type_hints fail and the route silently
+    # closes every connection (403 in uvicorn) without entering the handler.
+    from fastapi import WebSocket
+except ImportError:  # pragma: no cover
+    WebSocket = Any  # type: ignore[assignment,misc]
+
 
 class NewGameRequest(BaseModel):
     mode: str = "human"
@@ -475,6 +483,11 @@ class GameSession:
         self._bot_paused = threading.Event()
         self._bot_thread: threading.Thread | None = None
         self._loop_thread: threading.Thread | None = None
+        # Bumped whenever the game is replaced/reset (new game, undo, resign,
+        # close). A bot move captures it before searching; if it changed while
+        # the search ran, the move belongs to a dead game and is discarded
+        # instead of being applied to (and synced against) the new one.
+        self._generation = 0
 
     # -- helpers ------------------------------------------------------------
     @staticmethod
@@ -547,23 +560,35 @@ class GameSession:
         self._engines.clear()
         self._query_engine = None
 
-    def _stop_bot_threads_locked(self) -> None:
-        self._bot_stop.set()
-        self._bot_paused.clear()
-        # Interrupt any in-flight search so the joins below return promptly
-        # (and before _bot_stop is cleared again by undo/new_game).
-        for client in list(self._engines.values()):
-            client.stop_search()
-        for thread in (self._bot_thread, self._loop_thread):
-            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+    def _stop_bot_threads(self) -> None:
+        """Signal bot threads to stop and join them WITHOUT holding the lock.
+
+        Joining under the lock deadlocks until the join timeout: after its
+        search returns, the bot thread needs the lock to notice it should
+        abort. Callers bump _generation afterwards (under the lock) so any
+        thread that somehow outlives the join discards its stale move.
+        """
+        with self._lock:
+            self._bot_stop.set()
+            self._bot_paused.clear()
+            # Interrupt any in-flight search so the joins below return promptly.
+            for client in list(self._engines.values()):
+                client.stop_search()
+            threads = [t for t in (self._bot_thread, self._loop_thread) if t is not None]
+        for thread in threads:
+            if thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=10.0)
-        self._bot_thread = None
-        self._loop_thread = None
+        with self._lock:
+            if self._bot_thread in threads and not (self._bot_thread and self._bot_thread.is_alive()):
+                self._bot_thread = None
+            if self._loop_thread in threads and not (self._loop_thread and self._loop_thread.is_alive()):
+                self._loop_thread = None
 
     # -- lifecycle ------------------------------------------------------------
     def new_game(self, config: GameConfig) -> dict[str, Any]:
+        self._stop_bot_threads()
         with self._lock:
-            self._stop_bot_threads_locked()
+            self._generation += 1
             self._close_engines_locked()
             self._config = config
             self._started = True
@@ -635,12 +660,14 @@ class GameSession:
         with self._lock:
             if not self._started:
                 raise ValueError("no game in progress")
+        self._stop_bot_threads()
+        with self._lock:
+            self._generation += 1
             if self._config.mode == "bot-vs-bot":
                 count = 1 if plies is None else int(plies)
             else:
                 count = 2 if plies is None else int(plies)  # take back full round vs bot
             count = max(1, min(count, len(self._history)))
-            self._stop_bot_threads_locked()
             self._bot_stop.clear()
             del self._history[len(self._history) - count:]
             while self._eval_history and int(self._eval_history[-1]["ply"]) > len(self._history):
@@ -659,8 +686,10 @@ class GameSession:
         with self._lock:
             if not self._started:
                 raise ValueError("no game in progress")
+        self._stop_bot_threads()
+        with self._lock:
+            self._generation += 1
             loser = color or (self._config.human_color if self._config.mode == "human" else self._side_to_move())
-            self._stop_bot_threads_locked()
             winner = self._other(loser)
             self._result = {"winner": winner, "reason": "resignation", "title": f"{winner} wins — {loser} resigned"}
             self._thinking_color = None
@@ -689,10 +718,12 @@ class GameSession:
 
     def _play_one_bot_move(self) -> bool:
         """Play a single bot move. Returns False when the loop should stop."""
+        generation = -1
         try:
             with self._lock:
                 if not self._started or self._result is not None:
                     return False
+                generation = self._generation
                 color = self._side_to_move()
                 if not self._is_bot_turn(color):
                     return False
@@ -713,9 +744,12 @@ class GameSession:
             bestmove = str(info["bestmove"])
             cp_stm = info.get("cp_side_to_move")
             with self._lock:
-                self._thinking_color = None
-                if self._bot_stop.is_set() or not self._started:
+                if generation != self._generation or self._bot_stop.is_set() or not self._started:
+                    # Game was replaced/reset while searching (new game, undo,
+                    # resign): this move is stale. Don't touch the new game's
+                    # thinking flag, history or engines.
                     return False
+                self._thinking_color = None
                 if cp_stm is not None:
                     cp_white = int(cp_stm) if color == "white" else -int(cp_stm)
                     self._last_cp_white = cp_white
@@ -736,10 +770,15 @@ class GameSession:
             self.emit({"type": "state", "state": snapshot})
             return True
         except BaseException as error:  # keep the loop thread from dying silently
-            LOGGER.exception("bot move failed")
             with self._lock:
+                if generation != self._generation or self._bot_stop.is_set():
+                    # The engine/search belonged to a replaced game (e.g. it
+                    # was closed by a new game mid-search): abandon quietly.
+                    LOGGER.debug("bot move abandoned (stale generation): %s", error)
+                    return False
                 self._thinking_color = None
                 snapshot = self.snapshot()
+            LOGGER.exception("bot move failed")
             self.emit({"type": "error", "message": f"{type(error).__name__}: {error}", "state": snapshot})
             return False
 
@@ -767,8 +806,9 @@ class GameSession:
             engine.stop_search()
 
     def close(self) -> None:
+        self._stop_bot_threads()
         with self._lock:
-            self._stop_bot_threads_locked()
+            self._generation += 1
             self._close_engines_locked()
             self._started = False
 
@@ -930,7 +970,7 @@ def create_app(
     """Build the FastAPI app. Imported lazily so unit tests can skip the web stack."""
     from contextlib import asynccontextmanager
 
-    from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+    from fastapi import FastAPI, HTTPException, WebSocketDisconnect
     from fastapi.staticfiles import StaticFiles
 
     registry = ModelRegistry(inference_server)
@@ -1103,8 +1143,8 @@ def create_app(
                 await ws.send_json({"type": "state", "state": session.snapshot()})
         except WebSocketDisconnect:
             pass
-        except Exception:  # noqa: BLE001 - abrupt client close
-            pass
+        except Exception:  # noqa: BLE001 - abrupt client close; log so it's debuggable
+            LOGGER.exception("websocket handler failed")
         finally:
             clients.discard(ws)
 

@@ -21,7 +21,14 @@ pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from chessgo.ui_server import IllegalMoveError, UciClient, create_app  # noqa: E402
+from chessgo.ui_server import (  # noqa: E402
+    GameConfig,
+    GameSession,
+    IllegalMoveError,
+    ModelRegistry,
+    UciClient,
+    create_app,
+)
 
 FAKE_UCI = Path(__file__).with_name("fake_uci.py")
 MATE_FEN = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
@@ -166,6 +173,69 @@ def test_match_missing_binary_reports_error() -> None:
             time.sleep(0.05)
         assert job["running"] is False
         assert job["error"] and "chessgo-match binary not found" in job["error"]
+
+
+def test_websocket_connects_and_resyncs() -> None:
+    # Regression: the /ws handler's `ws: WebSocket` annotation must resolve
+    # from module globals (future-annotations + function-local import made
+    # FastAPI close every connection pre-accept -> uvicorn 403).
+    with make_client() as client:
+        with client.websocket_connect("/ws") as ws:
+            first = ws.receive_json()
+            assert first["type"] == "state"
+            assert first["state"]["started"] is False
+            second = ws.receive_json()
+            assert second["type"] == "match"
+            ws.send_text("resync")
+            third = ws.receive_json()
+            assert third["type"] == "state"
+
+
+def test_new_game_during_bot_search_discards_stale_move(monkeypatch) -> None:
+    # Regression: starting a new game while the bot is mid-search used to
+    # (a) block ~10s joining the bot thread under the session lock and
+    # (b) let the stale thread apply its move to the new game, syncing
+    # against engines the new game had already closed ("engine not running").
+    events: list[dict] = []
+    session = GameSession(
+        registry=ModelRegistry(None),
+        uci_binary=str(FAKE_UCI),
+        emit=events.append,
+    )
+    original_engine_for = GameSession._engine_for
+
+    def slow_engine_for(self, color):
+        client = original_engine_for(self, color)
+        original_go = client.go
+
+        def slow_go(*args, **kwargs):
+            time.sleep(2.0)
+            return original_go(*args, **kwargs)
+
+        client.go = slow_go  # instance attribute shadows the method
+        return client
+
+    monkeypatch.setattr(GameSession, "_engine_for", slow_engine_for)
+    try:
+        # Human plays black: the bot (white) moves first and is mid-search.
+        session.new_game(
+            GameConfig(mode="human", human_color="black", white_model="material", visits_white=16)
+        )
+        time.sleep(0.3)  # let the bot thread enter its slow search
+        started = time.monotonic()
+        session.new_game(
+            GameConfig(mode="human", human_color="white", black_model="material", visits_black=16)
+        )
+        elapsed = time.monotonic() - started
+        time.sleep(2.5)  # let any stale thread wake up and (not) act
+        errors = [event for event in events if event.get("type") == "error"]
+        assert errors == [], errors
+        assert elapsed < 8.0, f"new_game blocked {elapsed:.1f}s on the old bot thread"
+        snapshot = session.snapshot()
+        assert snapshot["history_uci"] == []
+        assert snapshot["can_human_move"] is True
+    finally:
+        session.close()
 
 
 def test_uci_client_rejects_illegal_position_line() -> None:

@@ -123,7 +123,7 @@ def _validate_crc_field(value: int, name: str) -> int:
 
 
 def _validate_legal_fields(legal_move_count: np.ndarray, legal_move_index: np.ndarray) -> None:
-    """Validate v2 legal-move fields: bounds, canonical indices, padding, uniqueness."""
+    """Validate legal-move fields: bounds, canonical indices, padding, uniqueness."""
     counts = np.asarray(legal_move_count, dtype=np.int64)
     indices = np.asarray(legal_move_index, dtype=np.int64)
     if counts.ndim != 1:
@@ -336,7 +336,7 @@ def write_replay_shard(
     game_id: int = 0,
     seed: int = 0,
 ) -> ShardInfo:
-    """Write a v2 shard in the same byte layout as C++ (atomic via temp + replace)."""
+    """Write a v3 shard in the same byte layout as C++ (atomic via temp + replace)."""
     planes_arr = np.ascontiguousarray(planes, dtype=np.uint8)
     if planes_arr.ndim != 2 or planes_arr.shape[1] != ENCODED_BYTES:
         raise ValueError(f"planes must have shape (N, {ENCODED_BYTES}), got {planes_arr.shape}")
@@ -707,7 +707,7 @@ def load_dataset_manifest(dataset_dir: str | os.PathLike[str]) -> dict[str, Any]
 
 
 class SLDataset:
-    """Fast epoch-oriented reader over replay-v2 ``.cgr`` shards for CPU/GPU SL.
+    """Fast epoch-oriented reader over replay-v3 ``.cgr`` shards for CPU/GPU SL.
 
     Uses a single permutation per epoch (instead of per-batch ``rng.choice``),
     supports read-only ``mmap`` (low RAM) or packed ``preload`` (fastest

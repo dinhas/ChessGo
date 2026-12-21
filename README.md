@@ -263,13 +263,14 @@ This runs two tiny generations with local state under `state/mini_smoke/`
 and scratch output under `runs/mini_smoke/`, printing a JSON summary and
 writing `report.json`.
 
-> **v1 SL path (planned):** the next implementation phase adds
-> `chessgo-slimport` (C++, emits replay v3 SL shards from PGN/position
-> data with authoritative encoding/legality/policy targets) and
-> `python/scripts/train_sl.py` (SL epochs/validation/resumable checkpoints),
-> followed by neural evaluation in `chessgo-uci`. The self-play session harness
-> above remains the basis for optional post-v1 RL fine-tuning. See `PLAN.md`
-> Phases 3–4.
+> **v1 SL path:** `chessgo-slimport` (C++, emits replay-v3 SL shards from PGN
+> games or FEN/TSV engine-labelled positions with authoritative
+> encoding/legality/policy targets) and `python/scripts/train_sl.py` (SL
+> epochs/validation/resumable checkpoints) are implemented; neural evaluation
+> runs through `chessgo-uci` + the inference server. Current SL data is the
+> 7M-position Stockfish set (`notebooks/prepare_lichess_elite_sl.ipynb` →
+> `notebooks/train_sl_kaggle_cpu.ipynb`); the self-play session harness above
+> remains the basis for optional RL fine-tuning. See `PLAN.md` Phases 3–4.
 
 **Kaggle 2×T4 smoke** (first real GPU run): follow
 [`docs/kaggle-runbook.md`](docs/kaggle-runbook.md). In short, on a 2×T4

@@ -5,9 +5,14 @@ Switch ChessGo v1 supervised training from human games
 **Stockfish-labelled positions** (best move + engine evaluation per position),
 with **no move history** in the model featureset.
 
-Status: plan only. No code in `cpp/` or `python/` is changed by this document.
-The notebook changes below and the 20-plane featureset migration are the
-implementation steps that follow from it.
+Status: implemented. The 20-plane featureset migration landed in
+`fefbd3a` (replay v3, 820-byte records, `CODE_VERSION` bumped — ADR-011);
+the 7M-position dataset was prepared with
+`notebooks/prepare_lichess_elite_sl.ipynb` (4 parallel workers,
+`data/worker{1..4}/stockfish_labels.tsv`); and
+`notebooks/train_sl_kaggle_cpu.ipynb` now downloads + merges those TSVs and
+imports with `chessgo-slimport --format fen`. The plan text below is kept as
+the historical record of the decisions.
 
 ## 1. Decisions
 

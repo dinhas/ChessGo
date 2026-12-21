@@ -1,5 +1,7 @@
 # Kaggle CPU (free tier) supervised-learning configuration — tuned for the
-# actual Kaggle CPU and for ~1M-game scale data, NOT the generic Mini tuning.
+# actual Kaggle CPU and for the 7M-position Stockfish SL dataset (no-history
+# 20-plane input, soft top-8 policy targets, engine cp->WDL values; ADR-011),
+# NOT the generic Mini tuning or the old human-games (PGN) dataset.
 #
 # Target machine (lscpu on Kaggle):
 #   Intel Xeon @ 2.20 GHz, family 6 model 79 (Broadwell-class)
@@ -8,23 +10,26 @@
 #   ISA: AVX + AVX2 + FMA (2xFMA/core) — NO AVX-512, NO AMX, NO BF16, NO VNNI
 #   RAM: ~31 GiB total (~21 GiB available); swap: none; /kaggle/working ~20 GB
 #
-# Sizing vs ~1M games (tens of millions of unique positions available):
-#   The old Mini preset (64ch/4blocks/emb16/val16x64, 397,239 params) is
-#   undersized exactly where it is cheap to fix: 4-block depth floor,
-#   rank-16 from/to policy embedding, 16-channel value compression.
-#   This file uses 64ch/6blocks/emb32/val32x128 = 745,191 params at only
-#   ~1.47x Mini forward MACs (heads are ~2% of MACs; depth is the cost).
+# Sizing for the 7M-position Stockfish pool (deduplicated FENs, so supply is
+# the binding constraint only if you want epoch 2):
+#   The old Mini preset (64ch/4blocks/emb16/val16x64) is undersized exactly
+#   where it is cheap to fix: 4-block depth floor, rank-16 from/to policy
+#   embedding, 16-channel value compression.
+#   This file uses 64ch/6blocks/emb32/val32x128 = 724,455 params with the
+#   20-plane stem (56-plane stem was 745,191) at only ~1.47x Mini forward
+#   MACs (heads are ~2% of MACs; depth is the cost).
 #   BASE (96ch/8blk, 1.65M params, 4.2x MACs) and MAIN (128ch/10blk, 3.29M,
 #   9.1x) are rejected for CPU: they would see 3-10x fewer positions/steps
 #   in the same session and end severely undertrained.
 #
-# Run shape: 5M-position POOL (~4.95M train, shuffled epoch order), but
-# time-boxed: the notebook benchmark sets decay_steps to the steps reachable
-# in its 600-min budget (x0.85 safety), so a random ~1-2M-position subset is
-# seen and the cosine fully anneals in-session. A completed epoch over the
-# pool (~39k steps) would take ~28h at 50 pos/s realistic Kaggle throughput — the
-# pool buys diversity, the time-box buys a finished schedule. Fresh
-# positions beat repeats roughly 2:1 while supply is effectively unlimited.
+# Run shape: full 7M-position pool (~6.93M train / ~70k val at the notebook's
+# 99/1 split, shuffled epoch order; ~5.7 GB of replay-v3 shards at 820 B/record),
+# time-boxed by the notebook benchmark: it sets decay_steps to the steps
+# reachable in its 600-min budget (x0.85 safety) so the cosine fully anneals
+# in-session. At the previously measured ~470 pos/s a full epoch (~54k steps
+# @bs128) takes ~4.1 h and simply uses full-epoch auto-decay; a slower kernel
+# sees a shuffled random subset of the pool instead. Fresh positions beat
+# repeats while supply lasts.
 #
 # CPU consequences:
 #   * threads: 2 (PHYSICAL cores). SMT siblings share FMA units; spare
@@ -39,6 +44,9 @@
 #     bs256 is >25% faster in pos/s it overrides batch+LR, see notebook).
 #   * lr_min: 0.0. Single finite run: anneal fully instead of stopping at
 #     10% of lr_max with a persistent gradient-noise floor.
+#   * value_weight: 0.5 (policy-primary). Engine cp->WDL targets are far
+#     cleaner than human game outcomes, but the policy prior is what MCTS
+#     consumes most; the value head still gets a strong, direct signal.
 #
 # LOCK-IN WARNING: pick dataset cap / epochs / batch / LR BEFORE the first
 # checkpoint. Resume is strict on optimizer fields (LR changes hard-fail),

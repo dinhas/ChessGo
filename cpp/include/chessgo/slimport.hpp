@@ -65,12 +65,12 @@ struct SlImportSummary {
     std::uint64_t elapsedMs = 0;
 };
 
-// Runs the SL importer and writes replay-v2 shards, JSON sidecars and
+// Runs the SL importer and writes replay-v3 shards, JSON sidecars and
 // dataset_manifest.json under config.outputDir. Throws std::invalid_argument on
 // bad config or std::runtime_error on I/O failures.
 SlImportSummary runSlImport(const SlImportConfig& config);
 
-// Maps a centipawn evaluation (side-to-move perspective) to replay-v2 WDL
+// Maps a centipawn evaluation (side-to-move perspective) to replay-v3 WDL
 // target in {-1, 0, +1} using symmetric threshold cpWinThreshold.
 std::int8_t cpToWdlValue(double centipawns, int cpWinThreshold);
 

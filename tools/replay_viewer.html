@@ -232,11 +232,12 @@
 // ---------------------------------------------------------------------------
 const CGR_MAGIC = 0x31524743; // "CGR1" little-endian
 const HEADER_SIZE = 64;
-const RECORD_SIZE = 1108;
-const RECORD_CRC_OFFSET = 1104;
+const RECORD_SIZE = 820; // replay v3 (ADR-011): 160 plane bytes, not 448 (v2/1108)
+const RECORD_CRC_OFFSET = RECORD_SIZE - 4;
 const MAX_LEGAL_MOVES = 256;
 const MAX_POLICY_INDEX = 20479;
-const INPUT_PLANES = 56;
+const INPUT_PLANES = 20;
+const ENCODED_BYTES = INPUT_PLANES * 8; // 160
 const INVALID_POLICY_INDEX = 0xffff;
 const PIECE_LETTERS = ["P", "N", "B", "R", "Q", "K"];
 const PIECE_GLYPHS = {
@@ -289,7 +290,7 @@ function parseCgr(arrayBuffer) {
   const gameId = dv.getUint32(24, true);
   const seed = dv.getBigUint64(28, true);
   const crc = dv.getUint32(36, true);
-  if (version !== 2) throw new Error("Unsupported replay shard version " + version + ".");
+  if (version !== 3) throw new Error("Unsupported replay shard version " + version + " (expected v3: 20-plane/820-byte records).");
   if (headerSize !== HEADER_SIZE) throw new Error("Unexpected header size " + headerSize + ".");
   if (recordSize !== RECORD_SIZE) throw new Error("Unexpected record size " + recordSize + ".");
   const expectedSize = HEADER_SIZE + recordSize * count;
@@ -301,12 +302,12 @@ function parseCgr(arrayBuffer) {
   let recordChecksumsOk = true;
   for (let i = 0; i < count; i++) {
     const base = HEADER_SIZE + i * RECORD_SIZE;
-    const flags = dv.getUint8(base + 579);
+    const flags = dv.getUint8(base + ENCODED_BYTES + 131);
     const blackToMove = (flags & 1) !== 0;
     const policy = [];
     for (let k = 0; k < 32; k++) {
-      const idx = dv.getUint16(base + 448 + k * 2, true);
-      const prob = dv.getUint16(base + 512 + k * 2, true);
+      const idx = dv.getUint16(base + ENCODED_BYTES + k * 2, true);
+      const prob = dv.getUint16(base + ENCODED_BYTES + 64 + k * 2, true);
       if (idx === INVALID_POLICY_INDEX) break;
       const move = decodePolicyIndex(idx, blackToMove);
       policy.push({
@@ -322,9 +323,9 @@ function parseCgr(arrayBuffer) {
     // Keep policy sorted by descending probability (it already is in the format).
     policy.sort((a, b) => b.prob - a.prob);
 
-    // Replay v2 legal-move set at offsets 588..1103.
-    const legalMoveCount = dv.getUint16(base + 588, true);
-    const reserved = dv.getUint16(base + 590, true);
+    // Replay v3 legal-move set at offsets 300..815 (ENCODED_BYTES + 140).
+    const legalMoveCount = dv.getUint16(base + ENCODED_BYTES + 140, true);
+    const reserved = dv.getUint16(base + ENCODED_BYTES + 142, true);
     if (reserved !== 0) throw new Error("Record " + i + " has non-zero reserved field.");
     if (legalMoveCount > MAX_LEGAL_MOVES) {
       throw new Error("Record " + i + " legalMoveCount " + legalMoveCount + " exceeds " + MAX_LEGAL_MOVES + ".");
@@ -332,7 +333,7 @@ function parseCgr(arrayBuffer) {
     const legalMoves = [];
     const legalSet = new Set();
     for (let k = 0; k < MAX_LEGAL_MOVES; k++) {
-      const idx = dv.getUint16(base + 592 + k * 2, true);
+      const idx = dv.getUint16(base + ENCODED_BYTES + 144 + k * 2, true);
       if (k < legalMoveCount) {
         if (idx === INVALID_POLICY_INDEX || idx > MAX_POLICY_INDEX) {
           throw new Error("Record " + i + " has invalid active legal index " + idx + ".");
@@ -363,15 +364,15 @@ function parseCgr(arrayBuffer) {
 
     records.push({
       index: i,
-      planes: u8.subarray(base, base + 448),
+      planes: u8.subarray(base, base + ENCODED_BYTES),
       policy,
-      value: dv.getInt8(base + 576),
-      ply: dv.getUint16(base + 577, true),
+      value: dv.getInt8(base + ENCODED_BYTES + 128),
+      ply: dv.getUint16(base + ENCODED_BYTES + 129, true),
       flags,
       blackToMove,
       adjudicated: (flags & 2) !== 0,
-      gameId: dv.getUint32(base + 580, true),
-      generation: dv.getUint32(base + 584, true),
+      gameId: dv.getUint32(base + ENCODED_BYTES + 132, true),
+      generation: dv.getUint32(base + ENCODED_BYTES + 136, true),
       legalMoveCount,
       legalMoves,
       recordCrc,
@@ -389,7 +390,7 @@ function parseCgr(arrayBuffer) {
 }
 
 // ---------------------------------------------------------------------------
-// Board decoding from the 56-plane encoding
+// Board decoding from the 20-plane encoding (planes 0..11 = current board)
 // ---------------------------------------------------------------------------
 function decodeBoard(record) {
   // board[sq] = { piece: 'P'..'K', color: 'w'|'b' } or null; sq 0 = a1.
@@ -423,7 +424,7 @@ function planeHasAnyBit(planes, plane) {
 function enPassantSquare(record) {
   const planes = record.planes;
   for (let r = 0; r < 8; r++) {
-    const byte = planes[52 * 8 + r];
+    const byte = planes[16 * 8 + r]; // plane 16 = en-passant target (20-plane layout)
     if (!byte) continue;
     for (let f = 0; f < 8; f++) {
       if (byte & (1 << f)) {
@@ -709,14 +710,14 @@ function renderPlyInfo() {
   const planes = rec.planes;
   const ep = enPassantSquare(rec);
   const rights = [];
-  if (planeHasAnyBit(planes, 48)) rights.push("current kingside");
-  if (planeHasAnyBit(planes, 49)) rights.push("current queenside");
-  if (planeHasAnyBit(planes, 50)) rights.push("opponent kingside");
-  if (planeHasAnyBit(planes, 51)) rights.push("opponent queenside");
+  if (planeHasAnyBit(planes, 12)) rights.push("current kingside");
+  if (planeHasAnyBit(planes, 13)) rights.push("current queenside");
+  if (planeHasAnyBit(planes, 14)) rights.push("opponent kingside");
+  if (planeHasAnyBit(planes, 15)) rights.push("opponent queenside");
   const flags = [];
   if (rec.adjudicated) flags.push("adjudicated at ply cap");
-  if (planeHasAnyBit(planes, 53)) flags.push("halfmove clock >= 50");
-  if (planeHasAnyBit(planes, 54)) flags.push("repeated position");
+  if (planeHasAnyBit(planes, 17)) flags.push("halfmove clock >= 50");
+  if (planeHasAnyBit(planes, 18)) flags.push("repeated position");
   const rows = [
     ["Ply", rec.ply + " (record " + rec.index + ")"],
     ["Side to move", rec.blackToMove ? "Black" : "White"],

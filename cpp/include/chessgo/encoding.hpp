@@ -92,7 +92,7 @@ std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& vi
                                                 int topK = 32);
 
 // Returns every legal root move's canonical policy index in ascending order.
-// Self-play stores this full legal list (replay v2) alongside the top-k target
+// Self-play stores this full legal list (replay v3) alongside the top-k target
 // so the trainer can compute cross-entropy over all legal moves without
 // re-deriving move legality. Throws std::runtime_error if visits contain more
 // than kMaxLegalMoves moves.

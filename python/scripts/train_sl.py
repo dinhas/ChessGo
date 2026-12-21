@@ -2,7 +2,7 @@
 """Epoch-oriented supervised-learning (SL) trainer optimised for CPU speed.
 
 Reuses Chessgo's existing ``ChessNet``, ``Trainer``, checkpoint format
-(``chessgo-checkpoint-v1``), ``SLDataset`` (replay-v2 shards), and ``StateStore``.
+(``chessgo-checkpoint-v1``), ``SLDataset`` (replay-v3 shards), and ``StateStore``.
 Every saved checkpoint (``best.pt`` / ``last.pt``) can be used directly for:
   * Neural UCI play (``python python/scripts/play_uci.py --checkpoint best.pt``)
   * Match evaluation (``chessgo-match`` + ``serve_model.py``)
@@ -186,25 +186,15 @@ def _evaluate_validation(
     return out
 
 
-def _kaggle_secret(key: str) -> str | None:
-    try:
-        from kaggle_secrets import UserSecretsClient  # type: ignore
-
-        return UserSecretsClient().get_secret(key)
-    except Exception:
-        return None
-
-
 def _resolve_hf_token(explicit: str | None) -> str | None:
+    # Token sources only: explicit --hf-token argument or environment variables.
+    # (No Kaggle Secrets lookup: paste the token into the environment / pass
+    # --hf-token in the private run environment; never commit a real token.)
     if explicit:
         return explicit
     for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "CHESSGO_HF_TOKEN"):
         if os.environ.get(name):
             return os.environ[name]
-    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "CHESSGO_HF_TOKEN"):
-        secret = _kaggle_secret(name)
-        if secret:
-            return secret
     return None
 
 

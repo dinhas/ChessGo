@@ -13,10 +13,12 @@
   and records a code/version identifier (``CODE_VERSION``).
 * Schedule: linear warmup + cosine decay to ``lr_min`` as a pure function of the
   global optimizer step, so stateless sessions resume deterministically.
-* Policy loss: cross-entropy over the full legal-move set stored in replay v2;
+* Policy loss: cross-entropy over the full legal-move set stored in replay v3;
   legal moves outside the sparse top-32 target receive target probability 0
-  (see docs/replay.md and ADR-004).
-* Value loss: 3-way cross-entropy against the game outcome (WDL) for regular
+  (see docs/replay.md and ADR-004). Targets may be one-hot (PGN imports) or a
+  soft top-k distribution (FEN/Stockfish imports, ``fillMultiPolicy``).
+* Value loss: 3-way cross-entropy against the stored WDL target (game outcome
+  for PGN imports; engine cp-threshold WDL for FEN imports) for regular
   positions; adjudicated ``max_plies`` records are excluded/downweighted by
   ``adjudicated_value_weight``.
 * Training steps per generation are dynamic: ``replay_ratio`` presentations of

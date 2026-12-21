@@ -1,7 +1,7 @@
 # Position encoding and policy index (format v1)
 
 The C++ encoder is authoritative: self-play, replay records and the neural
-inference protocol all carry its 448-byte bit-packed positions and its 16-bit
+inference protocol all carry its 160-byte bit-packed positions and its 16-bit
 policy indices. Python decodes those bytes for training and tests; it never
 re-encodes a board of its own. Constants live in
 `cpp/include/chessgo/encoding.hpp`, `cpp/src/encoding.cpp` and
@@ -122,12 +122,12 @@ into the sparse training target stored in replay (`topK = 32`):
 5. Unused slots are `policyIndex = 0xFFFF`, `policyProbability = 0`.
 
 The trainer divides stored probabilities by `65535.0`, renormalises over the
-valid slots, maps them onto the full legal-move set stored in replay v2 (all
+valid slots, maps them onto the full legal-move set stored in replay v3 (all
 other legal moves get target probability `0`), and computes cross-entropy over
 all legal moves (see `docs/replay.md` and ADR-004/ADR-007).
 
 Self-play also stores the **full legal-move list** for each position in replay
-v2 via `makeLegalMoveIndices(visits, perspective)`: it maps every legal root
+v3 via `makeLegalMoveIndices(visits, perspective)`: it maps every legal root
 move to its canonical 16-bit policy index, sorts it, rejects duplicates and
 rejects more than `kMaxLegalMoves` (256) entries. Python consumes this list as
 `legal_move_count` / `legal_move_index` and never derives legal moves itself.
@@ -136,8 +136,8 @@ rejects more than `kMaxLegalMoves` (256) entries. Python consumes this list as
 
 `python/chessgo/encoding.py` provides:
 
-- `pack_planes(planes) -> bytes`, `unpack_planes(bytes) -> (56, 8, 8)`,
-  `unpack_planes_batch(bytes_array) -> (N, 56, 8, 8)`;
+- `pack_planes(planes) -> bytes`, `unpack_planes(bytes) -> (20, 8, 8)`,
+  `unpack_planes_batch(bytes_array) -> (N, 20, 8, 8)`;
 - `encode_policy_index(from_sq, to_sq, promo_class)` and
   `decode_policy_index(index)` (oriented squares, same fields as C++);
 - constants for plane count, byte count and policy ranges in

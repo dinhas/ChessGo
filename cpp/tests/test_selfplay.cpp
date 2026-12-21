@@ -98,7 +98,7 @@ void checkRecordInvariants(const ReplayRecord& record, std::size_t ply, int game
     }
     CHECK_EQ(static_cast<int>(record.value), expectedValue);
 
-    // Full legal-move list from MCTS root statistics (replay v2).
+    // Full legal-move list from MCTS root statistics (replay v3).
     CHECK_EQ(record.reserved, static_cast<std::uint16_t>(0));
     CHECK(record.legalMoveCount > 0);
     CHECK(static_cast<int>(record.legalMoveCount) <= kReplayMaxLegalMoves);

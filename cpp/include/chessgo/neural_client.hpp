@@ -12,7 +12,7 @@ namespace chessgo {
 
 // Length-prefixed little-endian protocol shared with python/chessgo/protocol.py:
 //   request  = magic u32, version u32, batch u32, model_id u32,
-//              per position: 448 plane bytes, legal_count u16, legal indices u16[]
+//              per position: 160 plane bytes (kEncodedBytes), legal_count u16, legal indices u16[]
 //   response = magic u32, version u32, batch u32,
 //              per position: value f32, legal_count u16, probabilities f32[]
 inline constexpr std::uint32_t kNeuralMagic = 0x314E4743;  // bytes "CGN1"

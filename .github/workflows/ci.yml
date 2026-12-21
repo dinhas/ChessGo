@@ -103,6 +103,19 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      # Downloadable binaries for local/UI use (Actions run → Artifacts).
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: chessgo-windows-x64
+          path: |
+            build/Release/chessgo-uci.exe
+            build/Release/chessgo-match.exe
+            build/Release/chessgo-selfplay.exe
+            build/Release/chessgo-slimport.exe
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Full C++ test suite
         run: ./build/Release/chessgo-tests.exe
 

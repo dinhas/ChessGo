@@ -178,6 +178,31 @@ def main(argv: list[str] | None = None) -> int:
         expect(move != "0000", "engine did not recover after illegal move", engine)
         print("[ok] illegal move recovery")
 
+        # GUI extension queries: legals/fen/status describe the current position.
+        engine.send("position startpos moves e2e4")
+        legals_line = engine.wait_for(lambda text: text.startswith("legalmoves:"), "legalmoves reply")
+        legal_moves = legals_line.split(":", 1)[1].split()
+        expect(len(legal_moves) == 20, f"expected 20 legal moves after e2e4, got {len(legal_moves)}", engine)
+        expect("e7e5" in legal_moves, "e7e5 missing from legal moves after e2e4", engine)
+        engine.send("fen")
+        fen_line = engine.wait_for(lambda text: text.startswith("fen:"), "fen reply")
+        expect(
+            fen_line.startswith("fen: rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq"),
+            f"unexpected fen after e2e4: {fen_line}",
+            engine,
+        )
+        engine.send("status")
+        status_line = engine.wait_for(lambda text: text.startswith("status:"), "status reply")
+        expect(status_line == "status: playing", f"expected playing status, got {status_line}", engine)
+        engine.send("position fen rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3")
+        engine.send("status")
+        mate_line = engine.wait_for(lambda text: text.startswith("status:"), "mate status reply")
+        expect(mate_line == "status: checkmate", f"expected checkmate status, got {mate_line}", engine)
+        engine.send("legalmoves")
+        mate_legals = engine.wait_for(lambda text: text.startswith("legalmoves:"), "mate legals reply")
+        expect(mate_legals == "legalmoves:", f"expected no legal moves when mated, got {mate_legals}", engine)
+        print("[ok] legalmoves/fen/status extension queries")
+
         # stop must terminate an unbounded search and still emit bestmove.
         engine.send("position startpos")
         engine.send("go infinite")

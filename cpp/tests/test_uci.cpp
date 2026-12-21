@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -219,6 +220,54 @@ TEST(uci_limits_from_go) {
         const SearchLimits limits = limitsFromGo(params, Color::WHITE);
         CHECK_EQ(limits.maxSimulations, 10);
         CHECK_EQ(limits.timeMs, 0);
+    }
+}
+
+TEST(uci_gui_extension_lines_startpos) {
+    using chessgo::uci::fenLine;
+    using chessgo::uci::legalMovesLine;
+    using chessgo::uci::statusLine;
+
+    const Game game;
+    const std::string legals = legalMovesLine(game);
+    CHECK(legals.rfind("legalmoves:", 0) == 0);
+    const auto moves = chessgo::uci::splitWhitespace(legals.substr(std::string("legalmoves:").size()));
+    CHECK_EQ(moves.size(), static_cast<std::size_t>(20));
+    CHECK(std::find(moves.begin(), moves.end(), "e2e4") != moves.end());
+    CHECK(std::find(moves.begin(), moves.end(), "g1f3") != moves.end());
+    CHECK_EQ(fenLine(game), std::string("fen: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+    CHECK_EQ(statusLine(game), std::string("status: playing"));
+}
+
+TEST(uci_gui_extension_lines_terminal_and_promo) {
+    using chessgo::uci::legalMovesLine;
+    using chessgo::uci::statusLine;
+
+    {
+        // Fool's mate final position: side to move (white) is checkmated.
+        const Game mate("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3");
+        CHECK_EQ(legalMovesLine(mate), std::string("legalmoves:"));
+        CHECK_EQ(statusLine(mate), std::string("status: checkmate"));
+    }
+    {
+        // Stalemate: black to move, not in check, no legal moves.
+        const Game stale("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+        CHECK_EQ(legalMovesLine(stale), std::string("legalmoves:"));
+        CHECK_EQ(statusLine(stale), std::string("status: stalemate"));
+    }
+    {
+        // Promotion position exposes all four promotion choices.
+        const Game promo("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        const std::string legals = legalMovesLine(promo);
+        for (const char* suffix : {"a7a8q", "a7a8r", "a7a8b", "a7a8n"}) {
+            CHECK(legals.find(suffix) != std::string::npos);
+        }
+        CHECK_EQ(statusLine(promo), std::string("status: playing"));
+    }
+    {
+        // Side to move in check but with legal replies reports "check".
+        const Game check("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1");
+        CHECK_EQ(statusLine(check), std::string("status: check"));
     }
 }
 

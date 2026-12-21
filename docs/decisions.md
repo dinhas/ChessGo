@@ -657,3 +657,49 @@ reusable for both SL and RL.
   controlled by source metadata, game-level splits and validation/eval isolation.
 - The pipeline can produce a playable v1 even without RL compute; optional RL
   is evaluated strictly against a frozen SL baseline.
+
+## ADR-010 — Local web UI over UCI, with C++-authoritative extension queries (2026-12-20)
+
+### Context
+
+Chessgo is playable only through third-party UCI GUIs or the terminal. We want
+a first-party local UI to play the trained bot and watch checkpoint-vs-
+checkpoint games, with legal-move hints — without weakening the standing rule
+that C++ owns legality/encoding and Python never derives legal moves
+(ADR-007/009, PLAN §5.9), and without rewriting the engine in another language.
+
+### Decision
+
+1. **Web UI, local process.** React + Vite + TypeScript frontend
+   (`ui/frontend/`, board via MIT-licensed `react-chessboard`; the GPL-3.0
+   lichess `chessground` was rejected on license grounds) served by a small
+   Python FastAPI backend (`python/chessgo/ui_server.py`, launcher
+   `python/scripts/play_ui.py`; UI-only deps isolated in
+   `python/requirements-ui.txt`).
+2. **UCI is the only engine interface.** The backend spawns real
+   `chessgo-uci --evaluator neural` subprocesses (one per colour in
+   bot-vs-bot; checkpoint → `model_id` on the existing multi-model CGN1
+   `InferenceServer`). No search, encoding or legality moves into Python/JS.
+3. **Three non-standard UCI extension queries** in `chessgo-uci`:
+   `legalmoves`, `fen`, `status` — replies generated from the engine's own
+   `Game` (legal move list, exact FEN, terminal classification, plus a
+   side-to-move-in-check flag). GUIs use them for hint dots, board position
+   and game-end banners. Unknown commands remain ignored per UCI convention,
+   so stock GUIs are unaffected.
+4. **Browser chess.js is display-only** (SAN move list, captured pieces). It
+   never validates a move or ends a game; every played move is re-synced
+   through C++ (`position … moves …`) and illegal lines are rejected by the
+   engine's `info string error` path.
+5. **Batch matches stay headless** via the existing `chessgo-match` +
+   `match_runner.py` (aggregate score/CI/Elo). Recording move lists in match
+   details for UI replay is deferred until the match binary emits them.
+
+### Consequences
+
+- Playing/watching needs a current `chessgo-uci` build (extension queries)
+  and, for trained play, a checkpoint; the material placeholder remains the
+  labelled fallback. Older binaries fail loudly (timeout → "rebuild" hint).
+- The UI is a pure consumer: encoding, replay v2 and the CGN1 protocol are
+  untouched, and `play_uci.py` remains the terminal/GUI launch path.
+- One active game per backend process (local single-user tool); concurrency
+  beyond that is out of scope until needed.

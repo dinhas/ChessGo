@@ -125,6 +125,30 @@ SearchLimits limitsFromGo(const GoParams& params, Color sideToMove) {
     return limits;
 }
 
+std::string legalMovesLine(const Game& game) {
+    std::string line = "legalmoves:";
+    for (const Move move : game.legalMoves()) {
+        line += ' ';
+        line += Game::moveToUci(move);
+    }
+    return line;
+}
+
+std::string fenLine(const Game& game) {
+    return "fen: " + game.fen();
+}
+
+std::string statusLine(const Game& game) {
+    const TerminalStatus terminal = game.terminalStatus();
+    if (terminal.isTerminal) {
+        return std::string("status: ") + toString(terminal.reason);
+    }
+    if (game.board().inCheck()) {
+        return "status: check";
+    }
+    return "status: playing";
+}
+
 UciEngine::UciEngine(std::istream& in, std::ostream& out)
     : in_(in), out_(out), game_(), history_(game_.board()), evaluator_(), mcts_(evaluator_), batched_(false),
       batchSize_(1) {}
@@ -292,6 +316,14 @@ void UciEngine::handleLine(const std::vector<std::string>& tokens) {
         handleGo(tokens);
     } else if (command == "stop") {
         stopRequested_.store(true, std::memory_order_relaxed);
+    } else if (command == "legalmoves") {
+        // Read-only query over game_, which only the main thread mutates (and
+        // only after stopping any search), so this is safe during a search.
+        send(legalMovesLine(game_));
+    } else if (command == "fen") {
+        send(fenLine(game_));
+    } else if (command == "status") {
+        send(statusLine(game_));
     }
     // "quit" is handled in run(); unknown commands are ignored as UCI requires.
 }

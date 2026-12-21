@@ -1,0 +1,5 @@
+# Web UI only (python/scripts/play_ui.py). Kept separate from
+# requirements.txt so Kaggle training environments stay lean.
+-r requirements.txt
+fastapi>=0.110
+uvicorn[standard]>=0.29

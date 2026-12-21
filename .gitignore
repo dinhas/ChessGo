@@ -5,6 +5,10 @@ cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 
+# Web UI (ui/frontend): installed deps and build output are regenerable
+node_modules/
+ui/frontend/dist/
+
 # Python
 __pycache__/
 *.py[cod]

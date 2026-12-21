@@ -45,8 +45,19 @@ GoParams parseGo(const std::vector<std::string>& tokens);
 // clock budget when wtime/btime are provided. Bare "go" defaults to 1 second.
 SearchLimits limitsFromGo(const GoParams& params, Color sideToMove);
 
-// Minimal Phase-1 UCI front end ("uci", "isready", "ucinewgame", "position",
-// "go", "stop", "quit"). Search runs on a worker thread so "stop" and "isready"
+// Non-standard Chessgo UCI extension replies describing the current position
+// (set by "position"). "legalmoves:" lists every legal move in UCI coordinate
+// form (including promotion suffixes), "fen:" is the exact FEN, and "status:"
+// is one of playing/check/checkmate/stalemate/insufficient_material/
+// fifty_move_rule/threefold_repetition. These keep legality and game-end
+// classification authoritative in C++ for GUIs (see docs/ui.md).
+std::string legalMovesLine(const Game& game);
+std::string fenLine(const Game& game);
+std::string statusLine(const Game& game);
+
+// Minimal UCI front end ("uci", "isready", "ucinewgame", "position", "go",
+// "stop", "quit") plus the "legalmoves"/"fen"/"status" GUI extension queries
+// described above. Search runs on a worker thread so "stop" and "isready"
 // stay responsive. The evaluator is the placeholder MaterialEvaluator until the
 // neural inference bridge replaces it in Phase 2.
 class UciEngine {

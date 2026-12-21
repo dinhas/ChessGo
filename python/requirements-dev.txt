@@ -1,2 +1,4 @@
 -r requirements.txt
+-r requirements-ui.txt
 pytest>=8.0
+httpx>=0.27

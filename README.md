@@ -303,3 +303,18 @@ The UCI binary currently uses the Phase 1 placeholder evaluator, so it is a
 material-grabbing toy rather than a strong engine. The v1 plan adds neural
 evaluation through the existing inference server/launcher and ships a trained
 SL checkpoint with the engine; see `PLAN.md` Phase 4 and ADR-009.
+
+### Web UI (play the bot / bot-vs-bot / batch matches)
+
+```sh
+python -m pip install -r python/requirements-ui.txt
+cd ui/frontend && npm install && npm run build && cd ../..
+python python/scripts/play_ui.py --model-a runs/sl_mini_cpu/best.pt
+# → http://127.0.0.1:8911
+```
+
+The browser UI (`ui/frontend/` + `python/chessgo/ui_server.py`, ADR-010,
+[`docs/ui.md`](docs/ui.md)) spawns real `chessgo-uci` engines: play a trained
+checkpoint with C++-authoritative legal-move hints, watch two checkpoints duel
+live, or run batch `chessgo-match` statistics. Needs a current `chessgo-uci`
+build (the `legalmoves`/`fen`/`status` extension queries) — see `docs/ui.md`.

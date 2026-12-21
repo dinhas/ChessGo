@@ -37,11 +37,12 @@ def main() -> int:
 
     checkpoint = os.environ.get("CHESSGO_CHECKPOINT") or str(REPO_ROOT / "models" / "best.pt")
     argv = ["--checkpoint", checkpoint, "--device", os.environ.get("CHESSGO_DEVICE", "cpu")]
-    # MCTS leaves per neural RPC (play_uci --batch, default 4). Larger batches
-    # usually raise CPU inference throughput for a single game; override with
-    # $env:CHESSGO_BATCH=16 before launching lichess-bot.
-    if os.environ.get("CHESSGO_BATCH"):
-        argv += ["--batch", os.environ["CHESSGO_BATCH"]]
+    # MCTS leaves per neural RPC (play_uci --batch, library default 4).
+    # Measured on the dev laptop (5s search): batch 4 -> ~230 nodes,
+    # batch 16 -> ~480, batch 32 -> ~544 (inference-bound single game, so
+    # bigger batches amortize the forward pass). Default 32 here; override
+    # with $env:CHESSGO_BATCH before launching lichess-bot.
+    argv += ["--batch", os.environ.get("CHESSGO_BATCH", "32")]
     uci_bin = os.environ.get("CHESSGO_UCI") or str(REPO_ROOT / "build" / "Release" / "chessgo-uci.exe")
     if Path(uci_bin).is_file():
         argv += ["--uci-bin", uci_bin]

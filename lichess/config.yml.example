@@ -52,6 +52,9 @@ challenge:
     - blitz
     - rapid
     - classical
+    - correspondence
+  min_base: 300                     # seconds: reject sub-5-minute games (5-min blitz is the floor)
+  max_base: 1800                    # seconds: accept normal games up to 30-min base
   modes:
     - casual                        # NEVER rated during testing
 

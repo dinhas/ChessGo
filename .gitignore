@@ -46,6 +46,13 @@ checkpoints/
 engines/
 third_party/bin/
 
+# Lichess testing: bot token config and the external lichess-bot clone are
+# local-only (tokens must never enter git — see lichess/README.md).
+lichess/config.yml
+lichess/lichess-bot/
+lichess/*.pgn
+game_records/
+
 # Local compiled artifacts / caches
 *.o
 *.obj

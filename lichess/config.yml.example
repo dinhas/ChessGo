@@ -1,0 +1,62 @@
+# lichess-bot test configuration — FREE testing only (laptop-hosted).
+#
+# Copy to config.yml (gitignored — it holds your bot token, never commit it):
+#   Copy-Item lichess/config.yml.example lichess/config.yml
+# Then replace the token placeholder below.
+#
+# Setup steps are in lichess/README.md. Summary:
+#   1. Create a THROWAWAY lichess account (bot upgrade is irreversible —
+#      never upgrade your main account) and upgrade it to a BOT account
+#      before it plays any games.
+#   2. Create an OAuth token for it (lichess.org/account/oauth/token,
+#      description "Chessgo test bot", all bot scopes / bot:play).
+#   3. Run lichess-bot (cloned into lichess/lichess-bot or pip-installed)
+#      from the repo root:  python lichess-bot.py --config lichess/config.yml
+#      (adjust path if you installed lichess-bot elsewhere)
+#   4. From your MAIN account, send the bot account a casual (unrated)
+#      challenge. Laptop must stay on and online while it plays.
+
+token: "lp_xxxxxxxxxxxxxxxxxxxx"    # <-- your throwaway bot account's OAuth token (shown once at creation)
+url: "https://lichess.org/"
+
+engine:
+  dir: "./lichess"                  # relative to where you launch lichess-bot (repo root)
+  name: "chessgo_engine.py"         # wrapper: inference server + real chessgo-uci
+  interpreter: "python"
+  # interpreter_options come BEFORE the engine name, so leave empty (the
+  # wrapper hardcodes checkpoint/binary paths; override via env vars
+  # CHESSGO_CHECKPOINT / CHESSGO_UCI / CHESSGO_DEVICE if needed).
+  protocol: "uci"
+  ponder: false                     # our UCI ignores ponder; keep it off (less laptop CPU)
+  debug: false
+
+  uci_options:
+    Move Overhead: 100              # ms safety margin under the clock
+    # Fixed thinking time per move instead of using the game clock.
+    # Handy on this laptop's CPU inference; remove to let chessgo-uci
+    # allocate time from wtime/btime itself (slow for bullet/blitz).
+    go_commands:
+      movetime: 1500
+
+abort_time: 30
+move_overhead: 2000
+max_takebacks_accepted: 0
+
+challenge:
+  concurrency: 1                    # one game at a time (laptop CPU)
+  accept_bot: false                 # test vs your main account only
+  preference: "human"
+  variants:
+    - standard
+  time_controls:                    # long enough that CPU inference won't flag
+    - rapid
+    - classical
+  modes:
+    - casual                        # NEVER rated during testing
+
+matchmaking:
+  allow_matchmaking: false          # don't challenge strangers while testing
+
+greeting:
+  hello: "Hi! I'm {me} (Chessgo test bot). Good luck!"
+  goodbye: "Good game!"

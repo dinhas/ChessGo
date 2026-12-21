@@ -43,7 +43,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .constants import MAX_POLICY_INDEX
+from dataclasses import replace as _dataclass_replace
+
+from .constants import INPUT_PLANES, MAX_POLICY_INDEX, featureset_for_planes
 from .model import ChessNet, ModelConfig, build_model, gather_action_logits
 
 CHECKPOINT_FORMAT = "chessgo-checkpoint-v1"
@@ -52,6 +54,9 @@ CHECKPOINT_FORMAT = "chessgo-checkpoint-v1"
 # checkpoints without this field load with ``code_version=None``.
 # v2: 20-plane no-history featureset (ADR-011) — 56-plane checkpoints/shards
 # are incompatible and resume is rejected by shape/config validation.
+# (The string is unchanged by the dual-featureset inference support: legacy
+# 56-plane checkpoints still load for *inference/matching* via
+# load_model_from_checkpoint, they just cannot resume 20-plane training.)
 CODE_VERSION = "chessgo-council-3456-v2"
 
 # Train-config fields that define optimizer dynamics. On strict checkpoint
@@ -187,6 +192,18 @@ def seed_everything(seed: int) -> np.random.Generator:
     return make_rng(seed)
 
 
+def _strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Remove the ``_orig_mod.`` prefix ``torch.compile`` adds to state-dict keys.
+
+    Checkpoints must always store clean keys so a checkpoint saved from a
+    compiled model still loads into a plain ``ChessNet`` (and vice versa the
+    next run compiles *after* loading). Non-compiled dicts pass through.
+    """
+    if state_dict and all(key.startswith("_orig_mod.") for key in state_dict):
+        return {key[len("_orig_mod.") :]: value for key, value in state_dict.items()}
+    return state_dict
+
+
 class Trainer:
     def __init__(
         self,
@@ -203,6 +220,13 @@ class Trainer:
         self.model_config = model_config or ModelConfig()
         self.train_config = train_config or TrainConfig()
         self.device = resolve_device(device)
+        if self.device.type == "cuda":
+            # TF32 tensor cores + cuDNN autotuning for the fixed-shape 8x8
+            # convolutions. This process may also host the inference server
+            # (orchestrator), which benefits equally. CPU path is untouched.
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
         if memory_format not in ("contiguous", "channels_last"):
             raise ValueError(f"memory_format must be 'contiguous' or 'channels_last', got {memory_format!r}")
         self.memory_format = memory_format
@@ -750,7 +774,7 @@ class Trainer:
             "amp_skipped_steps": int(self.amp_skipped_steps),
             "model_config": self.model_config.to_dict(),
             "train_config": self.train_config.to_dict(),
-            "model_state": self.model.state_dict(),
+            "model_state": _strip_orig_mod_prefix(self.model.state_dict()),
             "optimizer_state": self.optimizer.state_dict(),
             "scaler_state": self.scaler.state_dict(),
             "amp_enabled": self.use_amp,
@@ -826,7 +850,7 @@ class Trainer:
                     "checkpoint train_config optimizer fields do not match current config: "
                     f"{mismatches} (saved, current); retune sampling fields only, or start a fresh run"
                 )
-        self.model.load_state_dict(payload["model_state"], strict=True)
+        self.model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
@@ -913,7 +937,7 @@ class Trainer:
                 "init checkpoint model_config does not match current config: "
                 f"saved={saved_model_config} current={self.model_config.to_dict()}"
             )
-        self.model.load_state_dict(payload["model_state"], strict=True)
+        self.model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
@@ -932,14 +956,43 @@ class Trainer:
         }
 
 
+def infer_input_planes(payload: dict[str, Any]) -> int:
+    """Featureset width of a checkpoint payload.
+
+    The stem weight shape is authoritative: checkpoints saved before
+    ``ModelConfig.input_planes`` existed (e.g. legacy 56-plane SL models) do
+    not record the field, but their first convolution still has
+    ``in_channels`` planes.
+    """
+    state = payload.get("model_state") or {}
+    stem = state.get("stem.weight") if isinstance(state, dict) else None
+    if stem is not None and len(getattr(stem, "shape", ())) == 4:
+        return int(stem.shape[1])
+    return int((payload.get("model_config") or {}).get("input_planes", INPUT_PLANES))
+
+
 def load_model_from_checkpoint(path: str | os.PathLike[str], device: str | torch.device = "cpu") -> ChessNet:
-    """Build a fresh eval-mode network from a checkpoint (for the inference server)."""
+    """Build a fresh eval-mode network from a checkpoint (for the inference server).
+
+    Works for both featuresets: a legacy 56-plane checkpoint builds a
+    56-plane network, a current checkpoint builds a 20-plane network, so one
+    inference server can hold an old and a new model at once.
+    """
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"not a {CHECKPOINT_FORMAT} checkpoint: {path}")
-    model = build_model(ModelConfig.from_dict(payload["model_config"]))
-    model.load_state_dict(payload["model_state"], strict=True)
-    model.to(resolve_device(device))
+    config = ModelConfig.from_dict(payload["model_config"])
+    inferred = infer_input_planes(payload)
+    if config.input_planes != inferred:
+        config = _dataclass_replace(config, input_planes=inferred)
+    model = build_model(config)
+    model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+    resolved = resolve_device(device)
+    model.to(resolved)
+    if resolved.type == "cuda":
+        # cuDNN prefers NHWC for these convolutions; CPU inference keeps the
+        # default contiguous layout (measured equivalent there).
+        model.to(memory_format=torch.channels_last)
     model.eval()
     return model
 
@@ -948,6 +1001,11 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"not a {CHECKPOINT_FORMAT} checkpoint: {path}")
+    input_planes = infer_input_planes(payload)
+    try:
+        featureset: str | None = featureset_for_planes(input_planes)
+    except ValueError:
+        featureset = None
     return {
         "format": payload["format"],
         "code_version": payload.get("code_version"),
@@ -958,4 +1016,6 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         "model_config": payload.get("model_config", {}),
         "train_config": payload.get("train_config", {}),
         "extra": payload.get("extra", {}),
+        "input_planes": input_planes,
+        "featureset": featureset,
     }

@@ -23,6 +23,13 @@ struct MctsConfig {
     // the parent estimate instead of neutral.
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
+    // Terminal checkmate values are discounted by plies from the root when
+    // backed up: effective = sign * mateDiscount^depth (depth 0 at the root).
+    // Values in (0, 1) prefer faster mates and delaying losses; 1.0 (the
+    // default, so library/test behaviour is unchanged) disables the reward
+    // shaping. Session/CLI layers set 0.99 for self-play, eval and UCI play.
+    // Non-finite or out-of-range values are treated as 1.0.
+    float mateDiscount = 1.0f;
     // Dirichlet root noise for self-play exploration (used by addDirichletNoise()).
     float dirichletAlpha = 0.3f;
     float dirichletEpsilon = 0.25f;
@@ -67,8 +74,12 @@ class MCTS {
 
     // Discards the tree and starts from the given position. The board's move
     // history (for repetition detection) is preserved when a Board is passed.
-    // Encoding is single-position (no history — ADR-011).
     void reset(const Board& board);
+    // Same, but with an explicit 4-ply history for the legacy encoder. The
+    // history is expected to contain the current board as its newest snapshot;
+    // an empty history is filled with the board. Current-featureset evaluators
+    // ignore it, so callers may always pass the real game history.
+    void reset(const Board& board, const PositionHistory& history);
     void reset(std::string_view fen = kStartFen);
 
     void seed(std::uint64_t seed) noexcept { rng_.seed(seed); }
@@ -112,6 +123,7 @@ class MCTS {
    private:
     struct Node {
         Board board;
+        PositionHistory history;
         Move move = Move(Move::NO_MOVE);  // move that led to this node from its parent
         int parent = -1;
         std::vector<int> children;  // indices into tree_

@@ -665,6 +665,7 @@ class SessionRunner:
             session_salt=self.session_number,
             fpu_reduction=sp.fpu_reduction,
             fpu_value=sp.fpu_value,
+            mate_discount=sp.mate_discount,
             concurrent_games=sp.concurrent_games,
         )
         server_before = self.server.stats()
@@ -879,6 +880,7 @@ class SessionRunner:
                 c_puct=ev.c_puct,
                 fpu_reduction=ev.fpu_reduction,
                 fpu_value=ev.fpu_value,
+                mate_discount=ev.mate_discount,
                 max_plies=ev.max_plies,
                 opening_plies=ev.opening_plies,
                 seed=seed,
@@ -886,6 +888,10 @@ class SessionRunner:
                 details_out=local_path.with_suffix(".jsonl"),
                 timeout_seconds=min(ev.timeout_seconds, max(MIN_PHASE_SECONDS, remaining)),
             )
+            def _server_featureset(mid: int) -> int | None:
+                probe = getattr(self.server, "model_input_planes", None)
+                return int(probe(mid)) if callable(probe) else None
+
             candidate = MatchSide(
                 kind="neural",
                 host="127.0.0.1",
@@ -893,7 +899,12 @@ class SessionRunner:
                 model_id=MODEL_LATEST,
                 visits=int(visits),
                 timeout_ms=60000,
+                featureset=_server_featureset(MODEL_LATEST),
             )
+            if opponent.kind == "neural":
+                # Champion may carry the legacy featureset if it predates the
+                # current training featureset; encode each side its own way.
+                opponent.featureset = _server_featureset(opponent.model_id)
             try:
                 result = run_match(self.binaries.match, candidate, opponent, settings)
             except RuntimeError as error:

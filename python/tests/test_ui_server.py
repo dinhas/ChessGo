@@ -27,6 +27,7 @@ from chessgo.ui_server import (  # noqa: E402
     IllegalMoveError,
     ModelRegistry,
     UciClient,
+    build_engine_command,
     create_app,
 )
 
@@ -236,6 +237,33 @@ def test_new_game_during_bot_search_discards_stale_move(monkeypatch) -> None:
         assert snapshot["can_human_move"] is True
     finally:
         session.close()
+
+
+def test_build_engine_command_passes_featureset() -> None:
+    legacy = build_engine_command("eng", model_id=3, port=5000, featureset=56)
+    assert legacy[legacy.index("--featureset") + 1] == "history56"
+    assert legacy[legacy.index("--mate-discount") + 1] == "0.99"
+    current = build_engine_command("eng", model_id=4, port=5000, featureset="nohistory20")
+    assert current[current.index("--featureset") + 1] == "nohistory20"
+    # No featureset known -> no flag (C++ defaults to nohistory20).
+    assert "--featureset" not in build_engine_command("eng", model_id=5, port=5000)
+    # Material placeholder never gets neural flags.
+    assert build_engine_command("eng", model_id=None) == ["eng"]
+
+
+def test_registry_reads_featureset_from_checkpoint(tmp_path) -> None:
+    from chessgo.model import ModelConfig
+    from chessgo.trainer import TrainConfig, Trainer
+
+    registry = ModelRegistry(None)
+    tiny = dict(channels=16, blocks=1, embedding=4, value_channels=4, value_hidden=16, groups=4)
+    for planes in (20, 56):
+        trainer = Trainer(ModelConfig(input_planes=planes, **tiny), TrainConfig(), device="cpu", seed=1)
+        path = tmp_path / f"ckpt{planes}.pt"
+        trainer.save_checkpoint(path, generation=1)
+        assert registry.featureset_for_path(str(path)) == planes
+    assert registry.featureset_for_path("material") is None
+    assert registry.featureset_for_path(None) is None
 
 
 def test_uci_client_rejects_illegal_position_line() -> None:

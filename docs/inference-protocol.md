@@ -1,4 +1,4 @@
-# Neural inference protocol (CGN1, version 1)
+# Neural inference protocol (CGN1, version 2)
 
 C++ self-play and match processes request network evaluations from a Python
 PyTorch inference server over a local TCP connection. The wire format is
@@ -20,27 +20,37 @@ passes.
 | Name | Value | Meaning |
 |---|---|---|
 | magic | `0x314E4743` | bytes `CGN1` in both directions |
-| version | `1` | protocol version |
+| version | `2` (requests; `1` still accepted by the server for legacy binaries) | protocol version |
 | max batch | `256` | positions per request / response |
 | max legal moves | `256` | legal entries per position (a chess position has at most 218) |
 | max policy index | `20479` | `(4 << 12) \| (63 << 6) \| 63` |
 
 ## 2. Request frame (client → server)
 
-Header, 16 bytes:
+Header, 24 bytes (v2; v1 frames are the first 16 bytes only):
 
 | Offset | Type | Field |
 |---:|---|---|
 | 0 | u32 | magic `0x314E4743` |
-| 4 | u32 | version `1` |
+| 4 | u32 | version `2` (`1` for legacy frames without the fields below) |
 | 8 | u32 | `batch` (1..256) |
 | 12 | u32 | `model_id` (uint32; selects a model registered on the server) |
+| 16 | u32 | `input_planes` (20 current no-history, or 56 legacy history) |
+| 20 | u32 | `encoded_bytes` (`input_planes * 8`: 160 or 448) |
+
+The two featureset fields are what let one server serve a legacy 56-plane
+checkpoint and a current 20-plane checkpoint side by side (old-vs-new
+matches): each C++ client process declares its model's featureset
+(`--featureset` on `chessgo-uci`, `--candidate-featureset` /
+`--opponent-featureset` on `chessgo-match`) and encodes accordingly. For v1
+frames the server resolves the position size from the registered model's
+stem width instead.
 
 Then `batch` position blocks, concatenated:
 
 | Field | Size | Meaning |
 |---|---:|---|
-| `planes` | 160 bytes | encoded position (`docs/encoding.md`) |
+| `planes` | `encoded_bytes` | encoded position (`docs/encoding.md`; legacy layout in §5) |
 | `legal_count` | u16 | number of legal moves (0..256) |
 | `legal_index` | `legal_count × u16` | canonical policy indices of the legal moves, in the order the search expects probabilities back |
 
@@ -51,7 +61,7 @@ Header, 12 bytes:
 | Offset | Type | Field |
 |---:|---|---|
 | 0 | u32 | magic `0x314E4743` |
-| 4 | u32 | version `1` |
+| 4 | u32 | version (echoes the request version; clients accept `1` or `2`) |
 | 8 | u32 | `batch` (must equal the request batch) |
 
 Then `batch` evaluation blocks:
@@ -80,8 +90,10 @@ legal move.
   connection. Protocol errors (bad magic/version, batch or legal-count
   mismatch) are not retried.
 - `NeuralEvaluator` adapts the client to `BatchedEvaluator`: for each
-  `EvaluationRequest` it encodes the current board (single-position encoding,
-  no history — ADR-011), maps each legal move through
+  `EvaluationRequest` it encodes the current board in the client's featureset
+  (20-plane no-history by default — ADR-011; 56-plane history for legacy
+  checkpoints, using the request's `PositionHistory`, which MCTS maintains
+  along every search path), maps each legal move through
   `policyIndex(move, sideToMove)` in legal-move order, and returns the response
   value/policy as an `Evaluation`. `MCTS::simulateBatch()` sends all collected
   leaf positions of a search batch in one protocol request.
@@ -109,7 +121,10 @@ legal move.
   values and legal-move probabilities under `torch.inference_mode()`; on CUDA
   with `inference_amp: true` it runs under float16 autocast and converts outputs
   back to float32. With no CUDA device AMP is disabled.
-- **Model registry:** models are stored under integer IDs. The orchestrator
+- **Model registry:** models are stored under integer IDs, each with its own
+  `input_planes` (inferred from the checkpoint stem at load time). A request
+  whose featureset disagrees with the registered model is rejected with an
+  error naming both, instead of silently corrupting the search. The orchestrator
   uses `MODEL_LATEST = 0` for self-play and the candidate side of matches, and
   `MODEL_CHAMPION = 2` for the champion side (ID 1 unused). After each training
   generation the orchestrator calls `register_checkpoint(0, ...)` to swap in

@@ -16,12 +16,13 @@ namespace {
 
 void printUsage(std::ostream& out) {
     out << "Usage: chessgo-match [options]\n"
-           "  --games N --visits N --batch N --c-puct F --fpu-reduction F --fpu-value F --max-plies N\n"
+           "  --games N --visits N --batch N --c-puct F --fpu-reduction F --fpu-value F --mate-discount F --max-plies N\n"
            "  --opening-plies N --seed N --no-swap-colors --details-out FILE\n"
            "  --candidate KIND --opponent KIND     KIND = random|uniform|material|neural\n"
            "  --candidate-visits N --opponent-visits N\n"
            "  Neural side options (prefix --candidate- or --opponent-):\n"
            "    --candidate-host HOST --candidate-port PORT --candidate-model-id N --candidate-timeout-ms N\n"
+           "    --candidate-featureset nohistory20|history56 (must match that side's checkpoint)\n"
            "  (uniform/material MCTS players are development baselines only, never training data.)\n";
 }
 
@@ -66,7 +67,17 @@ struct SideCli {
     int modelId = 0;
     int timeoutMs = 30000;
     int visits = -1;
+    chessgo::FeatureSet featureSet = chessgo::FeatureSet::NoHistory20;
 };
+
+chessgo::FeatureSet parseFeatureSetFlag(const std::string& value, const std::string& flag) {
+    chessgo::FeatureSet featureSet = chessgo::FeatureSet::NoHistory20;
+    if (!chessgo::parseFeatureSet(value, featureSet)) {
+        throw std::invalid_argument("invalid featureset for " + flag + ": " + value +
+                                     " (expected nohistory20 or history56)");
+    }
+    return featureSet;
+}
 
 struct CliOptions {
     chessgo::MatchConfig config;
@@ -76,6 +87,7 @@ struct CliOptions {
     float cPuct = 1.5f;
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
+    float mateDiscount = 1.0f;
     std::string detailsOut;
 };
 
@@ -104,6 +116,8 @@ CliOptions parseArgs(int argc, char** argv) {
             options.fpuReduction = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--fpu-value") {
             options.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--mate-discount") {
+            options.mateDiscount = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--max-plies") {
             options.config.maxPlies = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--opening-plies") {
@@ -130,6 +144,8 @@ CliOptions parseArgs(int argc, char** argv) {
             options.candidate.modelId = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--candidate-timeout-ms") {
             options.candidate.timeoutMs = parseInt(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--candidate-featureset") {
+            options.candidate.featureSet = parseFeatureSetFlag(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--opponent-host") {
             options.opponent.host = requireValue(argc, argv, i, flag);
         } else if (flag == "--opponent-port") {
@@ -138,6 +154,8 @@ CliOptions parseArgs(int argc, char** argv) {
             options.opponent.modelId = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--opponent-timeout-ms") {
             options.opponent.timeoutMs = parseInt(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--opponent-featureset") {
+            options.opponent.featureSet = parseFeatureSetFlag(requireValue(argc, argv, i, flag), flag);
         } else {
             throw std::invalid_argument("unknown option: " + flag);
         }
@@ -187,13 +205,15 @@ struct BuiltSide {
     chessgo::MatchSideConfig config;
 };
 
-BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuReduction, float fpuValue) {
+BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuReduction, float fpuValue,
+                    float mateDiscount) {
     BuiltSide side;
     side.config.visits = cli.visits;
     side.config.batchSize = batchSize;
     side.config.cPuct = cPuct;
     side.config.fpuReduction = fpuReduction;
     side.config.fpuValue = fpuValue;
+    side.config.mateDiscount = mateDiscount;
     if (cli.kind == "random") {
         side.config.kind = chessgo::MatchPlayerKind::Random;
         side.config.evaluator = nullptr;
@@ -203,6 +223,7 @@ BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuRed
         clientConfig.port = cli.port;
         clientConfig.modelId = cli.modelId;
         clientConfig.timeoutMs = cli.timeoutMs;
+        clientConfig.featureSet = cli.featureSet;
         side.client = std::make_unique<chessgo::NeuralClient>(clientConfig);
         side.neural = std::make_unique<chessgo::NeuralEvaluator>(*side.client);
         side.config.kind = chessgo::MatchPlayerKind::Mcts;
@@ -227,9 +248,9 @@ int main(int argc, char** argv) {
     try {
         const CliOptions options = parseArgs(argc, argv);
         BuiltSide candidate = buildSide(options.candidate, options.batchSize, options.cPuct, options.fpuReduction,
-                                        options.fpuValue);
+                                        options.fpuValue, options.mateDiscount);
         BuiltSide opponent = buildSide(options.opponent, options.batchSize, options.cPuct, options.fpuReduction,
-                                       options.fpuValue);
+                                       options.fpuValue, options.mateDiscount);
 
         std::vector<chessgo::MatchGameResult> results;
         const chessgo::MatchSummary summary =
@@ -261,7 +282,9 @@ int main(int argc, char** argv) {
                   << ",\"candidateVisits\":" << options.candidate.visits
                   << ",\"opponentVisits\":" << options.opponent.visits
                   << ",\"candidateKind\":\"" << options.candidate.kind << "\""
-                  << ",\"opponentKind\":\"" << options.opponent.kind << "\"}\n";
+                  << ",\"opponentKind\":\"" << options.opponent.kind << "\""
+                  << ",\"candidateFeatureset\":\"" << chessgo::featureSetName(options.candidate.featureSet) << "\""
+                  << ",\"opponentFeatureset\":\"" << chessgo::featureSetName(options.opponent.featureSet) << "\"}\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "chessgo-match error: " << error.what() << "\n";

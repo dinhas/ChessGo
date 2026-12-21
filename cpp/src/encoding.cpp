@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace chessgo {
@@ -45,6 +46,59 @@ int promotionClass(chess::PieceType type) noexcept {
 }
 
 }  // namespace
+
+PositionSnapshot PositionSnapshot::fromBoard(const Board& board) {
+    PositionSnapshot snapshot;
+    for (int color = 0; color < 2; ++color) {
+        const Color side = color == 0 ? Color::WHITE : Color::BLACK;
+        for (int piece = 0; piece < 6; ++piece) {
+            snapshot.pieces[static_cast<std::size_t>(color * 6 + piece)] =
+                board.pieces(kPieceTypes[static_cast<std::size_t>(piece)], side).getBits();
+        }
+    }
+    return snapshot;
+}
+
+void PositionHistory::push(const Board& board) {
+    const PositionSnapshot snapshot = PositionSnapshot::fromBoard(board);
+    if (count_ < snapshots_.size()) {
+        snapshots_[count_] = snapshot;
+        ++count_;
+        return;
+    }
+    for (std::size_t i = 1; i < snapshots_.size(); ++i) {
+        snapshots_[i - 1] = snapshots_[i];
+    }
+    snapshots_.back() = snapshot;
+}
+
+void PositionHistory::clear() noexcept {
+    count_ = 0;
+}
+
+const PositionSnapshot* PositionHistory::at(std::size_t backIndex) const noexcept {
+    if (backIndex >= count_) {
+        return nullptr;
+    }
+    return &snapshots_[count_ - 1 - backIndex];
+}
+
+bool parseFeatureSet(std::string_view text, FeatureSet& out) noexcept {
+    std::string lowered;
+    lowered.reserve(text.size());
+    for (const char c : text) {
+        lowered.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    if (lowered == "nohistory20" || lowered == "20") {
+        out = FeatureSet::NoHistory20;
+        return true;
+    }
+    if (lowered == "history56" || lowered == "56") {
+        out = FeatureSet::History56;
+        return true;
+    }
+    return false;
+}
 
 int orientedSquareIndex(chess::Square square, Color perspective) {
     const int index = square.index();
@@ -130,6 +184,92 @@ EncodedPosition encodePosition(const Board& board) {
         encoded.planes[19] = plane19;
     }
     return encoded;
+}
+
+LegacyEncodedPosition encodePositionLegacy(const Board& board, const PositionHistory& history) {
+    LegacyEncodedPosition encoded;
+    const Color perspective = board.sideToMove();
+    const int perspectiveColor = colorIndex(perspective);
+    const bool flip = perspective == Color::BLACK;
+
+    for (int h = 0; h < kLegacyHistoryPlies; ++h) {
+        const PositionSnapshot* snapshot = history.at(static_cast<std::size_t>(h));
+        if (snapshot == nullptr) {
+            if (h == 0 && history.size() == 0) {
+                // Convenience path: no history supplied, encode the current board.
+                const PositionSnapshot current = PositionSnapshot::fromBoard(board);
+                for (int color = 0; color < 2; ++color) {
+                    const int planeBase = h * kPiecePlanes + (color == perspectiveColor ? 0 : 6);
+                    for (int piece = 0; piece < 6; ++piece) {
+                        std::uint64_t bits = current.pieces[static_cast<std::size_t>(color * 6 + piece)];
+                        if (flip) {
+                            bits = flipRanks(bits);
+                        }
+                        encoded.planes[static_cast<std::size_t>(planeBase + piece)] = bits;
+                    }
+                }
+            }
+            continue;
+        }
+
+        for (int color = 0; color < 2; ++color) {
+            const int planeBase = h * kPiecePlanes + (color == perspectiveColor ? 0 : 6);
+            for (int piece = 0; piece < 6; ++piece) {
+                std::uint64_t bits = snapshot->pieces[static_cast<std::size_t>(color * 6 + piece)];
+                if (flip) {
+                    bits = flipRanks(bits);
+                }
+                encoded.planes[static_cast<std::size_t>(planeBase + piece)] = bits;
+            }
+        }
+    }
+
+    const auto castling = board.castlingRights();
+    using CastleSide = Board::CastlingRights::Side;
+    encoded.planes[48] = castling.has(perspective, CastleSide::KING_SIDE) ? ~0ULL : 0ULL;
+    encoded.planes[49] = castling.has(perspective, CastleSide::QUEEN_SIDE) ? ~0ULL : 0ULL;
+    encoded.planes[50] = castling.has(~perspective, CastleSide::KING_SIDE) ? ~0ULL : 0ULL;
+    encoded.planes[51] = castling.has(~perspective, CastleSide::QUEEN_SIDE) ? ~0ULL : 0ULL;
+
+    const chess::Square ep = board.enpassantSq();
+    if (ep != chess::Square::NO_SQ) {
+        encoded.planes[52] = 1ULL << orientedSquareIndex(ep, perspective);
+    }
+    encoded.planes[53] = board.halfMoveClock() >= 50 ? ~0ULL : 0ULL;
+    encoded.planes[54] = board.isRepetition(1) ? ~0ULL : 0ULL;
+    // Plane 55: thermometer bits for the halfmove clock scaled to the
+    // 100-ply fifty-move horizon, plus a threefold bit. Bits 0..62: bit i
+    // set iff i < ceil(63 * clock / 100); bit 63 set iff the current
+    // position has occurred at least twice before.
+    {
+        const int clock = std::max(0, static_cast<int>(board.halfMoveClock()));
+        const int clockBits = clock == 0 ? 0 : std::min(63, (63 * clock + 99) / 100);
+        std::uint64_t plane55 = 0;
+        for (int i = 0; i < clockBits; ++i) {
+            plane55 |= 1ULL << i;
+        }
+        if (board.isRepetition(2)) {
+            plane55 |= 1ULL << 63;
+        }
+        encoded.planes[55] = plane55;
+    }
+    return encoded;
+}
+
+LegacyEncodedPosition encodePositionLegacy(const Board& board) {
+    return encodePositionLegacy(board, PositionHistory{});
+}
+
+std::array<std::uint8_t, kLegacyEncodedBytes> LegacyEncodedPosition::bytes() const {
+    std::array<std::uint8_t, kLegacyEncodedBytes> out{};
+    for (int plane = 0; plane < kLegacyInputPlanes; ++plane) {
+        const std::uint64_t bits = planes[static_cast<std::size_t>(plane)];
+        for (int byte = 0; byte < kPlaneBytes; ++byte) {
+            out[static_cast<std::size_t>(plane * kPlaneBytes + byte)] =
+                static_cast<std::uint8_t>((bits >> (byte * 8)) & 0xFFULL);
+        }
+    }
+    return out;
 }
 
 std::array<std::uint8_t, kEncodedBytes> EncodedPosition::bytes() const {

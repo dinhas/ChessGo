@@ -19,7 +19,10 @@ void printUsage(std::ostream& out) {
            "  --batch N                     batched MCTS leaves per neural call (default 4)\n"
            "  --c-puct F                    PUCT exploration constant (default 1.5)\n"
            "  --fpu-reduction F             first-play urgency reduction (default 0.15)\n"
-           "  --fpu-value F                 absolute unvisited Q when reduction is 0 (default 0.0)\n";
+           "  --fpu-value F                 absolute unvisited Q when reduction is 0 (default 0.0)\n"
+           "  --mate-discount F           terminal mate value discount per ply from root (default 1.0 = off)\n"
+           "  --featureset FS             neural input featureset: nohistory20 (default) or history56;\n"
+           "                              must match the checkpoint registered under --model-id\n";
 }
 
 std::string requireValue(int argc, char** argv, int& index, const std::string& flag) {
@@ -79,6 +82,14 @@ CliOptions parseArgs(int argc, char** argv) {
             options.mcts.fpuReduction = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--fpu-value") {
             options.mcts.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--mate-discount") {
+            options.mcts.mateDiscount = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--featureset") {
+            const std::string value = requireValue(argc, argv, i, flag);
+            if (!chessgo::parseFeatureSet(value, options.neural.featureSet)) {
+                throw std::invalid_argument("invalid featureset for --featureset: " + value +
+                                             " (expected nohistory20 or history56)");
+            }
         } else {
             throw std::invalid_argument("unknown option: " + flag);
         }

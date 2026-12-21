@@ -332,12 +332,18 @@ def build_engine_command(
     host: str = "127.0.0.1",
     port: int = 0,
     batch_size: int = 4,
+    featureset: int | str | None = None,
+    mate_discount: float = 0.99,
 ) -> list[str]:
-    """Material placeholder when model_id is None, else neural via CGN1 (mirrors play_uci.py)."""
+    """Material placeholder when model_id is None, else neural via CGN1 (mirrors play_uci.py).
+
+    ``featureset`` (20/nohistory20 or 56/history56) selects the C++ encoder
+    for this side's model; the two sides of an old-vs-new game differ here.
+    """
     if model_id is None:
         return _argv0(binary)
     # Keep flag spelling in sync with python/scripts/play_uci.py:build_uci_command.
-    return _argv0(binary) + [
+    command = _argv0(binary) + [
         "--evaluator", "neural",
         "--host", host,
         "--port", str(int(port)),
@@ -347,18 +353,84 @@ def build_engine_command(
         "--c-puct", "1.5",
         "--fpu-reduction", "0.15",
         "--fpu-value", "0.0",
+        "--mate-discount", repr(float(mate_discount)),
     ]
+    if featureset is not None:
+        from .constants import featureset_for_planes, planes_for_featureset
+
+        command += ["--featureset", featureset_for_planes(planes_for_featureset(featureset))]
+    return command
 
 
 class ModelRegistry:
-    """Checkpoint path -> inference model_id, backed by one InferenceServer."""
+    """Checkpoint path -> inference model_id, backed by one InferenceServer.
+
+    Each registered model also records its input featureset width (20 or 56
+    planes), read back from the loaded network, so the engine process for a
+    side can be launched with the matching C++ encoder — this is what lets a
+    legacy 56-plane checkpoint play a current 20-plane checkpoint.
+    """
 
     def __init__(self, server: Any | None):
         self.server = server
         self._by_path: dict[str, int] = {}
         self._labels: dict[int, str] = {}
+        self._featuresets: dict[int, int] = {}
         self._next_id = 0
         self._lock = threading.Lock()
+
+    def _server_planes(self, model_id: int, model: Any | None = None) -> int | None:
+        planes = getattr(model, "input_planes", None)
+        if planes is None and model is not None:
+            planes = getattr(getattr(model, "config", None), "input_planes", None)
+        if planes is None and self.server is not None:
+            probe = getattr(self.server, "model_input_planes", None)
+            if callable(probe):
+                try:
+                    planes = probe(model_id)
+                except Exception:  # noqa: BLE001 - a fake/minimal server may not know
+                    planes = None
+        return int(planes) if planes is not None else None
+
+    def note_model(self, model_id: int, path: str, model: Any | None = None) -> None:
+        """Record an already-registered model (startup --model-a/--model-b)."""
+        resolved = str(Path(str(path)).expanduser())
+        with self._lock:
+            self._by_path[resolved] = int(model_id)
+            self._labels[int(model_id)] = Path(resolved).name
+            planes = self._server_planes(int(model_id), model)
+            if planes is not None:
+                self._featuresets[int(model_id)] = planes
+            self._next_id = max(self._next_id, int(model_id) + 1)
+
+    def featureset_for_id(self, model_id: int | None) -> int | None:
+        if model_id is None:
+            return None
+        with self._lock:
+            return self._featuresets.get(int(model_id))
+
+    def featureset_for_path(self, path: str | None) -> int | None:
+        """Registered planes for a path, else read from the checkpoint file."""
+        if path is None or str(path).strip().lower() in ("", "material"):
+            return None
+        resolved = str(Path(str(path)).expanduser())
+        with self._lock:
+            model_id = self._by_path.get(resolved)
+            if model_id is not None and model_id in self._featuresets:
+                return self._featuresets[model_id]
+        if not Path(resolved).is_file():
+            for candidate in (REPO_ROOT / resolved, Path.cwd() / resolved):
+                if candidate.is_file():
+                    resolved = str(candidate)
+                    break
+        try:
+            from .trainer import read_checkpoint_metadata
+
+            metadata = read_checkpoint_metadata(resolved)
+        except Exception:  # noqa: BLE001 - unreadable checkpoint: caller falls back to default
+            return None
+        planes = metadata.get("input_planes")
+        return int(planes) if planes is not None else None
 
     def register(self, path: str | None) -> int | None:
         """Return the model_id for a checkpoint path (None = material placeholder)."""
@@ -380,10 +452,13 @@ class ModelRegistry:
                         resolved = str(candidate)
                         break
             model_id = self._next_id
-            self.server.register_checkpoint(model_id, resolved)
+            model = self.server.register_checkpoint(model_id, resolved)
             self._next_id += 1
             self._by_path[resolved] = model_id
             self._labels[model_id] = Path(resolved).name
+            planes = self._server_planes(model_id, model)
+            if planes is not None:
+                self._featuresets[model_id] = planes
             return model_id
 
     def label(self, path: str | None) -> str:
@@ -393,12 +468,28 @@ class ModelRegistry:
 
     def registered(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [{"model_id": mid, "label": label} for mid, label in sorted(self._labels.items())]
+            entries: list[dict[str, Any]] = []
+            for mid, label in sorted(self._labels.items()):
+                planes = self._featuresets.get(mid)
+                featureset = None
+                if planes is not None:
+                    try:
+                        from .constants import featureset_for_planes
+
+                        featureset = featureset_for_planes(planes)
+                    except ValueError:
+                        featureset = None
+                entries.append(
+                    {"model_id": mid, "label": label, "input_planes": planes, "featureset": featureset}
+                )
+            return entries
 
 
 def scan_checkpoints(limit: int = 100) -> list[dict[str, Any]]:
     found: list[Path] = []
-    for root_name in ("runs", "state", "checkpoints", "models"):
+    # "outputs" holds downloaded/prepared checkpoints such as the Stockfish
+    # SL model alongside the historical runs/models locations.
+    for root_name in ("runs", "state", "checkpoints", "models", "outputs"):
         root = REPO_ROOT / root_name
         if root.is_dir():
             found.extend(root.rglob("*.pt"))
@@ -420,12 +511,33 @@ def scan_checkpoints(limit: int = 100) -> list[dict[str, Any]]:
             rel = path.relative_to(REPO_ROOT).as_posix()
         except ValueError:
             rel = str(path)
+        # Featureset (20-plane current vs 56-plane legacy) so the UI can show
+        # which generation each checkpoint belongs to. Guarded: a corrupt or
+        # non-checkpoint .pt still lists, just without featureset info.
+        input_planes: int | None = None
+        featureset: str | None = None
+        code_version: str | None = None
+        try:
+            from .trainer import read_checkpoint_metadata
+
+            metadata = read_checkpoint_metadata(path)
+            raw_planes = metadata.get("input_planes")
+            input_planes = int(raw_planes) if raw_planes is not None else None
+            raw_featureset = metadata.get("featureset")
+            featureset = str(raw_featureset) if raw_featureset else None
+            raw_version = metadata.get("code_version")
+            code_version = str(raw_version) if raw_version else None
+        except Exception:  # noqa: BLE001 - listing must not fail on one bad file
+            pass
         entries.append(
             {
                 "path": rel,
                 "label": f"{path.parent.name}/{path.name}" if path.parent.name else path.name,
                 "size_mb": size_mb,
                 "modified": modified,
+                "input_planes": input_planes,
+                "featureset": featureset,
+                "code_version": code_version,
             }
         )
     return entries
@@ -520,6 +632,7 @@ class GameSession:
             model_id=model_id,
             host=self.inference_host,
             port=self.inference_port,
+            featureset=self.registry.featureset_for_id(model_id),
         )
         client = UciClient(command, name=f"{color}-engine")
         try:
@@ -926,6 +1039,7 @@ class MatchManager:
                     host=self.inference_host,
                     port=self.inference_port,
                     model_id=int(model_id),
+                    featureset=self.registry.featureset_for_id(model_id),
                 )
 
             candidate = side(candidate_id, params.get("candidate_visits", 32))
@@ -977,10 +1091,8 @@ def create_app(
     inference_port = int(getattr(inference_server, "port", 0) or 0)
     if inference_server is not None and initial_models:
         for model_id, path in sorted(initial_models.items()):
-            inference_server.register_checkpoint(int(model_id), str(path))
-            registry._by_path[str(Path(str(path)).expanduser())] = int(model_id)  # noqa: SLF001 - same module family
-            registry._labels[int(model_id)] = Path(str(path)).name  # noqa: SLF001
-            registry._next_id = max(registry._next_id, int(model_id) + 1)  # noqa: SLF001
+            model = inference_server.register_checkpoint(int(model_id), str(path))
+            registry.note_model(int(model_id), str(path), model)
 
     clients: set[WebSocket] = set()
     loop_holder: dict[str, Any] = {"loop": None, "session": None}

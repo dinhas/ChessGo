@@ -28,13 +28,17 @@ export interface CheckpointInfo {
   label: string;
   size_mb: number | null;
   modified: string | null;
+  /** 20 = current no-history featureset, 56 = legacy history featureset. */
+  input_planes: number | null;
+  featureset: string | null;
+  code_version: string | null;
 }
 
 export interface Health {
   ok: boolean;
   engine: { found: boolean; path: string | null };
   match: { found: boolean; path: string | null };
-  registered_models: { model_id: number; label: string }[];
+  registered_models: { model_id: number; label: string; input_planes: number | null; featureset: string | null }[];
   game_started: boolean;
 }
 

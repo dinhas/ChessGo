@@ -31,6 +31,7 @@ class SelfPlayWorkerSpec:
     dirichlet_epsilon: float = 0.25
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
+    mate_discount: float = 0.99
     concurrent_games: int = 1
     max_plies: int = 512
     timeout_seconds: float | None = 900.0
@@ -63,6 +64,8 @@ def build_selfplay_command(spec: SelfPlayWorkerSpec) -> list[str]:
         repr(float(spec.fpu_reduction)),
         "--fpu-value",
         repr(float(spec.fpu_value)),
+        "--mate-discount",
+        repr(float(spec.mate_discount)),
         "--max-plies",
         str(int(spec.max_plies)),
         "--seed",
@@ -177,6 +180,7 @@ def make_worker_specs(
     session_salt: int = 0,
     fpu_reduction: float = 0.15,
     fpu_value: float = 0.0,
+    mate_discount: float = 0.99,
     concurrent_games: int = 1,
 ) -> list[SelfPlayWorkerSpec]:
     """Build deterministic per-worker seeds (64-bit mixing)."""
@@ -215,6 +219,7 @@ def make_worker_specs(
                 dirichlet_epsilon=dirichlet_epsilon,
                 fpu_reduction=fpu_reduction,
                 fpu_value=fpu_value,
+                mate_discount=mate_discount,
                 concurrent_games=concurrent_games,
                 max_plies=max_plies,
                 timeout_seconds=timeout_seconds,

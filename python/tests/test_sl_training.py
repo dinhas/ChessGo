@@ -411,3 +411,4 @@ def test_play_uci_command_builder() -> None:
     cmd = mod.build_uci_command("/bin/chessgo-uci", host="127.0.0.1", port=5555, batch_size=8)
     assert cmd[:6] == ["/bin/chessgo-uci", "--evaluator", "neural", "--host", "127.0.0.1", "--port"]
     assert "5555" in cmd and "8" in cmd
+    assert "--mate-discount" in cmd and "0.99" in cmd

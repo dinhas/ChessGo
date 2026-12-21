@@ -26,8 +26,8 @@ import zlib
 from pathlib import Path
 
 MAGIC = 0x314E4743
-VERSION = 1
-ENCODED_BYTES = 160
+VERSION = 2
+ENCODED_BYTES = 160  # replay-v3 record offset base (also the 20-plane size)
 MAX_BATCH = 256
 MAX_LEGAL = 256
 REPLAY_MAGIC = 0x31524743
@@ -131,14 +131,23 @@ class MockInferenceServer:
             while not self._stop.is_set():
                 header = recv_exact(connection, 16)
                 magic, version, batch, model_id = struct.unpack("<IIII", header)
-                if magic != MAGIC or version != VERSION:
+                if magic != MAGIC:
+                    raise AssertionError(f"bad request header magic={magic:#x} version={version}")
+                if version == 2:
+                    input_planes, encoded_bytes = struct.unpack("<II", recv_exact(connection, 8))
+                    if encoded_bytes != input_planes * 8 or input_planes not in (20, 56):
+                        raise AssertionError(f"bad v2 featureset planes={input_planes} bytes={encoded_bytes}")
+                elif version == 1:
+                    # Legacy binary: no featureset fields on the wire.
+                    input_planes, encoded_bytes = 20, ENCODED_BYTES
+                else:
                     raise AssertionError(f"bad request header magic={magic:#x} version={version}")
                 if not 1 <= batch <= MAX_BATCH:
                     raise AssertionError(f"bad batch size {batch}")
                 legal_counts: list[int] = []
                 position_count_with_moves = 0
                 for _ in range(batch):
-                    recv_exact(connection, ENCODED_BYTES)
+                    recv_exact(connection, encoded_bytes)
                     (count,) = struct.unpack("<H", recv_exact(connection, 2))
                     if count > MAX_LEGAL:
                         raise AssertionError(f"bad legal count {count}")
@@ -146,7 +155,7 @@ class MockInferenceServer:
                         recv_exact(connection, 2 * count)
                         position_count_with_moves += 1
                     legal_counts.append(count)
-                parts = [struct.pack("<III", MAGIC, VERSION, batch)]
+                parts = [struct.pack("<III", MAGIC, version, batch)]
                 for count in legal_counts:
                     parts.append(struct.pack("<fH", 0.0, count))
                     if count:
@@ -158,6 +167,7 @@ class MockInferenceServer:
                         {
                             "model_id": model_id,
                             "batch": batch,
+                            "input_planes": input_planes,
                             "legal_counts": legal_counts,
                             "with_moves": position_count_with_moves,
                         }
@@ -342,6 +352,59 @@ def run_smoke(selfplay: Path, match: Path) -> dict:
         assert sum(r["with_moves"] for r in match_requests) > 0
         assert not server.errors, server.errors
         print(f"[ok] chessgo-match neural protocol ({len(match_requests)} requests, score {match_summary['score']})")
+
+        # 3. Mixed-featureset match: legacy 56-plane candidate vs current
+        # 20-plane opponent through one server (old model vs new model).
+        before = len(server.snapshot())
+        command = [
+            str(match),
+            "--games",
+            "2",
+            "--visits",
+            "4",
+            "--batch",
+            "2",
+            "--max-plies",
+            "12",
+            "--opening-plies",
+            "2",
+            "--seed",
+            "13",
+            "--candidate",
+            "neural",
+            "--candidate-host",
+            "127.0.0.1",
+            "--candidate-port",
+            str(server.port),
+            "--candidate-model-id",
+            "6",
+            "--candidate-featureset",
+            "history56",
+            "--opponent",
+            "neural",
+            "--opponent-host",
+            "127.0.0.1",
+            "--opponent-port",
+            str(server.port),
+            "--opponent-model-id",
+            "7",
+            "--opponent-featureset",
+            "nohistory20",
+            "--details-out",
+            str(details_path),
+        ]
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        assert completed.returncode == 0, f"mixed-featureset match failed: {completed.stderr}\n{completed.stdout}"
+        mixed_summary = last_json_line(completed.stdout)
+        assert mixed_summary["games"] == 2
+        assert mixed_summary["candidateFeatureset"] == "history56"
+        assert mixed_summary["opponentFeatureset"] == "nohistory20"
+        mixed_requests = server.snapshot()[before:]
+        assert mixed_requests, "mixed match sent no requests"
+        assert {r["model_id"] for r in mixed_requests} == {6, 7}
+        assert all(r["input_planes"] == (56 if r["model_id"] == 6 else 20) for r in mixed_requests)
+        assert not server.errors, server.errors
+        print(f"[ok] chessgo-match mixed featuresets (56p vs 20p, {len(mixed_requests)} requests)")
         print("Neural protocol smoke test passed")
         return {"selfplay": summary, "match": match_summary, "requests": len(server.snapshot())}
     finally:

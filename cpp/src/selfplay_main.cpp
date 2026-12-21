@@ -28,6 +28,7 @@ void printUsage(std::ostream& out) {
            "  --dirichlet-epsilon F                 root Dirichlet epsilon (default 0.25)\n"
            "  --fpu-reduction F                     FPU reduction for unvisited children (default 0.15)\n"
            "  --fpu-value F                         absolute unvisited-child Q when reduction is 0 (default 0)\n"
+           "  --mate-discount F                     terminal mate value discount per ply from root (default 1.0 = off)\n"
            "  --max-plies N                         adjudication cap (default 512)\n"
            "  --seed N                              base RNG seed\n"
            "  --worker-id N                         worker index\n"
@@ -111,6 +112,8 @@ CliOptions parseArgs(int argc, char** argv) {
             options.config.fpuReduction = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--fpu-value") {
             options.config.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--mate-discount") {
+            options.config.mateDiscount = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--max-plies") {
             options.config.maxPlies = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--seed") {

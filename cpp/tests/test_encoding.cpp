@@ -468,4 +468,65 @@ TEST(encoding_make_legal_move_indices_sorted_unique_and_capacity) {
     CHECK_THROWS_AS(makeLegalMoveIndices(tooMany, Color::WHITE), std::runtime_error);
 }
 
+TEST(encoding_legacy_history56_layout_and_featureset_parse) {
+    // History after 1.e4 e5: snapshots are startpos, after e4, after e5.
+    Game game;
+    PositionHistory history;
+    history.push(game.board());
+    REQUIRE(game.playUci("e2e4"));
+    history.push(game.board());
+    REQUIRE(game.playUci("e7e5"));
+    history.push(game.board());
+    CHECK_EQ(history.size(), static_cast<std::size_t>(3));
+
+    const LegacyEncodedPosition legacy = encodePositionLegacy(game.board(), history);
+    const EncodedPosition current = encodePosition(game.board());
+    CHECK_EQ(kLegacyInputPlanes, 56);
+    CHECK_EQ(kLegacyEncodedBytes, 448);
+    CHECK_EQ(legacy.bytes().size(), static_cast<std::size_t>(448));
+
+    // Current ply (planes 0..11) and metadata (48..55) agree with the
+    // 20-plane encoding of the same board (offset by the 36 extra planes).
+    for (int i = 0; i < 12; ++i) {
+        CHECK_EQ(legacy.planes[static_cast<std::size_t>(i)], current.planes[static_cast<std::size_t>(i)]);
+    }
+    for (int i = 0; i < 8; ++i) {
+        CHECK_EQ(legacy.planes[static_cast<std::size_t>(48 + i)], current.planes[static_cast<std::size_t>(12 + i)]);
+    }
+
+    // Ply 1 (after 1.e4), from White's perspective (planes 12..23; the
+    // current side to move is White, so nothing is rank-flipped): white
+    // pawns are seven on rank 2 plus the e-pawn on e4 (oriented square 28).
+    CHECK_EQ(legacy.planes[12], (encoding_detail::rankMask(1) & ~(1ULL << (1 * 8 + 4))) | (1ULL << 28));
+    // Black pawns in ply 1 are all still on rank 7.
+    CHECK_EQ(legacy.planes[18], encoding_detail::rankMask(6));
+    CHECK_EQ(encoding_detail::popcount64(legacy.planes[12]), 8);
+
+    // Ply 2 (startpos) is present; ply 3 was never reached -> zero planes.
+    CHECK_EQ(legacy.planes[24], encoding_detail::rankMask(1));
+    for (int i = 36; i < 48; ++i) {
+        CHECK_EQ(legacy.planes[static_cast<std::size_t>(i)], 0ULL);
+    }
+
+    // No-history convenience path encodes the current board in ply 0 only.
+    const LegacyEncodedPosition noHistory = encodePositionLegacy(game.board());
+    CHECK_EQ(noHistory.planes[0], legacy.planes[0]);
+    CHECK_EQ(noHistory.planes[12], 0ULL);
+
+    // Featureset token parsing for the CLI flags.
+    FeatureSet parsed = FeatureSet::History56;
+    CHECK(parseFeatureSet("nohistory20", parsed));
+    CHECK_EQ(parsed, FeatureSet::NoHistory20);
+    CHECK(parseFeatureSet("20", parsed));
+    CHECK_EQ(parsed, FeatureSet::NoHistory20);
+    CHECK(parseFeatureSet("HISTORY56", parsed));
+    CHECK_EQ(parsed, FeatureSet::History56);
+    CHECK(parseFeatureSet("56", parsed));
+    CHECK_EQ(parsed, FeatureSet::History56);
+    CHECK(!parseFeatureSet("history", parsed));
+    CHECK(!parseFeatureSet("", parsed));
+    CHECK_EQ(featureSetPlanes(FeatureSet::History56), 56);
+    CHECK_EQ(featureSetEncodedBytes(FeatureSet::NoHistory20), 160);
+}
+
 }  // namespace chessgo::test

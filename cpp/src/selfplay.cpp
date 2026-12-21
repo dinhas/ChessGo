@@ -203,6 +203,7 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
     mctsConfig.dirichletEpsilon = config.dirichletEpsilon;
     mctsConfig.fpuReduction = config.fpuReduction;
     mctsConfig.fpuValue = config.fpuValue;
+    mctsConfig.mateDiscount = config.mateDiscount;
 
     MCTS mcts(evaluator, mctsConfig);
     mcts.seed(gameSeed);

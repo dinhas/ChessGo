@@ -24,7 +24,7 @@ Move chooseRandomMove(const Board& board, std::mt19937_64& rng) {
     return legal[distribution(rng)];
 }
 
-Move chooseMctsMove(const MatchSideConfig& side, const Game& game, std::uint64_t seed) {
+Move chooseMctsMove(const MatchSideConfig& side, const Game& game, const PositionHistory& history, std::uint64_t seed) {
     if (side.evaluator == nullptr) {
         throw std::invalid_argument("MCTS match player requires an evaluator");
     }
@@ -32,9 +32,10 @@ Move chooseMctsMove(const MatchSideConfig& side, const Game& game, std::uint64_t
     mctsConfig.cPuct = side.cPuct;
     mctsConfig.fpuReduction = side.fpuReduction;
     mctsConfig.fpuValue = side.fpuValue;
+    mctsConfig.mateDiscount = side.mateDiscount;
     MCTS mcts(*side.evaluator, mctsConfig);
     mcts.seed(seed);
-    mcts.reset(game.board());
+    mcts.reset(game.board(), history);
     mcts.searchBatched(std::max(1, side.visits), std::max(1, side.batchSize));
     return mcts.bestMove();
 }
@@ -72,6 +73,8 @@ MatchGameResult playMatchGame(const MatchSideConfig& candidate, const MatchSideC
         config.seed ^ (static_cast<std::uint64_t>(gameIndex) + 1) * 0xD1B54A32D192ED03ULL;
 
     Game game;
+    PositionHistory history;
+    history.push(game.board());
     std::mt19937_64 playerRng(gameSeed);
 
     // Random opening plies, shared by a colour-swapped pair.
@@ -85,6 +88,7 @@ MatchGameResult playMatchGame(const MatchSideConfig& candidate, const MatchSideC
             if (move == Move(Move::NO_MOVE) || !game.play(move)) {
                 throw std::runtime_error("failed to play a random opening move");
             }
+            history.push(game.board());
             result.openingPlies += 1;
         }
     }
@@ -103,12 +107,13 @@ MatchGameResult playMatchGame(const MatchSideConfig& candidate, const MatchSideC
             move = chooseRandomMove(game.board(), playerRng);
         } else {
             const std::uint64_t moveSeed = gameSeed + static_cast<std::uint64_t>(game.ply()) * kGoldenGamma;
-            move = chooseMctsMove(side, game, moveSeed);
+            move = chooseMctsMove(side, game, history, moveSeed);
         }
         if (move == Move(Move::NO_MOVE) || !game.play(move)) {
             throw std::runtime_error("match player produced an illegal or missing move at ply " +
                                      std::to_string(game.ply()));
         }
+        history.push(game.board());
     }
 
     const TerminalStatus finalStatus = game.terminalStatus();

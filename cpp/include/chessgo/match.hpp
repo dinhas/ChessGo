@@ -21,6 +21,7 @@ struct MatchSideConfig {
     float cPuct = 1.5f;
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
+    float mateDiscount = 1.0f;
 };
 
 struct MatchConfig {

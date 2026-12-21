@@ -20,12 +20,13 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import torch
 
-from .constants import ENCODED_BYTES
-from .encoding import unpack_planes_batch
+from .constants import INPUT_PLANES, encoded_bytes_for_planes, featureset_for_planes
+from .encoding import _UNPACK_LUT_F32, unpack_planes_batch_float32
 from .model import ChessNet, gather_action_logits, wdl_to_value
 from .protocol import EvalRequest, EvalResponse, ProtocolError, read_request, send_response
 from .trainer import load_model_from_checkpoint, resolve_device
@@ -63,6 +64,9 @@ class InferenceServer:
 
         self._models: dict[int, ChessNet] = {}
         self._models_lock = threading.Lock()
+        # Lazily-built device copy of the byte->bits float32 unpack LUT
+        # (only touched by the single inference thread).
+        self._unpack_lut_device: torch.Tensor | None = None
         if models:
             for model_id, model in models.items():
                 self.register_model(model_id, model)
@@ -118,6 +122,28 @@ class InferenceServer:
     def model_ids(self) -> list[int]:
         with self._models_lock:
             return sorted(self._models)
+
+    def model_input_planes(self, model_id: int) -> int:
+        """Featureset width of a registered model (legacy v1 frame decoding)."""
+        model = self.get_model(model_id)
+        if model is None:
+            # Unknown model: fall back to the current featureset so the frame
+            # still parses; _evaluate_jobs then reports the unknown model_id.
+            return INPUT_PLANES
+        return int(getattr(model, "input_planes", getattr(model.config, "input_planes", INPUT_PLANES)))
+
+    def model_info(self) -> list[dict[str, Any]]:
+        with self._models_lock:
+            items = sorted(self._models.items())
+        info: list[dict[str, Any]] = []
+        for model_id, model in items:
+            planes = int(getattr(model, "input_planes", getattr(model.config, "input_planes", INPUT_PLANES)))
+            try:
+                featureset = featureset_for_planes(planes)
+            except ValueError:
+                featureset = None
+            info.append({"model_id": model_id, "input_planes": planes, "featureset": featureset})
+        return info
 
     # --------------------------------------------------------------- lifecycle
     def start(self) -> "InferenceServer":
@@ -213,7 +239,7 @@ class InferenceServer:
         try:
             while not self._stop_event.is_set():
                 try:
-                    request = read_request(connection)
+                    request = read_request(connection, resolve_input_planes=self.model_input_planes)
                 except (ConnectionError, OSError):
                     break
                 except ProtocolError as error:
@@ -310,11 +336,40 @@ class InferenceServer:
             return torch.autocast(device_type="cuda", dtype=torch.float16)
         return contextlib.nullcontext()
 
+    def _unpack_planes(self, raw: np.ndarray, input_planes: int = INPUT_PLANES) -> torch.Tensor:
+        """Decode (B, planes*8) packed planes to float32 on the server device.
+
+        CPU uses the NumPy LUT unpack directly to float32. CUDA ships only the
+        packed uint8 bytes (32x less host->device data than float32 planes) and
+        expands them with the same LUT on-device.
+        """
+        if self.device.type == "cuda":
+            if self._unpack_lut_device is None:
+                self._unpack_lut_device = torch.from_numpy(_UNPACK_LUT_F32).to(self.device)
+            raw_t = torch.from_numpy(np.array(raw, dtype=np.uint8, copy=True)).to(self.device, non_blocking=True)
+            return self._unpack_lut_device[raw_t.long()].reshape(raw.shape[0], input_planes, 8, 8)
+        return torch.from_numpy(unpack_planes_batch_float32(raw, input_planes))
+
     def _evaluate_jobs(self, jobs: list[_Job]) -> list[list[EvalResponse]]:
         model_id = jobs[0].request.model_id
         model = self.get_model(model_id)
         if model is None:
             raise LookupError(f"model_id {model_id} is not registered on the inference server")
+        # Jobs in one batch share a model_id (grouped by the inference loop),
+        # hence one featureset. Reject a client/model mismatch loudly instead
+        # of feeding a 56-plane frame into a 20-plane stem (or vice versa).
+        input_planes = int(getattr(model, "input_planes", getattr(model.config, "input_planes", INPUT_PLANES)))
+        encoded_bytes = encoded_bytes_for_planes(input_planes)
+        for job in jobs:
+            if int(job.request.input_planes or input_planes) != input_planes:
+                raise ValueError(
+                    f"model_id {model_id} expects {input_planes} planes "
+                    f"({featureset_for_planes(input_planes)}), got a {job.request.input_planes}-plane request; "
+                    "the C++ engine process must be started with the matching --featureset"
+                )
+            for flat in job.request.positions:
+                if len(flat) != encoded_bytes:
+                    raise ValueError(f"model_id {model_id} expects {encoded_bytes}-byte positions, got {len(flat)}")
 
         flats: list[bytes] = []
         legal_lists: list[list[int]] = []
@@ -326,8 +381,8 @@ class InferenceServer:
             return [[] for _ in jobs]
 
         start = time.perf_counter()
-        raw = np.frombuffer(b"".join(flats), dtype=np.uint8).reshape(batch, ENCODED_BYTES)
-        planes_np = unpack_planes_batch(raw).astype(np.float32)
+        raw = np.frombuffer(b"".join(flats), dtype=np.uint8).reshape(batch, encoded_bytes)
+        planes = self._unpack_planes(raw, input_planes)
         max_legal = max((len(legal) for legal in legal_lists), default=0)
         width = max(1, max_legal)
         index_np = np.zeros((batch, width), dtype=np.int64)
@@ -337,7 +392,6 @@ class InferenceServer:
                 index_np[row, : len(legal)] = legal
                 mask_np[row, : len(legal)] = True
 
-        planes = torch.from_numpy(planes_np).to(self.device)
         indices = torch.from_numpy(index_np).to(self.device)
         legal_mask = torch.from_numpy(mask_np).to(self.device)
 

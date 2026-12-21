@@ -25,6 +25,7 @@ struct SelfPlayConfig {
     float dirichletEpsilon = 0.25f;
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
+    float mateDiscount = 1.0f;
     int maxPlies = kAdjudicationPlyCap;
     std::uint64_t seed = 0;
     int workerId = 0;

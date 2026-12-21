@@ -1,33 +1,26 @@
 # Kaggle GPU (free T4) supervised-learning configuration — Stockfish 7M pool.
 #
-# Target machine: Kaggle free GPU kernel, 1x NVIDIA T4 used (16 GB, FP16
-# tensor cores; no BF16 on T4), ~31 GiB RAM, ~20 GB /kaggle/working.
-# Same data/model as configs/sl_kaggle_cpu.yaml (20-plane input, soft top-8
-# targets, engine cp->WDL values, 64ch/6blk emb32/val32x128 = 724,455 params);
-# only the execution knobs change for GPU throughput:
-#   * device cuda + train.amp=true: FP16 autocast on T4 tensor cores.
-#   * memory_format channels_last: NHWC layout, fastest conv path on T4.
-#   * batch_size 512, lr_max 1.5e-3: sqrt batch scaling from the CPU run's
-#     bs128/lr7e-4 (bs1024/lr2e-3 and bs256/lr1e-3 are raced by the notebook
-#     benchmark cell on the live kernel).
-#   * prefetch 4 + threads 4: keep the single mmap/unpack producer ahead of
-#     the GPU; CPU threads mostly serve data loading under GPU training.
-#   * compile false: torch.compile is optional (--compile) — its minutes of
-#     latency are not clearly repaid on a sub-hour GPU epoch; A/B it manually if desired.
-#   * value_weight 0.5 (policy-primary), lr_min 0.0 (fully annealed finite run).
+# Target machine: Kaggle free GPU kernel, 1x NVIDIA T4 (16 GB, FP16 tensor
+# cores; no BF16 on T4), ~31 GiB RAM, ~20 GB /kaggle/working.
 #
-# Run shape: full 7M-position pool (~6.93M train / ~70k val at the notebook's
-# 99/1 split; ~5.7 GB replay-v3 shards). At an expected few thousand pos/s a
-# full epoch is ~13.5k steps @bs512 (~15-40 min), so the notebook benchmark's
-# time-boxed horizon normally caps at full-epoch auto-decay.
+# UPGRADED RUN (after the successful 64ch x6 / 6.6k-step baseline):
+#   * model 96ch x 8 blocks (1,619,623 params, up from 724,455) — enough
+#     capacity to use the full 7M pool; 128ch x10 (3.25M) is the next step
+#     only if this run still underfits.
+#   * epochs 3 with decay_steps: 0 => train_sl.py sets one cosine across all
+#     3 epochs (steps_per_epoch x 3 ~= 40k optimizer steps at bs512, vs 6.6k
+#     in the baseline). The old run stopped with val loss still improving;
+#     this simply gives the bigger net enough updates to converge.
+#   * batch 512 / lr 1.5e-3 (sqrt-scaled from CPU bs128/7e-4) to 0,
+#     warmup 100, value_weight 0.5, fp16 AMP, channels_last, prefetch 4.
 #
-# LOCK-IN WARNING: pick batch/LR BEFORE the first checkpoint. Resume is
-# strict on optimizer fields; do not carry a sl_kaggle_cpu checkpoint into
-# this config (use a fresh runs/sl_stockfish_kaggle_gpu dir; notebook default).
+# IMPORTANT: do NOT resume the old 64ch x6 checkpoint (shape mismatch,
+# strict resume by design). Use a fresh work dir, e.g.
+# runs/sl_stockfish_kaggle_gpu_v2 (the updated notebook does this).
 #
 # Run:
 #   python python/scripts/train_sl.py --config configs/sl_kaggle_gpu.yaml \
-#       --data-dir <data-dir> --work-dir runs/sl_stockfish_kaggle_gpu
+#       --data-dir <data-dir> --work-dir runs/sl_stockfish_kaggle_gpu_v2
 name: sl_kaggle_gpu
 seed: 20261219
 device: cuda
@@ -44,10 +37,10 @@ prefetch: 4
 verify_records: false
 drop_last: false
 
-# Training schedule: pool mode (see header). val_every/decay/max_minutes are
-# overridden by the notebook benchmark to the time-boxed horizon; YAML values
-# are fallbacks if the benchmark is disabled.
-epochs: 1
+# Training schedule: 3 full shuffled passes over the 7M pool (~20.8M
+# position-presentations total). One cosine across all 3 epochs because
+# decay_steps=0 -> auto_decay_steps = epochs * steps_per_epoch in train_sl.py.
+epochs: 3
 val_every_steps: 2500
 log_every_steps: 25
 save_every_minutes: 10.0
@@ -61,8 +54,8 @@ state:
   hf_repo_type: dataset
 
 model:
-  channels: 64
-  blocks: 6
+  channels: 96
+  blocks: 8
   embedding: 32
   value_channels: 32
   value_hidden: 128
@@ -76,7 +69,7 @@ train:
   lr_max: 0.0015
   lr_min: 0.0
   warmup_steps: 100
-  decay_steps: 0   # 0 = auto full epoch; notebook benchmark overrides with time-boxed planned steps
+  decay_steps: 0   # 0 = auto full run (epochs * steps_per_epoch = 3 epochs)
   weight_decay: 0.0001
   momentum: 0.9
   nesterov: true

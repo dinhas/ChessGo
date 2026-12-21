@@ -39,12 +39,10 @@ int popcount64(std::uint64_t value) {
 
 TEST(encoding_startpos_plane_layout_and_bytes) {
     const Board board = boardFromFen(kStartFen);
-    PositionHistory history(board);
-    const EncodedPosition encoded = encodePosition(board, history);
+    const EncodedPosition encoded = encodePosition(board);
 
-    CHECK_EQ(kInputPlanes, 56);
-    CHECK_EQ(kEncodedBytes, 448);
-    CHECK_EQ(kHistoryPlies, 4);
+    CHECK_EQ(kInputPlanes, 20);
+    CHECK_EQ(kEncodedBytes, 160);
 
     // Plane 0: white (side-to-move) pawns on rank 2.
     CHECK_EQ(encoded.planes[0], encoding_detail::rankMask(1));
@@ -58,20 +56,15 @@ TEST(encoding_startpos_plane_layout_and_bytes) {
     CHECK_EQ(encoded.planes[1], 0x42ULL);
     CHECK_EQ(encoded.planes[4], encoding_detail::bit(chess::Square("d1")));
 
-    // Missing older history is zero-filled.
-    for (std::size_t plane = 12; plane < 48; ++plane) {
-        CHECK_EQ(encoded.planes[plane], 0ULL);
-    }
-
     // All castling rights present for both sides in the start position.
-    CHECK_EQ(encoded.planes[48], ~0ULL);
-    CHECK_EQ(encoded.planes[49], ~0ULL);
-    CHECK_EQ(encoded.planes[50], ~0ULL);
-    CHECK_EQ(encoded.planes[51], ~0ULL);
-    CHECK_EQ(encoded.planes[52], 0ULL);
-    CHECK_EQ(encoded.planes[53], 0ULL);
-    CHECK_EQ(encoded.planes[54], 0ULL);
-    CHECK_EQ(encoded.planes[55], 0ULL);
+    CHECK_EQ(encoded.planes[12], ~0ULL);
+    CHECK_EQ(encoded.planes[13], ~0ULL);
+    CHECK_EQ(encoded.planes[14], ~0ULL);
+    CHECK_EQ(encoded.planes[15], ~0ULL);
+    CHECK_EQ(encoded.planes[16], 0ULL);
+    CHECK_EQ(encoded.planes[17], 0ULL);
+    CHECK_EQ(encoded.planes[18], 0ULL);
+    CHECK_EQ(encoded.planes[19], 0ULL);
 
     // Little-endian, plane-major byte packing.
     const auto bytes = encoded.bytes();
@@ -82,8 +75,8 @@ TEST(encoding_startpos_plane_layout_and_bytes) {
     CHECK_EQ(bytes[8], static_cast<std::uint8_t>(0x42));  // plane 1: b1 + g1 knights
     CHECK_EQ(bytes[8 + 1], static_cast<std::uint8_t>(0x00));
     CHECK_EQ(bytes[2 * 8], static_cast<std::uint8_t>(0x24));  // plane 2: c1 + f1 bishops
-    CHECK_EQ(bytes[48 * 8], static_cast<std::uint8_t>(0xFF));
-    CHECK_EQ(bytes[55 * 8], static_cast<std::uint8_t>(0x00));
+    CHECK_EQ(bytes[12 * 8], static_cast<std::uint8_t>(0xFF));
+    CHECK_EQ(bytes[19 * 8], static_cast<std::uint8_t>(0x00));
 }
 
 TEST(encoding_black_orientation_rank_flip_and_metadata) {
@@ -94,10 +87,7 @@ TEST(encoding_black_orientation_rank_flip_and_metadata) {
     const Board& board = game.board();
     CHECK(board.enpassantSq() == chess::Square::NO_SQ);
 
-    PositionHistory history;
-    history.push(boardFromFen(kStartFen));
-    history.push(board);
-    const EncodedPosition encoded = encodePosition(board, history);
+    const EncodedPosition encoded = encodePosition(board);
 
     // Current player (Black) is plane group 0, rank-flipped: pawns on oriented rank 2,
     // king on oriented e1.
@@ -118,32 +108,20 @@ TEST(encoding_black_orientation_rank_flip_and_metadata) {
     // Black queen d8 flips to oriented d1 (bit 3).
     CHECK_EQ(encoded.planes[4], encoding_detail::bit(chess::Square("d1")));
 
-    // History ply 1 is the start position from Black's perspective: Black is
-    // still the reference "current player" group (planes 12..17), White is the
-    // opponent group (planes 18..23).
-    CHECK_EQ(encoded.planes[12], encoding_detail::rankMask(1));  // Black pawns actual rank 7 flipped
-    CHECK_EQ(encoded.planes[18], encoding_detail::rankMask(6));  // White pawns actual rank 2 flipped
-    CHECK_EQ(encoded.planes[18 + 5], encoding_detail::bit(chess::Square("e8")));  // White king e1 flipped
-    for (std::size_t plane = 24; plane < 48; ++plane) {
-        CHECK_EQ(encoded.planes[plane], 0ULL);
-    }
-
     // Castling rights orientation: side-to-move first, opponent second.
     Board whiteBoard = boardFromFen("r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1");
-    const EncodedPosition whiteEnc =
-        encodePosition(whiteBoard, PositionHistory(whiteBoard));
-    CHECK_EQ(whiteEnc.planes[48], ~0ULL);  // White kingside (K)
-    CHECK_EQ(whiteEnc.planes[49], 0ULL);   // White queenside absent
-    CHECK_EQ(whiteEnc.planes[50], 0ULL);   // Black kingside absent
-    CHECK_EQ(whiteEnc.planes[51], ~0ULL);  // Black queenside (q)
+    const EncodedPosition whiteEnc = encodePosition(whiteBoard);
+    CHECK_EQ(whiteEnc.planes[12], ~0ULL);  // White kingside (K)
+    CHECK_EQ(whiteEnc.planes[13], 0ULL);   // White queenside absent
+    CHECK_EQ(whiteEnc.planes[14], 0ULL);   // Black kingside absent
+    CHECK_EQ(whiteEnc.planes[15], ~0ULL);  // Black queenside (q)
 
     Board blackBoard = boardFromFen("r3k2r/8/8/8/8/8/8/R3K2R b Kq - 0 1");
-    const EncodedPosition blackEnc =
-        encodePosition(blackBoard, PositionHistory(blackBoard));
-    CHECK_EQ(blackEnc.planes[48], 0ULL);   // Black kingside absent
-    CHECK_EQ(blackEnc.planes[49], ~0ULL);  // Black queenside (q)
-    CHECK_EQ(blackEnc.planes[50], ~0ULL);  // White kingside (K)
-    CHECK_EQ(blackEnc.planes[51], 0ULL);   // White queenside absent
+    const EncodedPosition blackEnc = encodePosition(blackBoard);
+    CHECK_EQ(blackEnc.planes[12], 0ULL);   // Black kingside absent
+    CHECK_EQ(blackEnc.planes[13], ~0ULL);  // Black queenside (q)
+    CHECK_EQ(blackEnc.planes[14], ~0ULL);  // White kingside (K)
+    CHECK_EQ(blackEnc.planes[15], 0ULL);   // White queenside absent
 }
 
 TEST(encoding_en_passant_square_oriented) {
@@ -156,10 +134,10 @@ TEST(encoding_en_passant_square_oriented) {
         REQUIRE(game.playUci("d7d5"));
         REQUIRE(game.sideToMove() == Color::WHITE);
         CHECK(game.board().enpassantSq() == chess::Square("d6"));
-        const EncodedPosition encoded = encodePosition(game.board(), PositionHistory(game.board()));
-        CHECK_EQ(encoded.planes[52], 1ULL << chess::Square("d6").index());
-        CHECK_EQ(encoded.planes[52] & (encoded.planes[52] - 1), 0ULL);
-        CHECK_EQ(encoded.planes[55], 0ULL);
+        const EncodedPosition encoded = encodePosition(game.board());
+        CHECK_EQ(encoded.planes[16], 1ULL << chess::Square("d6").index());
+        CHECK_EQ(encoded.planes[16] & (encoded.planes[16] - 1), 0ULL);
+        CHECK_EQ(encoded.planes[19], 0ULL);
     }
 
     // Black to move with a legal en-passant capture on e3; target is mapped into
@@ -173,39 +151,39 @@ TEST(encoding_en_passant_square_oriented) {
         REQUIRE(game.playUci("e2e4"));
         REQUIRE(game.sideToMove() == Color::BLACK);
         CHECK(game.board().enpassantSq() == chess::Square("e3"));
-        const EncodedPosition encoded = encodePosition(game.board(), PositionHistory(game.board()));
-        CHECK_EQ(encoded.planes[52], 1ULL << 44);
+        const EncodedPosition encoded = encodePosition(game.board());
+        CHECK_EQ(encoded.planes[16], 1ULL << 44);
     }
 }
 
 TEST(encoding_halfmove_and_repetition_planes) {
     Board quiet49 = boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 49 60");
     Board quiet50 = boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 50 60");
-    CHECK_EQ(encodePosition(quiet49).planes[53], 0ULL);
-    CHECK_EQ(encodePosition(quiet50).planes[53], ~0ULL);
+    CHECK_EQ(encodePosition(quiet49).planes[17], 0ULL);
+    CHECK_EQ(encodePosition(quiet50).planes[17], ~0ULL);
 
     // Plane 55 thermometer: popcount grows with the clock (ceil(63*c/100)
     // bits), and bit 63 (threefold) is clear in these quiet positions.
-    CHECK_EQ(encodePosition(boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 0 60")).planes[55], 0ULL);
-    CHECK_EQ(encoding_detail::popcount64(encodePosition(quiet49).planes[55]), 31);
-    CHECK_EQ(encoding_detail::popcount64(encodePosition(quiet50).planes[55]), 32);
-    CHECK((encodePosition(quiet50).planes[55] & (1ULL << 63)) == 0);
-    CHECK_EQ(encoding_detail::popcount64(encodePosition(boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 100 60")).planes[55]), 63);
+    CHECK_EQ(encodePosition(boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 0 60")).planes[19], 0ULL);
+    CHECK_EQ(encoding_detail::popcount64(encodePosition(quiet49).planes[19]), 31);
+    CHECK_EQ(encoding_detail::popcount64(encodePosition(quiet50).planes[19]), 32);
+    CHECK((encodePosition(quiet50).planes[19] & (1ULL << 63)) == 0);
+    CHECK_EQ(encoding_detail::popcount64(encodePosition(boardFromFen("7k/8/8/8/8/8/P7/K7 w - - 100 60")).planes[19]), 63);
 
     Game game;
     REQUIRE(game.playUci("g1f3"));
     REQUIRE(game.playUci("g8f6"));
     // After 1.Nf3 Nf6 the position has not occurred before.
     CHECK(!game.board().isRepetition(1));
-    CHECK_EQ(encodePosition(game.board()).planes[54], 0ULL);
+    CHECK_EQ(encodePosition(game.board()).planes[18], 0ULL);
 
     REQUIRE(game.playUci("f3g1"));
     REQUIRE(game.playUci("f6g8"));
     // Back to the start position for the second time: twofold indicator is set.
     CHECK(game.board().isRepetition(1));
     CHECK(!game.board().isRepetition(2));
-    CHECK_EQ(encodePosition(game.board()).planes[54], ~0ULL);
-    CHECK_EQ(encodePosition(game.board()).planes[53], 0ULL);
+    CHECK_EQ(encodePosition(game.board()).planes[18], ~0ULL);
+    CHECK_EQ(encodePosition(game.board()).planes[17], 0ULL);
 
     REQUIRE(game.playUci("g1f3"));
     REQUIRE(game.playUci("g8f6"));
@@ -214,8 +192,8 @@ TEST(encoding_halfmove_and_repetition_planes) {
     // Third occurrence is still represented by the binary withdrawal flag,
     // and plane 55 bit 63 now marks "occurred at least twice before".
     CHECK(game.board().isRepetition(2));
-    CHECK_EQ(encodePosition(game.board()).planes[54], ~0ULL);
-    CHECK((encodePosition(game.board()).planes[55] & (1ULL << 63)) != 0);
+    CHECK_EQ(encodePosition(game.board()).planes[18], ~0ULL);
+    CHECK((encodePosition(game.board()).planes[19] & (1ULL << 63)) != 0);
 }
 
 TEST(encoding_policy_index_squares_promotions_castling) {
@@ -313,56 +291,25 @@ TEST(encoding_policy_index_squares_promotions_castling) {
     }
 }
 
-TEST(encoding_history_planes_follow_side_to_move_and_missing_history) {
+TEST(encoding_single_position_only_no_history) {
+    // ADR-011: the featureset is the current position only (20 planes).
+    // Prior moves do not appear anywhere in the tensor; the same board
+    // reached via a different move order encodes identically.
     Game game;
-    const Board start = game.board();
-    PositionHistory history;
-    history.push(start);
     for (const char* uci : {"e2e4", "e7e5", "g1f3", "b8c6"}) {
         REQUIRE(game.playUci(uci));
-        history.push(game.board());
     }
-    CHECK_EQ(history.size(), static_cast<std::size_t>(4));
 
-    const EncodedPosition encoded = encodePosition(game.board(), history);
-    // h=0 (after Nc6, White to move): White knight f3, Black knight c6.
+    const EncodedPosition encoded = encodePosition(game.board());
+    // After Nc6 (White to move): White knight f3, Black knight c6.
     CHECK((encoded.planes[1] & encoding_detail::bit(chess::Square("f3"))) != 0);
     CHECK((encoded.planes[1] & encoding_detail::bit(chess::Square("g1"))) == 0);
     CHECK((encoded.planes[6 + 1] & encoding_detail::bit(chess::Square("c6"))) != 0);
     CHECK((encoded.planes[6 + 1] & encoding_detail::bit(chess::Square("b8"))) == 0);
-
-    // h=1 (after Nf3): White knight f3, Black knight still b8.
-    CHECK((encoded.planes[12 + 1] & encoding_detail::bit(chess::Square("f3"))) != 0);
-    CHECK((encoded.planes[12 + 7] & encoding_detail::bit(chess::Square("b8"))) != 0);
-    CHECK((encoded.planes[12 + 7] & encoding_detail::bit(chess::Square("c6"))) == 0);
-
-    // h=2 (after e5): White knights b1/g1, Black knight b8.
-    CHECK_EQ(encoded.planes[24 + 1],
-             encoding_detail::bit(chess::Square("b1")) | encoding_detail::bit(chess::Square("g1")));
-    CHECK((encoded.planes[24 + 7] & encoding_detail::bit(chess::Square("b8"))) != 0);
-
-    // h=3 (after e4): Black knight b8, white e-pawn on e4.
-    CHECK((encoded.planes[36 + 0] & encoding_detail::bit(chess::Square("e4"))) != 0);
-    CHECK((encoded.planes[36 + 7] & encoding_detail::bit(chess::Square("b8"))) != 0);
-
-    // No history supplied: only the current plane group is filled.
-    const EncodedPosition noHistory = encodePosition(game.board(), PositionHistory{});
-    for (std::size_t plane = 0; plane < 12; ++plane) {
-        CHECK_EQ(noHistory.planes[plane], encoded.planes[plane]);
-    }
-    for (std::size_t plane = 12; plane < 48; ++plane) {
-        CHECK_EQ(noHistory.planes[plane], 0ULL);
-    }
-    // Short history leaves older slots zero rather than repeating the oldest snapshot.
-    PositionHistory shortHistory;
-    shortHistory.push(start);
-    shortHistory.push(game.board());
-    const EncodedPosition shortEnc = encodePosition(game.board(), shortHistory);
-    // The only historical slot is the start position: pawns on rank 2, knights on b1/g1.
-    CHECK_EQ(shortEnc.planes[12], encoding_detail::rankMask(1));
-    CHECK_EQ(shortEnc.planes[12 + 1], 0x42ULL);
-    CHECK_EQ(shortEnc.planes[24], 0ULL);
-    CHECK_EQ(shortEnc.planes[36], 0ULL);
+    // White e-pawn on e4 (plane 0), castling plane 12 = White kingside.
+    CHECK((encoded.planes[0] & encoding_detail::bit(chess::Square("e4"))) != 0);
+    CHECK_EQ(encoded.planes[12], ~0ULL);
+    CHECK_EQ(kInputPlanes, 20);
 }
 
 TEST(encoding_make_policy_target_quantization_and_sorting) {

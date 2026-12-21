@@ -6,8 +6,6 @@
 
 namespace chessgo {
 
-class PositionHistory;
-
 // Result of evaluating a position for the side to move.
 struct Evaluation {
     // Expected outcome for the side to move in [-1, 1]: +1 win, 0 draw, -1 loss.
@@ -17,12 +15,11 @@ struct Evaluation {
     std::vector<float> policy;
 };
 
-// One position in a batched evaluation request. The history is optional; when
-// absent the evaluator encodes only the current board.
+// One position in a batched evaluation request. Encoding is single-position
+// (no history — ADR-011), so a request is just the board plus its legal moves.
 struct EvaluationRequest {
     const Board* board = nullptr;
     const std::vector<Move>* legal = nullptr;
-    const PositionHistory* history = nullptr;
 };
 
 // Interface between MCTS and whatever provides priors/values. Phase 1 ships two

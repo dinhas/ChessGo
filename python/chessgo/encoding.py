@@ -1,4 +1,4 @@
-"""Helpers for the 56-plane encoding and canonical policy indices.
+"""Helpers for the 20-plane (no-history, ADR-011) encoding and canonical policy indices.
 
 The C++ side is authoritative for encoding positions; these helpers decode
 bit-packed records for training, tests and diagnostics.
@@ -14,7 +14,7 @@ from .constants import ENCODED_BYTES, INPUT_PLANES, PLANE_BYTES, POLICY_BASE_LOG
 
 
 def pack_planes(planes: np.ndarray) -> bytes:
-    """Pack a (56, 8, 8) 0/1 array (plane, rank, file) into 448 plane-major bytes.
+    """Pack a (20, 8, 8) 0/1 array (plane, rank, file) into 160 plane-major bytes.
 
     Bit order matches docs/encoding.md: square index = rank * 8 + file, plane 0
     starts at byte 0, and within each plane rank r occupies bytes r*8..r*8+7 with
@@ -25,12 +25,12 @@ def pack_planes(planes: np.ndarray) -> bytes:
         raise ValueError(f"expected planes shape {(INPUT_PLANES, 8, 8)}, got {arr.shape}")
     if arr.dtype != np.uint8:
         arr = (arr != 0).astype(np.uint8)
-    packed = np.packbits(arr, axis=2, bitorder="little")  # (56, 8, 1)
+    packed = np.packbits(arr, axis=2, bitorder="little")  # (20, 8, 1)
     return packed.reshape(ENCODED_BYTES).tobytes()
 
 
 def unpack_planes(raw: bytes | bytearray | memoryview | np.ndarray) -> np.ndarray:
-    """Unpack 448 encoded bytes into a (56, 8, 8) uint8 array (1 = occupied/flag)."""
+    """Unpack 160 encoded bytes into a (20, 8, 8) uint8 array (1 = occupied/flag)."""
     if isinstance(raw, np.ndarray):
         buf = np.ascontiguousarray(raw, dtype=np.uint8).reshape(INPUT_PLANES, PLANE_BYTES)
     else:
@@ -46,7 +46,7 @@ _UNPACK_LUT_F32 = np.unpackbits(
 
 
 def unpack_planes_batch(raw: np.ndarray) -> np.ndarray:
-    """Unpack (B, 448) uint8 bytes into (B, 56, 8, 8) uint8 planes."""
+    """Unpack (B, 160) uint8 bytes into (B, 20, 8, 8) uint8 planes."""
     arr = np.asarray(raw, dtype=np.uint8)
     if arr.ndim != 2 or arr.shape[1] != ENCODED_BYTES:
         raise ValueError(f"expected shape (B, {ENCODED_BYTES}), got {arr.shape}")
@@ -57,7 +57,7 @@ def unpack_planes_batch(raw: np.ndarray) -> np.ndarray:
 
 
 def unpack_planes_batch_float32(raw: np.ndarray) -> np.ndarray:
-    """Fast LUT unpack of (B, 448) uint8 bytes directly into (B, 56, 8, 8) float32."""
+    """Fast LUT unpack of (B, 160) uint8 bytes directly into (B, 20, 8, 8) float32."""
     arr = np.asarray(raw, dtype=np.uint8)
     if arr.ndim != 2 or arr.shape[1] != ENCODED_BYTES:
         raise ValueError(f"expected shape (B, {ENCODED_BYTES}), got {arr.shape}")

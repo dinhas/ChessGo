@@ -104,19 +104,21 @@ void validateRecord(const ReplayRecord& record) {
 std::array<std::uint8_t, kReplayRecordSize> serializeRecord(const ReplayRecord& record) {
     std::array<std::uint8_t, kReplayRecordSize> buffer{};
     std::copy(record.planes.begin(), record.planes.end(), buffer.begin());
+    // Field offsets follow the plane bytes (v3: 160 plane bytes, ADR-011).
+    constexpr std::size_t kEb = static_cast<std::size_t>(kEncodedBytes);
     for (int i = 0; i < kReplayTopK; ++i) {
-        writeLe16(buffer.data() + 448 + i * 2, record.policyIndex[static_cast<std::size_t>(i)]);
-        writeLe16(buffer.data() + 512 + i * 2, record.policyProbability[static_cast<std::size_t>(i)]);
+        writeLe16(buffer.data() + kEb + i * 2, record.policyIndex[static_cast<std::size_t>(i)]);
+        writeLe16(buffer.data() + kEb + 64 + i * 2, record.policyProbability[static_cast<std::size_t>(i)]);
     }
-    buffer[576] = static_cast<std::uint8_t>(record.value);
-    writeLe16(buffer.data() + 577, record.ply);
-    buffer[579] = record.flags;
-    writeLe32(buffer.data() + 580, record.gameId);
-    writeLe32(buffer.data() + 584, record.generation);
-    writeLe16(buffer.data() + 588, record.legalMoveCount);
-    writeLe16(buffer.data() + 590, record.reserved);
+    buffer[kEb + 128] = static_cast<std::uint8_t>(record.value);
+    writeLe16(buffer.data() + kEb + 129, record.ply);
+    buffer[kEb + 131] = record.flags;
+    writeLe32(buffer.data() + kEb + 132, record.gameId);
+    writeLe32(buffer.data() + kEb + 136, record.generation);
+    writeLe16(buffer.data() + kEb + 140, record.legalMoveCount);
+    writeLe16(buffer.data() + kEb + 142, record.reserved);
     for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
-        writeLe16(buffer.data() + 592 + i * 2, record.legalMoveIndex[static_cast<std::size_t>(i)]);
+        writeLe16(buffer.data() + kEb + 144 + i * 2, record.legalMoveIndex[static_cast<std::size_t>(i)]);
     }
     writeLe32(buffer.data() + kReplayRecordCrcOffset, replayCrc32(buffer.data(), kReplayRecordCrcOffset));
     return buffer;
@@ -125,19 +127,20 @@ std::array<std::uint8_t, kReplayRecordSize> serializeRecord(const ReplayRecord& 
 ReplayRecord deserializeRecord(const std::uint8_t* buffer) {
     ReplayRecord record;
     std::copy(buffer, buffer + kEncodedBytes, record.planes.begin());
+    constexpr std::size_t kEb = static_cast<std::size_t>(kEncodedBytes);
     for (int i = 0; i < kReplayTopK; ++i) {
-        record.policyIndex[static_cast<std::size_t>(i)] = readLe16(buffer + 448 + i * 2);
-        record.policyProbability[static_cast<std::size_t>(i)] = readLe16(buffer + 512 + i * 2);
+        record.policyIndex[static_cast<std::size_t>(i)] = readLe16(buffer + kEb + i * 2);
+        record.policyProbability[static_cast<std::size_t>(i)] = readLe16(buffer + kEb + 64 + i * 2);
     }
-    record.value = static_cast<std::int8_t>(buffer[576]);
-    record.ply = readLe16(buffer + 577);
-    record.flags = buffer[579];
-    record.gameId = readLe32(buffer + 580);
-    record.generation = readLe32(buffer + 584);
-    record.legalMoveCount = readLe16(buffer + 588);
-    record.reserved = readLe16(buffer + 590);
+    record.value = static_cast<std::int8_t>(buffer[kEb + 128]);
+    record.ply = readLe16(buffer + kEb + 129);
+    record.flags = buffer[kEb + 131];
+    record.gameId = readLe32(buffer + kEb + 132);
+    record.generation = readLe32(buffer + kEb + 136);
+    record.legalMoveCount = readLe16(buffer + kEb + 140);
+    record.reserved = readLe16(buffer + kEb + 142);
     for (int i = 0; i < kReplayMaxLegalMoves; ++i) {
-        record.legalMoveIndex[static_cast<std::size_t>(i)] = readLe16(buffer + 592 + i * 2);
+        record.legalMoveIndex[static_cast<std::size_t>(i)] = readLe16(buffer + kEb + 144 + i * 2);
     }
     record.crc32 = readLe32(buffer + kReplayRecordCrcOffset);
     return record;

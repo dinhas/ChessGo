@@ -17,17 +17,15 @@ Every position is seen from the **side to move**:
   `a`-file, kingside stays the `h`-side). Both colours therefore share the same
   castling and promotion geometry.
 
-For Black, all 56 planes are built from the rank-flipped board. Piece planes are
-always ordered as *current player's pieces first, opponent's pieces second*.
-History planes reuse the current position's perspective: historical snapshots
-are stored with the same colour ordering and the same rank flip as the current
-board, not re-oriented to whoever was to move at that earlier ply.
+For Black, all 20 planes are built from the rank-flipped board. Piece planes are
+always ordered as *current player's pieces first, opponent's pieces second*
+(single-position encoding — there are no history planes, ADR-011).
 
 ## 2. Tensor and byte layout
 
-- Shape: `(56, 8, 8)` binary planes, or `(56, 8, 8)` in row-major
+- Shape: `(20, 8, 8)` binary planes, in row-major
   `(plane, rank, file)` order in NumPy.
-- Packed size: `56 × 8 = 448` bytes per position, plane-major.
+- Packed size: `20 × 8 = 160` bytes per position, plane-major.
 - Plane `p` occupies bytes `[8p, 8p + 8)`. In that 8-byte block, byte `8p + r`
   holds oriented rank `r` (0 = rank 1 or 8 depending on orientation), with bit
   `f` = oriented file `f` (LSB = `a`-file). Equivalently, within plane `p` the
@@ -41,36 +39,30 @@ on the last two axes and `EncodedPosition::bytes()` in C++.
 
 | Plane(s) | Meaning |
 |---|---|
-| `0..47` | 4 history plies × 12 piece planes. Ply `h = 0` is the current position, `h = 1` is one ply ago, up to `h = 3`. Within a ply: current player `P, N, B, R, Q, K` in planes `12h + 0..5`, opponent `P, N, B, R, Q, K` in planes `12h + 6..11`. |
-| `48` | Current player kingside castling right (all 64 bits set if available, else zero). |
-| `49` | Current player queenside castling right. |
-| `50` | Opponent kingside castling right. |
-| `51` | Opponent queenside castling right. |
-| `52` | En-passant target square (single bit at the oriented square), zero if none. The rules wrapper uses exact en-passant semantics, so the square is present only when an en-passant capture is actually legal. |
-| `53` | Halfmove clock `>= 50` (fifty-move counter; all 64 bits if true, else zero). |
-| `54` | Current position has occurred before (twofold repetition; `chess::Board::isRepetition(1)`), all 64 bits if true. |
-| `55` | Clock/repetition metadata (formerly padding; see below): thermometer bits `0..62` for the halfmove clock scaled to the 100-ply fifty-move horizon, plus bit `63` = position has occurred at least twice before (threefold available; `isRepetition(2)`). |
+| `0..5` | Current position, side-to-move pieces `P, N, B, R, Q, K`. |
+| `6..11` | Current position, opponent pieces `P, N, B, R, Q, K`. |
+| `12` | Current player kingside castling right (all 64 bits set if available, else zero). |
+| `13` | Current player queenside castling right. |
+| `14` | Opponent kingside castling right. |
+| `15` | Opponent queenside castling right. |
+| `16` | En-passant target square (single bit at the oriented square), zero if none. The rules wrapper uses exact en-passant semantics, so the square is present only when an en-passant capture is actually legal. |
+| `17` | Halfmove clock `>= 50` (fifty-move counter; all 64 bits if true, else zero). |
+| `18` | Current position has occurred before (twofold repetition; `chess::Board::isRepetition(1)`), all 64 bits if true. |
+| `19` | Clock/repetition metadata: thermometer bits `0..62` for the halfmove clock scaled to the 100-ply fifty-move horizon, plus bit `63` = position has occurred at least twice before (threefold available; `isRepetition(2)`). |
 
-Plane 55 detail: bit `i` (`0 <= i <= 62`) is set iff `i < ceil(63 * clock / 100)`,
+Plane 19 detail: bit `i` (`0 <= i <= 62`) is set iff `i < ceil(63 * clock / 100)`,
 so the popcount of bits `0..62` grows monotonically with the halfmove clock
-(0 at clock 0, 63 at clock >= 100) — a graded within-format clock signal
-instead of only the binary `>= 50` flag, keeping the fixed 56-plane /
-448-byte layout and replay record size unchanged. Because plane 55 was
-previously always zero, replay shards written before this change carry a
-stale (all-zero) plane 55 and should be regenerated for campaigns rather
-than mixed with new shards; the tensor shape and byte layout are unchanged.
+(0 at clock 0, 63 at clock >= 100) — a graded clock signal instead of only
+the binary `>= 50` flag.
 
-History handling:
-
-- `PositionHistory` is a ring buffer of the last 4 `PositionSnapshot`s. `at(0)` is
-  the newest snapshot (the current position); `at(k)` for `k >= size()` is
-  missing and those planes stay zero. Callers push the new board after every
-  move.
-- `encodePosition(board, history)` uses `history` for planes `0..47`. If the
-  history is empty (for example with `encodePosition(board)`), ply `h = 0` is
-  filled from `board` itself and plies `h = 1..3` stay zero.
-- Castling, en passant, halfmove and repetition metadata always come from the
-  current `board`, never from historical snapshots.
+Featureset note (ADR-011): earlier revisions carried 4 history plies in
+planes `0..47` (56 planes / 448 bytes). The layout is now **single-position
+only** — 20 planes / 160 bytes — because the position is Markov in the
+current board plus castling/en-passant/clock/repetition metadata (threefold
+is also decided by the rules layer in search). Replay shards and checkpoints
+from the 56-plane format are incompatible and must be regenerated/retrained.
+All metadata comes from the current `board`, whose own move history drives
+the repetition checks.
 
 ## 4. Canonical policy index
 

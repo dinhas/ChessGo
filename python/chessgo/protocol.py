@@ -3,7 +3,7 @@
 All integers are little-endian:
 
   request  = magic u32 (0x314E4743 "CGN1"), version u32 (1), batch u32, model_id u32,
-             then per position: 448 plane bytes, legal_count u16, legal_count x u16 indices
+             then per position: 160 plane bytes, legal_count u16, legal_count x u16 indices
   response = magic u32, version u32, batch u32,
              then per position: value f32, legal_count u16, legal_count x f32 probabilities
 

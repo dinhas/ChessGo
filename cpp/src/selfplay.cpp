@@ -196,8 +196,6 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
                                            std::uint32_t gameId, std::uint64_t gameSeed,
                                            SelfPlayGameResult* result) {
     Game game;
-    PositionHistory history;
-    history.push(game.board());
 
     MctsConfig mctsConfig;
     mctsConfig.cPuct = config.cPuct;
@@ -208,7 +206,7 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
 
     MCTS mcts(evaluator, mctsConfig);
     mcts.seed(gameSeed);
-    mcts.reset(game.board(), history);
+    mcts.reset(game.board());
 
     const int visits = std::max(1, config.visits);
     const int batch = std::max(1, config.batchSize);
@@ -240,7 +238,7 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         }
 
         ReplayRecord record;
-        record.planes = encodePosition(game.board(), history).bytes();
+        record.planes = encodePosition(game.board()).bytes();
         const std::vector<PolicyTargetEntry> target = makePolicyTarget(moveVisits, game.sideToMove(), kReplayTopK);
         const std::size_t targetCount = std::min<std::size_t>(target.size(), static_cast<std::size_t>(kReplayTopK));
         for (std::size_t i = 0; i < targetCount; ++i) {
@@ -273,9 +271,8 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         if (!game.play(move)) {
             break;
         }
-        history.push(game.board());
         if (!advanced) {
-            mcts.reset(game.board(), history);
+            mcts.reset(game.board());
         }
     }
 

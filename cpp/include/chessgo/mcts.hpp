@@ -67,11 +67,8 @@ class MCTS {
 
     // Discards the tree and starts from the given position. The board's move
     // history (for repetition detection) is preserved when a Board is passed.
+    // Encoding is single-position (no history — ADR-011).
     void reset(const Board& board);
-    // Same, but with an explicit 4-ply history for the position encoder. The
-    // history is expected to contain the current board as its newest snapshot;
-    // an empty history is filled with the board.
-    void reset(const Board& board, const PositionHistory& history);
     void reset(std::string_view fen = kStartFen);
 
     void seed(std::uint64_t seed) noexcept { rng_.seed(seed); }
@@ -115,7 +112,6 @@ class MCTS {
    private:
     struct Node {
         Board board;
-        PositionHistory history;
         Move move = Move(Move::NO_MOVE);  // move that led to this node from its parent
         int parent = -1;
         std::vector<int> children;  // indices into tree_

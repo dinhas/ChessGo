@@ -120,7 +120,7 @@ def test_factorized_policy_head_promotion_bias_and_gather() -> None:
 
 
 def test_protocol_pack_and_socket_roundtrip() -> None:
-    planes = np.zeros((56, 8, 8), dtype=np.uint8)
+    planes = np.zeros((INPUT_PLANES, 8, 8), dtype=np.uint8)
     planes[0, 0, 0] = 1
     flat = pack_planes(planes)
     request = EvalRequest(
@@ -131,8 +131,8 @@ def test_protocol_pack_and_socket_roundtrip() -> None:
     payload = pack_request(request)
     header = struct.unpack_from("<IIII", payload, 0)
     assert header == (NEURAL_MAGIC, NEURAL_VERSION, 2, 7)
-    # 16-byte header + 2 x (448 + 2) + 3*2 + 1*2 bytes
-    assert len(payload) == 16 + 2 * 450 + 8
+    # 16-byte header + 2 x (160 + 2) + 3*2 + 1*2 bytes
+    assert len(payload) == 16 + 2 * (ENCODED_BYTES + 2) + 8
 
     left, right = socket.socketpair()
     try:

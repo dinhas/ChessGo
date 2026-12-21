@@ -29,19 +29,9 @@ MCTS::MCTS(const BatchedEvaluator& evaluator, MctsConfig config)
     : evaluator_(&evaluator), config_(config) {}
 
 void MCTS::reset(const Board& board) {
-    PositionHistory history;
-    history.push(board);
-    reset(board, history);
-}
-
-void MCTS::reset(const Board& board, const PositionHistory& history) {
     tree_.clear();
     Node root;
     root.board = board;
-    root.history = history;
-    if (root.history.size() == 0) {
-        root.history.push(board);
-    }
     root.parent = -1;
     tree_.push_back(std::move(root));
     root_ = 0;
@@ -132,7 +122,6 @@ float MCTS::expand(int index) {
     EvaluationRequest request;
     request.board = &node.board;
     request.legal = &legal;
-    request.history = &node.history;
     std::vector<EvaluationRequest> requests{request};
     std::vector<Evaluation> evaluations = evaluator_->evaluateBatch(requests);
     if (evaluations.size() != 1) {
@@ -180,14 +169,11 @@ void MCTS::expandNode(int index, const Evaluation& evaluation, const std::vector
     node.expanded = true;
 
     // Materialize one child per legal move. Each child owns a copy of the board
-    // (including its move history for repetition detection) and a compact
-    // position history for the neural encoder.
+    // (including its move history for repetition detection).
     for (std::size_t i = 0; i < moveCount; ++i) {
         Node child;
         child.board = node.board;
         child.board.makeMove<true>(legal[i]);
-        child.history = node.history;
-        child.history.push(child.board);
         child.move = legal[i];
         child.parent = index;
         child.prior = priors[i];
@@ -281,7 +267,6 @@ void MCTS::simulateBatch(int batchSize) {
         EvaluationRequest request;
         request.board = &tree_[leaf.node].board;
         request.legal = &evaluationLegal.back();
-        request.history = &tree_[leaf.node].history;
         requests.push_back(request);
     }
 

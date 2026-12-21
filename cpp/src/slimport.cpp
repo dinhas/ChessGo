@@ -461,7 +461,6 @@ class SlPgnVisitor final : public chess::pgn::Visitor {
         truncated_ = false;
         records_.clear();
         game_ = Game();
-        history_.clear();
         movesStarted_ = false;
     }
 
@@ -528,8 +527,6 @@ class SlPgnVisitor final : public chess::pgn::Visitor {
             skipPgn(true);
             return;
         }
-        history_.clear();
-        history_.push(game_.board());
         movesStarted_ = true;
     }
 
@@ -574,7 +571,7 @@ class SlPgnVisitor final : public chess::pgn::Visitor {
                 return;
             }
             ReplayRecord rec;
-            rec.planes = encodePosition(board, history_).bytes();
+            rec.planes = encodePosition(board).bytes();
             fillOneHotPolicy(rec, policyIndex(move, stm));
             rec.legalMoveCount = static_cast<std::uint16_t>(legalIndices.size());
             rec.reserved = 0;
@@ -594,7 +591,6 @@ class SlPgnVisitor final : public chess::pgn::Visitor {
             invalid_ = true;
             return;
         }
-        history_.push(game_.board());
         ++ply_;
     }
 
@@ -666,7 +662,6 @@ class SlPgnVisitor final : public chess::pgn::Visitor {
     std::string startFen_;
     std::string siteKey_;
     Game game_;
-    PositionHistory history_;
     std::vector<ReplayRecord> records_;
 };
 

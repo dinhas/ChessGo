@@ -1,4 +1,4 @@
-# Replay shard format (v2) and replay window
+# Replay shard format (v3) and replay window
 
 Self-play writes one compact replay shard per game from C++
 (`cpp/src/replay.cpp`, `cpp/src/selfplay.cpp`). Python verifies, indexes and
@@ -6,10 +6,11 @@ samples them (`python/chessgo/replay.py`). The format is fixed-size,
 little-endian and self-checking so a session can restore its replay window from
 a Hugging Face repo and detect corruption or truncation immediately.
 
-**Version 2 is a clean break.** The reader accepts only version `2` and
-recordSize `1108`; version 1 shards (592-byte records) are rejected, not
-migrated. Bytes `0..587` of each record keep the v1 layout below; bytes
-`588..1107` add the full legal-move set for that position.
+**Version 3 is a clean break.** The reader accepts only version `3` and
+recordSize `820`; version 1 (592-byte) and version 2 (1108-byte, 56-plane)
+shards are rejected, not migrated. V3 carries the 20-plane no-history
+encoding (ADR-011): 160 plane bytes instead of 448, so every field after the
+planes shifts by -288 bytes relative to v2.
 
 ## 1. File naming and sidecar
 
@@ -65,24 +66,24 @@ start of the file.
 | Offset | Size | Type | Field | Value / meaning |
 |---:|---:|---|---|---|
 | 0 | 4 | u32 | magic | `0x31524743` = bytes `CGR1` |
-| 4 | 2 | u16 | version | `2` |
+| 4 | 2 | u16 | version | `3` |
 | 6 | 2 | u16 | headerSize | `64` |
-| 8 | 2 | u16 | recordSize | `1108` |
+| 8 | 2 | u16 | recordSize | `820` |
 | 10 | 2 | u16 | reserved | `0` |
 | 12 | 4 | u32 | count | number of records |
 | 16 | 4 | u32 | generation | generation label |
 | 20 | 4 | u32 | workerId | worker index |
 | 24 | 4 | u32 | gameId | `((workerId & 0xFF) << 24) \| (gameIndex & 0xFFFFFF)` |
 | 28 | 8 | u64 | seed | 64-bit game seed |
-| 36 | 4 | u32 | crc32 | CRC32 of the concatenated record bytes (`count x 1108`) |
+| 36 | 4 | u32 | crc32 | CRC32 of the concatenated record bytes (`count x 820`) |
 | 40 | 24 | - | reserved | all zero |
 
-File size is exactly `64 + 1108 x count` bytes. Readers reject wrong magic,
+File size is exactly `64 + 820 x count` bytes. Readers reject wrong magic,
 version, header/record sizes, truncation, trailing bytes and checksum
 mismatches. Python additionally cross-checks sidecars against the shard header
 (`load_sidecar_entries()`).
 
-## 3. Record layout (1108 bytes)
+## 3. Record layout (820 bytes)
 
 Offsets are within one record. The record layout is mirrored by the NumPy
 structured dtype `RECORD_DTYPE` in `python/chessgo/replay.py` and by
@@ -90,18 +91,18 @@ structured dtype `RECORD_DTYPE` in `python/chessgo/replay.py` and by
 
 | Offset | Size | Type | Field | Meaning |
 |---:|---:|---|---|---|
-| 0 | 448 | u8[448] | planes | bit-packed 56-plane position (`docs/encoding.md`) |
-| 448 | 64 | u16[32] | policyIndex | up to 32 canonical policy indices, descending probability; unused slots `0xFFFF` |
-| 512 | 64 | u16[32] | policyProbability | quantised probabilities `round(p * 65535)`, descending; `0` for unused slots |
-| 576 | 1 | i8 | value | game outcome from the side-to-move's perspective: `+1` win, `0` draw, `-1` loss |
-| 577 | 2 | u16 | ply | 0-based ply index within the game |
-| 579 | 1 | u8 | flags | bit 0: side to move is Black; bit 1: game was adjudicated at the ply cap |
-| 580 | 4 | u32 | gameId | same as header |
-| 584 | 4 | u32 | generation | generation label |
-| 588 | 2 | u16 | legalMoveCount | number of entries in the full legal-move list (`0..256`) |
-| 590 | 2 | u16 | reserved | always `0` |
-| 592 | 512 | u16[256] | legalMoveIndex | full legal-move set: first `legalMoveCount` slots are canonical policy indices (`0..20479`, unique, ascending in emitter output); remaining slots padded with `0xFFFF` |
-| 1104 | 4 | u32 | crc32 | CRC32 (IEEE 802.3, same as `zlib.crc32`) of bytes `0..1103` |
+| 0 | 160 | u8[160] | planes | bit-packed 20-plane position (`docs/encoding.md`) |
+| 160 | 64 | u16[32] | policyIndex | up to 32 canonical policy indices, descending probability; unused slots `0xFFFF` |
+| 224 | 64 | u16[32] | policyProbability | quantised probabilities `round(p * 65535)`, descending; `0` for unused slots |
+| 288 | 1 | i8 | value | game outcome from the side-to-move's perspective: `+1` win, `0` draw, `-1` loss |
+| 289 | 2 | u16 | ply | 0-based ply index within the game |
+| 291 | 1 | u8 | flags | bit 0: side to move is Black; bit 1: game was adjudicated at the ply cap |
+| 292 | 4 | u32 | gameId | same as header |
+| 296 | 4 | u32 | generation | generation label |
+| 300 | 2 | u16 | legalMoveCount | number of entries in the full legal-move list (`0..256`) |
+| 302 | 2 | u16 | reserved | always `0` |
+| 304 | 512 | u16[256] | legalMoveIndex | full legal-move set: first `legalMoveCount` slots are canonical policy indices (`0..20479`, unique, ascending in emitter output); remaining slots padded with `0xFFFF` |
+| 816 | 4 | u32 | crc32 | CRC32 (IEEE 802.3, same as `zlib.crc32`) of bytes `0..815` |
 
 Notes:
 
@@ -130,7 +131,7 @@ Notes:
   size.
 - `read_replay_shard(path, verify_records=True)` verifies magic/version/layout,
   exact file size, the shard CRC32 over the payload, every record's CRC32 over
-  its first 1104 bytes, and the v2 legal-field invariants. Failures raise
+  its first 816 bytes, and the legal-field invariants. Failures raise
   `ReplayFormatError`.
 - `ReplayBuffer` holds verified shards in memory. `sample_batch(batch_size,
   rng)` returns a dict with `planes`, `policy_index`, `policy_probability`,
@@ -146,10 +147,10 @@ Notes:
   back to multiple passes only when a pool is smaller than its requested
   count), so a batch never repeats a position when `batch_size <=
   total_positions`.
-- `write_replay_shard()` writes the identical v2 layout from Python for tests
+- `write_replay_shard()` writes the identical v3 layout from Python for tests
   and synthetic smoke shards (requiring explicit `legal_move_count` and
   `legal_move_index`); `make_synthetic_shard()` generates deterministic valid
-  v2 shards for unit tests and accepts optional `flags`.
+  v3 shards for unit tests and accepts optional `flags`.
 
 ## 5. Replay window
 

@@ -353,7 +353,7 @@ std::vector<Evaluation> NeuralEvaluator::evaluateBatch(const std::vector<Evaluat
             throw std::invalid_argument("EvaluationRequest has no board");
         }
         const Board& board = *request.board;
-        positions.push_back(request.history != nullptr ? encodePosition(board, *request.history) : encodePosition(board));
+        positions.push_back(encodePosition(board));
         const std::vector<Move>& legal = request.legal != nullptr ? *request.legal : kEmptyLegal;
         std::vector<std::uint16_t> indices;
         indices.reserve(legal.size());

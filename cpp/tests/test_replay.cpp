@@ -194,11 +194,11 @@ TEST(replay_shard_roundtrip_and_header_layout) {
     CHECK_EQ(std::filesystem::file_size(path),
              static_cast<std::uintmax_t>(kReplayHeaderSize + 3 * kReplayRecordSize));
     CHECK_EQ(kReplayHeaderSize, static_cast<std::size_t>(64));
-    CHECK_EQ(kReplayVersion, static_cast<std::uint16_t>(2));
-    CHECK_EQ(kReplayRecordSize, static_cast<std::size_t>(1108));
-    CHECK_EQ(kReplayRecordCrcOffset, static_cast<std::size_t>(1104));
+    CHECK_EQ(kReplayVersion, static_cast<std::uint16_t>(3));
+    CHECK_EQ(kReplayRecordSize, static_cast<std::size_t>(820));
+    CHECK_EQ(kReplayRecordCrcOffset, static_cast<std::size_t>(816));
 
-    // Little-endian magic "CGR1" at byte 0 and v2 header layout.
+    // Little-endian magic "CGR1" at byte 0 and v3 header layout.
     {
         std::ifstream in(path, std::ios::binary);
         std::array<unsigned char, 12> header{};
@@ -208,12 +208,12 @@ TEST(replay_shard_roundtrip_and_header_layout) {
         CHECK_EQ(header[1], static_cast<unsigned char>('G'));
         CHECK_EQ(header[2], static_cast<unsigned char>('R'));
         CHECK_EQ(header[3], static_cast<unsigned char>('1'));
-        CHECK_EQ(header[4], static_cast<unsigned char>(2));  // version
+        CHECK_EQ(header[4], static_cast<unsigned char>(3));  // version
         CHECK_EQ(header[5], static_cast<unsigned char>(0));
         CHECK_EQ(header[6], static_cast<unsigned char>(64));  // header size
         CHECK_EQ(header[7], static_cast<unsigned char>(0));
-        CHECK_EQ(header[8], static_cast<unsigned char>(0x54));  // record size 1108 = 0x0454
-        CHECK_EQ(header[9], static_cast<unsigned char>(0x04));
+        CHECK_EQ(header[8], static_cast<unsigned char>(0x34));  // record size 820 = 0x0334
+        CHECK_EQ(header[9], static_cast<unsigned char>(0x03));
         CHECK_EQ(header[10], static_cast<unsigned char>(0));  // header flags
         CHECK_EQ(header[11], static_cast<unsigned char>(0));
     }
@@ -236,27 +236,27 @@ TEST(replay_shard_roundtrip_and_header_layout) {
     CHECK_EQ(read[2].value, static_cast<std::int8_t>(1));
     CHECK_EQ(read[0].ply, records[0].ply);
 
-    // Each serialized record stores CRC32 over its first 1104 bytes at offset 1104.
+    // Each serialized record stores CRC32 over its first 816 bytes at offset 816.
     {
         std::ifstream in(path, std::ios::binary);
         in.seekg(static_cast<std::streamoff>(kReplayHeaderSize));
         std::vector<std::uint8_t> serialized(kReplayRecordSize);
         in.read(reinterpret_cast<char*>(serialized.data()), static_cast<std::streamsize>(serialized.size()));
         REQUIRE(in.good());
-        const std::uint32_t expectedRecordCrc = replayCrc32(serialized.data(), 1104);
+        const std::uint32_t expectedRecordCrc = replayCrc32(serialized.data(), 816);
         CHECK_EQ(read[0].crc32, expectedRecordCrc);
-        CHECK(replayCrc32(serialized.data(), 1104) != replayCrc32(serialized.data(), 1108));
+        CHECK(replayCrc32(serialized.data(), 816) != replayCrc32(serialized.data(), 820));
 
-        // v2 legal-move fields at offsets 588..1103.
-        CHECK_EQ(serialized[588],
+        // Legal-move fields at offsets 300..815 (v3 layout).
+        CHECK_EQ(serialized[300],
                  static_cast<std::uint8_t>(records[0].legalMoveCount & 0xFF));
-        CHECK_EQ(serialized[589],
+        CHECK_EQ(serialized[301],
                  static_cast<std::uint8_t>((records[0].legalMoveCount >> 8) & 0xFF));
-        CHECK_EQ(serialized[590], static_cast<std::uint8_t>(0));
-        CHECK_EQ(serialized[591], static_cast<std::uint8_t>(0));
+        CHECK_EQ(serialized[302], static_cast<std::uint8_t>(0));
+        CHECK_EQ(serialized[303], static_cast<std::uint8_t>(0));
         for (std::size_t i = 0; i < records[0].legalMoveIndex.size(); ++i) {
             const std::uint16_t value = static_cast<std::uint16_t>(
-                serialized[592 + i * 2] | (static_cast<std::uint16_t>(serialized[593 + i * 2]) << 8));
+                serialized[304 + i * 2] | (static_cast<std::uint16_t>(serialized[305 + i * 2]) << 8));
             CHECK_EQ(value, records[0].legalMoveIndex[i]);
         }
         CHECK_EQ(records[0].legalMoveCount, static_cast<std::uint16_t>(6));
@@ -398,7 +398,7 @@ TEST(replay_v2_write_validation_rejects_invalid_records) {
     }
 }
 
-TEST(replay_v2_read_validation_rejects_invalid_records) {
+TEST(replay_v3_read_validation_rejects_invalid_records) {
     replay_detail::TempDir temp;
     const std::string path = temp.file("invalid_read.cgr");
     ReplayShardInfo info;
@@ -412,31 +412,31 @@ TEST(replay_v2_read_validation_rejects_invalid_records) {
     // Non-zero record reserved field with refreshed CRCs is rejected on read.
     writeValid();
     auto bytes = replay_detail::readAllBytes(path);
-    bytes[kReplayHeaderSize + 590] = 1;
+    bytes[kReplayHeaderSize + 302] = 1;
     replay_detail::refreshAllCrcs(path, bytes, count);
     CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 
     // Active legal index above kMaxPolicyIndex.
     writeValid();
     bytes = replay_detail::readAllBytes(path);
-    bytes[kReplayHeaderSize + 592] = 0x00;
-    bytes[kReplayHeaderSize + 593] = 0x50;  // 20480 = kMaxPolicyIndex + 1
+    bytes[kReplayHeaderSize + 304] = 0x00;
+    bytes[kReplayHeaderSize + 305] = 0x50;  // 20480 = kMaxPolicyIndex + 1
     replay_detail::refreshAllCrcs(path, bytes, count);
     CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 
     // Inactive legal slot not padded with 0xFFFF.
     writeValid();
     bytes = replay_detail::readAllBytes(path);
-    bytes[kReplayHeaderSize + 592 + 6 * 2] = 0x01;
-    bytes[kReplayHeaderSize + 592 + 6 * 2 + 1] = 0x00;
+    bytes[kReplayHeaderSize + 304 + 6 * 2] = 0x01;
+    bytes[kReplayHeaderSize + 304 + 6 * 2 + 1] = 0x00;
     replay_detail::refreshAllCrcs(path, bytes, count);
     CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 
     // Duplicate active legal move.
     writeValid();
     bytes = replay_detail::readAllBytes(path);
-    bytes[kReplayHeaderSize + 592 + 2] = bytes[kReplayHeaderSize + 592];
-    bytes[kReplayHeaderSize + 592 + 3] = bytes[kReplayHeaderSize + 593];
+    bytes[kReplayHeaderSize + 304 + 2] = bytes[kReplayHeaderSize + 304];
+    bytes[kReplayHeaderSize + 304 + 3] = bytes[kReplayHeaderSize + 305];
     replay_detail::refreshAllCrcs(path, bytes, count);
     CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 

@@ -88,7 +88,6 @@ class UciEngine {
     std::ostream& out_;
     std::mutex outMutex_;
     Game game_;
-    PositionHistory history_;
     MaterialEvaluator evaluator_;
     MCTS mcts_;
     bool batched_ = false;

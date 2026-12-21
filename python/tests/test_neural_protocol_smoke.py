@@ -27,14 +27,14 @@ from pathlib import Path
 
 MAGIC = 0x314E4743
 VERSION = 1
-ENCODED_BYTES = 448
+ENCODED_BYTES = 160
 MAX_BATCH = 256
 MAX_LEGAL = 256
 REPLAY_MAGIC = 0x31524743
-REPLAY_VERSION = 2
+REPLAY_VERSION = 3
 REPLAY_HEADER_SIZE = 64
-REPLAY_RECORD_SIZE = 1108
-REPLAY_LEGAL_OFFSET = 592
+REPLAY_RECORD_SIZE = 820
+REPLAY_LEGAL_OFFSET = 304
 REPLAY_TOPK = 32
 INVALID_POLICY_INDEX = 0xFFFF
 MAX_POLICY_INDEX = 20479
@@ -195,14 +195,14 @@ def verify_replay_shard(shard_path: Path, sidecar: dict, *, generation: int, wor
     payload = data[REPLAY_HEADER_SIZE:]
     assert len(payload) == count * REPLAY_RECORD_SIZE
     assert (zlib.crc32(payload) & 0xFFFFFFFF) == crc == sidecar["crc32"]
-    # Every record carries its own CRC32 over the first 1104 bytes and v2
-    # legal-move fields at offsets 588..1103.
+    # Every record carries its own CRC32 over the first 816 bytes and the
+    # legal-move fields at offsets 300..815 (v3 layout).
     for index in range(count):
         row = payload[index * REPLAY_RECORD_SIZE : (index + 1) * REPLAY_RECORD_SIZE]
-        stored = struct.unpack_from("<I", row, 1104)[0]
-        assert (zlib.crc32(row[:1104]) & 0xFFFFFFFF) == stored, index
-        legal_count = struct.unpack_from("<H", row, 588)[0]
-        reserved = struct.unpack_from("<H", row, 590)[0]
+        stored = struct.unpack_from("<I", row, 816)[0]
+        assert (zlib.crc32(row[:816]) & 0xFFFFFFFF) == stored, index
+        legal_count = struct.unpack_from("<H", row, 300)[0]
+        reserved = struct.unpack_from("<H", row, 302)[0]
         assert reserved == 0, index
         assert 0 <= legal_count <= MAX_LEGAL, (index, legal_count)
         legal = struct.unpack_from(f"<{MAX_LEGAL}H", row, REPLAY_LEGAL_OFFSET)
@@ -210,7 +210,7 @@ def verify_replay_shard(shard_path: Path, sidecar: dict, *, generation: int, wor
         assert all(0 <= value <= MAX_POLICY_INDEX for value in active), index
         assert len(set(active)) == legal_count, index
         assert all(value == INVALID_POLICY_INDEX for value in legal[legal_count:]), index
-        policy_index = struct.unpack_from(f"<{REPLAY_TOPK}H", row, 448)
+        policy_index = struct.unpack_from(f"<{REPLAY_TOPK}H", row, ENCODED_BYTES)
         targets = {value for value in policy_index if value != INVALID_POLICY_INDEX}
         assert targets <= set(active), index
     return count

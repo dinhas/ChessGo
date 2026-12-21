@@ -2,7 +2,7 @@
 
 Matches PLAN.md sections 5.3-5.4 and docs/encoding.md:
 
-* Input: (B, 56, 8, 8) bit planes from the C++ encoder.
+* Input: (B, 20, 8, 8) bit planes from the C++ encoder (no history — ADR-011).
 * Trunk: stem conv + ``blocks`` pre-activation residual blocks with GroupNorm
   and ReLU (GroupNorm behaves identically in train/eval and with batch size 1).
 * Policy head: per-square from/to embeddings whose inner product yields 4096

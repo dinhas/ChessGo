@@ -21,7 +21,7 @@ Phase 2 adds the end-to-end tiny self-play RL loop: C++ self-play and match
 binaries, a Python Mini network and trainer, a local TCP inference bridge, a
 replay store and a stateless Kaggle session orchestrator. The v1 plan
 (ADR-009) now pivots the critical path to **supervised learning**: the existing
-encoding, replay v2, model, trainer, checkpoint and evaluation code are reused,
+encoding, replay, model, trainer, checkpoint and evaluation code are reused,
 while an SL data importer, SL training script and neural UCI path are the next
 implementation items. The earlier first Kaggle smoke session remains useful
 for throughput/RL validation but is no longer the v1 gate (it needs the user's
@@ -30,9 +30,9 @@ private Hugging Face repo, token and 2×T4 quota; see
 
 **C++ (`cpp/`):**
 
-- **Position encoding and replay** (`encoding.cpp`, `replay.cpp`): 56-plane
-  bit-packed positions, canonical 16-bit policy indices, top-32 quantised
-  policy targets, and replay v2: fixed-size 1108-byte records carrying the
+- **Position encoding and replay** (`encoding.cpp`, `replay.cpp`): 20-plane
+  (no-history, ADR-011) bit-packed positions, canonical 16-bit policy indices,
+  top-32 quantised policy targets, and replay v3: fixed-size 820-byte records carrying the
   full legal-move set (`legalMoveCount`, 256-slot `legalMoveIndex`) in
   64-byte-header shards with per-record and whole-shard CRC32 plus JSON
   sidecars. Specs: [`docs/encoding.md`](docs/encoding.md),
@@ -54,7 +54,7 @@ private Hugging Face repo, token and 2×T4 quota; see
 **Python (`python/chessgo/`, `python/scripts/`):**
 
 - **Encoding/replay helpers and Mini network** (`encoding.py`, `replay.py`,
-  `model.py`): NumPy replay v2 reader/writer with integrity checks (header,
+  `model.py`): NumPy replay v3 reader/writer with integrity checks (header,
   shard and per-record CRC32, legal-move-field validation), recency-mixture
   replay sampling without replacement with per-row metadata (`flags`,
   `generation`, `game_id`, `ply`), and the 4-block × 64-channel residual Mini
@@ -157,7 +157,7 @@ See [`docs/decisions.md`](docs/decisions.md) for ADR-001 (rules library),
 ADR-002 (cloud-only builds), ADR-003 (placeholder evaluator), ADR-004
 (encoding + replay v1), ADR-005 (hybrid inference bridge, Mini network,
 trainer), ADR-006 (stateless HF state, promotion gate, time guards), ADR-007
-(replay v2 legal-move sets, full-legal policy loss, recency sampling, dynamic
+(replay v3 legal-move sets, full-legal policy loss, recency sampling, dynamic
 steps), ADR-008 (SPRT/CI promotion gate, search batching/FPU, run-safety
 fixes, optimizer/architecture/encoding tuning) and ADR-009 (v1 SL-first pivot,
 allowed external data, optional RL fine-tuning).
@@ -169,8 +169,8 @@ Chessgo/
 ├─ PLAN.md                       full design, roadmap, risks, budget
 ├─ docs/
 │  ├─ decisions.md               architecture decision records (ADR-001..009)
-│  ├─ encoding.md                56-plane encoding, policy index, targets
-│  ├─ replay.md                  replay shard format v2 and replay window
+│  ├─ encoding.md                20-plane encoding, policy index, targets
+│  ├─ replay.md                  replay shard format v3 and replay window
 │  ├─ inference-protocol.md      CGN1 TCP protocol and inference server
 │  └─ kaggle-runbook.md          Kaggle smoke session checklist and reading results
 ├─ configs/
@@ -264,7 +264,7 @@ and scratch output under `runs/mini_smoke/`, printing a JSON summary and
 writing `report.json`.
 
 > **v1 SL path (planned):** the next implementation phase adds
-> `chessgo-slimport` (C++, emits replay v2-compatible SL shards from PGN/position
+> `chessgo-slimport` (C++, emits replay v3 SL shards from PGN/position
 > data with authoritative encoding/legality/policy targets) and
 > `python/scripts/train_sl.py` (SL epochs/validation/resumable checkpoints),
 > followed by neural evaluation in `chessgo-uci`. The self-play session harness

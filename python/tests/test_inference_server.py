@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from chessgo.constants import INPUT_PLANES
+from chessgo.constants import ENCODED_BYTES, INPUT_PLANES
 from chessgo.encoding import pack_planes
 from chessgo.inference_server import InferenceServer
 from chessgo.model import ChessNet, ModelConfig
@@ -219,7 +219,7 @@ def test_inference_server_register_checkpoint_matches_direct_model(tmp_path) -> 
         server.register_checkpoint(0, str(path))
         with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
             responses = client.evaluate(EvalRequest(model_id=0, positions=positions, legal_indices=legal))
-        flat = np.frombuffer(b"".join(positions), dtype=np.uint8).reshape(2, 448)
+        flat = np.frombuffer(b"".join(positions), dtype=np.uint8).reshape(2, ENCODED_BYTES)
         from chessgo.encoding import unpack_planes_batch
 
         planes = torch.from_numpy(unpack_planes_batch(flat).astype(np.float32))

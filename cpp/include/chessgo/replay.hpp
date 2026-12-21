@@ -13,12 +13,14 @@ namespace chessgo {
 // Compact, fixed-size replay shards. The format is documented in
 // docs/replay.md and mirrored by python/chessgo/replay.py.
 inline constexpr std::uint32_t kReplayMagic = 0x31524743;  // bytes "CGR1"
-inline constexpr std::uint16_t kReplayVersion = 2;
+inline constexpr std::uint16_t kReplayVersion = 3;
 inline constexpr int kReplayTopK = 32;
 inline constexpr int kReplayMaxLegalMoves = kMaxLegalMoves;  // 256
 inline constexpr std::size_t kReplayHeaderSize = 64;
-inline constexpr std::size_t kReplayRecordSize = 1108;
-inline constexpr std::size_t kReplayRecordCrcOffset = 1104;
+// Planes (160) + policy index/probability (128) + metadata (16) + legal
+// move list (512) + CRC32 (4) = 820 bytes (v3, 20-plane encoding — ADR-011).
+inline constexpr std::size_t kReplayRecordSize = static_cast<std::size_t>(kEncodedBytes) + 660;
+inline constexpr std::size_t kReplayRecordCrcOffset = kReplayRecordSize - 4;
 
 struct ReplayRecord {
     ReplayRecord() {

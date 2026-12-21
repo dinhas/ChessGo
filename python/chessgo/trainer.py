@@ -48,7 +48,9 @@ CHECKPOINT_FORMAT = "chessgo-checkpoint-v1"
 # Bump when training/checkpoint semantics change incompatibly so restored
 # checkpoints/manifests/reports can tell which code produced them. Older
 # checkpoints without this field load with ``code_version=None``.
-CODE_VERSION = "chessgo-council-3456-v1"
+# v2: 20-plane no-history featureset (ADR-011) — 56-plane checkpoints/shards
+# are incompatible and resume is rejected by shape/config validation.
+CODE_VERSION = "chessgo-council-3456-v2"
 
 # Train-config fields that define optimizer dynamics. On strict checkpoint
 # resume these must match the saved values (sampling/session fields such as

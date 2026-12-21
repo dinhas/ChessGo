@@ -703,3 +703,60 @@ that C++ owns legality/encoding and Python never derives legal moves
   untouched, and `play_uci.py` remains the terminal/GUI launch path.
 - One active game per backend process (local single-user tool); concurrency
   beyond that is out of scope until needed.
+
+---
+
+## ADR-011 — No-history 20-plane featureset; replay v3 (clean break)
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Supersedes:** the 56-plane layout, 4-ply history planes and replay v2
+  record size in ADR-004/ADR-007 and `docs/encoding.md`/`docs/replay.md`.
+  Encoding orientation, policy indices and all other technical decisions
+  remain in force. Data-side context: `docs/stockfish-data-migration.md`
+  (Stockfish-labelled position dataset, ≥7M positions, replaces human-game
+  SL labels per ADR-009's allowance for engine-labelled data).
+
+### Context
+
+The v1 SL dataset is switching from human PGN games to Stockfish-labelled
+positions (FEN + best move + evaluation, no preceding moves). The 56-plane
+encoding fed 4 history snapshots (planes `0..47`); position datasets have no
+history, so training would see those planes permanently zero while UCI/MCTS/
+self-play inference feeds real history — a train/play mismatch whose dead
+first-conv weights receive no gradient and stay near random init. Chess is
+Markov in (board, castling, en-passant, halfmove clock, repetition counts):
+threefold/2-fold state is already carried by planes 18/19 from the board's
+own move history and decided by the rules layer in search, so history
+snapshots added little beyond that.
+
+### Decision
+
+1. **20-plane single-position encoding.** Planes `0..5` side-to-move pieces,
+   `6..11` opponent pieces, `12..15` castling, `16` en-passant, `17`
+   halfmove>=50, `18` twofold, `19` clock thermometer + threefold bit
+   (unchanged semantics, renumbered from `48..55`). Packed size 160 bytes.
+   `PositionHistory`/`PositionSnapshot` encoder plumbing is removed; MCTS,
+   UCI, self-play, match and both SL importer modes encode the current
+   board only. Repetition detection is unaffected (it reads the board's
+   internal move history, not snapshots).
+2. **Replay v3 (clean break).** Version `3`, record size `820` (160 plane
+   bytes; fields after the planes shift -288 vs v2), CRC offset `816`.
+   V1/v2 shards are rejected, not migrated; SL/self-play shards are
+   regenerated. `CGN1` frames carry 160 plane bytes per position.
+3. **Checkpoint invalidation by design.** Input shape changes (stem conv
+   derives channels from `INPUT_PLANES`/`kInputPlanes`), and `CODE_VERSION`
+   bumps to `chessgo-council-3456-v2`, so strict resume rejects 56-plane
+   checkpoints rather than silently mis-loading them.
+
+### Consequences
+
+- Smaller shards (820 vs 1108 bytes/record; ~5.7 GB per 7M positions) and
+  less dead input compute for Mini/Base models.
+- The network can no longer use snapshot differences to spot immediate
+  repetition cycles; planes 18/19 plus in-search threefold handling cover
+  the rules-relevant part. History-aware play (e.g. preferring not to repeat
+  when winning) must come from search/legal outcome modelling, as with
+  stateless NNUE evaluators.
+- Re-adding history later (e.g. an 8-ply ablation) is again a versioned
+  format change across encoding/replay/CGN1/model/tests/docs.

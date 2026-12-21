@@ -40,7 +40,7 @@ Then `batch` position blocks, concatenated:
 
 | Field | Size | Meaning |
 |---|---:|---|
-| `planes` | 448 bytes | encoded position (`docs/encoding.md`) |
+| `planes` | 160 bytes | encoded position (`docs/encoding.md`) |
 | `legal_count` | u16 | number of legal moves (0..256) |
 | `legal_index` | `legal_count × u16` | canonical policy indices of the legal moves, in the order the search expects probabilities back |
 
@@ -80,8 +80,8 @@ legal move.
   connection. Protocol errors (bad magic/version, batch or legal-count
   mismatch) are not retried.
 - `NeuralEvaluator` adapts the client to `BatchedEvaluator`: for each
-  `EvaluationRequest` it encodes the position with the supplied history (or
-  the current board if no history), maps each legal move through
+  `EvaluationRequest` it encodes the current board (single-position encoding,
+  no history — ADR-011), maps each legal move through
   `policyIndex(move, sideToMove)` in legal-move order, and returns the response
   value/policy as an `Evaluation`. `MCTS::simulateBatch()` sends all collected
   leaf positions of a search batch in one protocol request.

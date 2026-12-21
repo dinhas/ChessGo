@@ -9,6 +9,7 @@ import pytest
 
 from chessgo.constants import (
     ENCODED_BYTES,
+    INPUT_PLANES,
     INVALID_POLICY_INDEX,
     MAX_POLICY_INDEX,
     REPLAY_MAX_LEGAL_MOVES,
@@ -35,19 +36,19 @@ from chessgo.replay import (
 
 
 def test_pack_unpack_roundtrip_and_bit_order() -> None:
-    planes = np.zeros((56, 8, 8), dtype=np.uint8)
+    planes = np.zeros((INPUT_PLANES, 8, 8), dtype=np.uint8)
     planes[0, 0, 0] = 1  # a1 on plane 0 -> byte 0 bit 0
     planes[0, 3, 5] = 1  # f4 -> rank 3 byte 3 bit 5
-    planes[47, 7, 7] = 1  # h8 on the last history plane
-    planes[55, 1, 2] = 1  # padding plane still round-trips
+    planes[19, 7, 7] = 1  # h8 on the last plane
+    planes[19, 1, 2] = 1  # clock/repetition plane still round-trips
     packed = pack_planes(planes)
     assert len(packed) == ENCODED_BYTES
     assert packed[0] == 0b00000001
     assert packed[3] == 0b00100000
-    assert packed[47 * 8 + 7] == 0b10000000
-    assert packed[55 * 8 + 1] == 0b00000100
+    assert packed[19 * 8 + 7] == 0b10000000
+    assert packed[19 * 8 + 1] == 0b00000100
     unpacked = unpack_planes(packed)
-    assert unpacked.shape == (56, 8, 8)
+    assert unpacked.shape == (INPUT_PLANES, 8, 8)
     np.testing.assert_array_equal(unpacked, planes)
 
     shifted = np.roll(planes, 1, axis=1)
@@ -124,15 +125,15 @@ def test_replay_shard_roundtrip_crc_and_sidecar(tmp_path) -> None:
         seed=123456789,
     )
     assert info.record_count == count
-    assert info.version == REPLAY_VERSION == 2
-    assert path.stat().st_size == 64 + count * REPLAY_RECORD_SIZE == 64 + count * 1108
+    assert info.version == REPLAY_VERSION == 3
+    assert path.stat().st_size == 64 + count * REPLAY_RECORD_SIZE == 64 + count * 820
 
     header = read_replay_header(path)
     assert header.record_count == count
     assert header.generation == 3
     assert header.worker_id == 2
     assert header.seed == 123456789
-    assert header.version == 2 and header.record_size == 1108
+    assert header.version == 3 and header.record_size == 820
 
     parsed_info, records = read_replay_shard(path, verify_records=True)
     assert parsed_info.crc32 == info.crc32 == header.crc32
@@ -170,7 +171,7 @@ def test_replay_shard_roundtrip_crc_and_sidecar(tmp_path) -> None:
 
     # Flip one payload byte: shard CRC fails.
     corrupted = bytearray(path.read_bytes())
-    corrupted[64 + 1104] ^= 0xFF
+    corrupted[64 + REPLAY_RECORD_SIZE - 4] ^= 0xFF
     bad_path = tmp_path / "bad.cgr"
     bad_path.write_bytes(bytes(corrupted))
     with pytest.raises(ReplayFormatError):
@@ -183,7 +184,7 @@ def test_replay_shard_roundtrip_crc_and_sidecar(tmp_path) -> None:
         load_sidecar_entries(tmp_path)
 
 
-def test_replay_v2_record_crc_reserved_and_reader_validation(tmp_path) -> None:
+def test_replay_v3_record_crc_reserved_and_reader_validation(tmp_path) -> None:
     path = tmp_path / "valid.cgr"
     make_synthetic_shard(path, 2, seed=11, generation=1)
     original = path.read_bytes()
@@ -195,7 +196,9 @@ def test_replay_v2_record_crc_reserved_and_reader_validation(tmp_path) -> None:
         for index in range(count):
             start = 64 + index * REPLAY_RECORD_SIZE
             row = memoryview(data)[start : start + REPLAY_RECORD_SIZE]
-            struct.pack_into("<I", data, start + 1104, zlib.crc32(row[:1104]) & 0xFFFFFFFF)
+            struct.pack_into(
+                "<I", data, start + REPLAY_RECORD_SIZE - 4, zlib.crc32(row[: REPLAY_RECORD_SIZE - 4]) & 0xFFFFFFFF
+            )
         payload = bytes(data[64:])
         struct.pack_into("<I", data, 36, zlib.crc32(payload) & 0xFFFFFFFF)
         target = tmp_path / "mutated.cgr"
@@ -212,13 +215,13 @@ def test_replay_v2_record_crc_reserved_and_reader_validation(tmp_path) -> None:
         read_replay_shard(stale)
 
     # Reserved field must be zero even with valid shard and record CRCs.
-    reserved = rewrite_with_crcs(lambda buf: buf.__setitem__(64 + 590, 1))
+    reserved = rewrite_with_crcs(lambda buf: buf.__setitem__(64 + 302, 1))
     with pytest.raises(ReplayFormatError, match="reserved"):
         read_replay_shard(reserved)
 
     # Active legal count/index invariants are also checked on read.
     def invalid_active(buf) -> None:
-        buf[64 + 588] = 2  # count=2 but slot 1 remains 0xFFFF padding
+        buf[64 + 300] = 2  # count=2 but slot 1 remains 0xFFFF padding
 
     illegal = rewrite_with_crcs(invalid_active)
     with pytest.raises(ReplayFormatError):
@@ -309,7 +312,7 @@ def test_replay_buffer_sampling_and_trimming(tmp_path) -> None:
     }
 
     batch = buffer.sample_batch(16, rng=np.random.default_rng(3))
-    assert batch["planes"].shape == (16, 56, 8, 8)
+    assert batch["planes"].shape == (16, INPUT_PLANES, 8, 8)
     assert set(np.unique(batch["planes"]).tolist()) <= {0.0, 1.0}
     assert batch["policy_index"].shape == (16, REPLAY_TOPK)
     assert batch["policy_probability"].shape == (16, REPLAY_TOPK)

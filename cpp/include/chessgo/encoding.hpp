@@ -13,32 +13,31 @@ namespace chessgo {
 // trainer. The layout is intentionally small and fully specified in
 // docs/encoding.md:
 //
-//   56 planes x 64 bits (448 bytes), plane-major, LSB = oriented square 0.
-//   Planes  0..47: 4 history plies x 12 piece planes (current ply first).
-//                  Within one ply: current player's P,N,B,R,Q,K then the
-//                  opponent's P,N,B,R,Q,K.
-//   Planes 48..51: castling rights (current K, current Q, opponent K, opponent Q).
-//   Plane  52:     en-passant target square.
-//   Plane  53:     halfmove clock >= 50.
-//   Plane  54:     current position has occurred before (twofold).
-//   Plane  55:     clock/repetition metadata (formerly padding): bits
-//                  0..62 are a unary thermometer for the halfmove clock
-//                  scaled to the 100-ply fifty-move horizon (bit i set iff
-//                  i < ceil(63 * clock / 100), so the popcount grows with
-//                  the clock), and bit 63 is set iff the position has
-//                  occurred at least twice before (threefold available).
-//                  The popcount therefore gives a graded clock signal
-//                  instead of only the binary >= 50 flag, within the fixed
-//                  56-plane bit-packed format (replay size unchanged).
+//   20 planes x 64 bits (160 bytes), plane-major, LSB = oriented square 0.
+//   (No-history featureset, ADR-011: earlier revisions carried 4 history
+//   plies in planes 0..47; the position is now Markov in the current board
+//   plus the metadata planes below, and repetition is handled by the rules
+//   layer / planes 18..19.)
+//   Planes 0..5:   current player's P,N,B,R,Q,K.
+//   Planes 6..11:  opponent's P,N,B,R,Q,K.
+//   Planes 12..15: castling rights (current K, current Q, opponent K, opponent Q).
+//   Plane  16:     en-passant target square.
+//   Plane  17:     halfmove clock >= 50.
+//   Plane  18:     current position has occurred before (twofold).
+//   Plane  19:     clock/repetition metadata: bits 0..62 are a unary
+//                  thermometer for the halfmove clock scaled to the 100-ply
+//                  fifty-move horizon (bit i set iff i < ceil(63 * clock /
+//                  100), so the popcount grows with the clock), and bit 63
+//                  is set iff the position has occurred at least twice
+//                  before (threefold available).
 //
 // The board is oriented from the side-to-move perspective. For Black this is a
 // rank flip only (square ^ 56), which keeps files stable so kingside remains the
 // h-side and castling/promotion indices are uniform for both colours.
-inline constexpr int kHistoryPlies = 4;
 inline constexpr int kPiecePlanes = 12;
-inline constexpr int kInputPlanes = 56;
+inline constexpr int kInputPlanes = 20;
 inline constexpr int kPlaneBytes = 8;
-inline constexpr int kEncodedBytes = kInputPlanes * kPlaneBytes;  // 448
+inline constexpr int kEncodedBytes = kInputPlanes * kPlaneBytes;  // 160
 inline constexpr int kPolicySquares = 64;
 inline constexpr int kPolicyBaseLogits = kPolicySquares * kPolicySquares;  // 4096
 inline constexpr int kPolicyPromoClasses = 4;  // queen, rook, bishop, knight
@@ -46,34 +45,6 @@ inline constexpr std::uint16_t kInvalidPolicyIndex = 0xFFFF;
 inline constexpr std::uint16_t kMaxPolicyIndex =
     static_cast<std::uint16_t>((kPolicyPromoClasses << 12) | (63 << 6) | 63);  // 20479
 inline constexpr int kMaxLegalMoves = 256;
-
-// Compact snapshot of the piece placement, used to build the 4-ply history
-// without copying a full chess::Board (which also carries repetition state).
-struct PositionSnapshot {
-    // [color * 6 + pieceType], color 0 = White, 1 = Black, pieceType 0..5 =
-    // pawn, knight, bishop, rook, queen, king.
-    std::array<std::uint64_t, 12> pieces{};
-
-    static PositionSnapshot fromBoard(const Board& board);
-};
-
-// Ring buffer of the last kHistoryPlies positions. backIndex 0 is the current
-// position, 1 is one ply ago, and so on. Missing history is simply absent.
-class PositionHistory {
-   public:
-    PositionHistory() = default;
-    explicit PositionHistory(const Board& board) { push(board); }
-
-    void push(const Board& board);
-    void clear() noexcept;
-    std::size_t size() const noexcept { return count_; }
-    // Returns nullptr when backIndex >= size().
-    const PositionSnapshot* at(std::size_t backIndex) const noexcept;
-
-   private:
-    std::array<PositionSnapshot, kHistoryPlies> snapshots_{};
-    std::size_t count_ = 0;
-};
 
 struct EncodedPosition {
     std::array<std::uint64_t, kInputPlanes> planes{};
@@ -98,9 +69,8 @@ struct PolicyIndexParts {
 };
 PolicyIndexParts decodePolicyIndex(std::uint16_t index);
 
-// Encodes a position plus its recent history. If the history is empty the
-// current board is used as the only snapshot.
-EncodedPosition encodePosition(const Board& board, const PositionHistory& history);
+// Encodes the current position only (20 planes, no history — ADR-011).
+// Repetition/clock metadata comes from the board's own move history.
 EncodedPosition encodePosition(const Board& board);
 
 struct MoveVisit {

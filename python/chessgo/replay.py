@@ -1,7 +1,7 @@
-"""Compact fixed-size replay shards (format v2, docs/replay.md).
+"""Compact fixed-size replay shards (format v3, docs/replay.md).
 
 C++ writes shards during self-play; Python verifies, reads and samples them.
-The structured NumPy dtype below mirrors the 1108-byte record byte-for-byte.
+The structured NumPy dtype below mirrors the 820-byte record byte-for-byte.
 """
 
 from __future__ import annotations
@@ -65,7 +65,21 @@ RECORD_DTYPE = np.dtype(
             ("<u2", (REPLAY_MAX_LEGAL_MOVES,)),
             "<u4",
         ],
-        "offsets": [0, 448, 512, 576, 577, 579, 580, 584, 588, 590, 592, 1104],
+        # Offsets follow the plane bytes (160 in v3 — ADR-011).
+        "offsets": [
+            0,
+            ENCODED_BYTES,
+            ENCODED_BYTES + 64,
+            ENCODED_BYTES + 128,
+            ENCODED_BYTES + 129,
+            ENCODED_BYTES + 131,
+            ENCODED_BYTES + 132,
+            ENCODED_BYTES + 136,
+            ENCODED_BYTES + 140,
+            ENCODED_BYTES + 142,
+            ENCODED_BYTES + 144,
+            REPLAY_RECORD_SIZE - 4,
+        ],
         "itemsize": REPLAY_RECORD_SIZE,
         "align": False,
     }
@@ -73,7 +87,6 @@ RECORD_DTYPE = np.dtype(
 assert RECORD_DTYPE.itemsize == REPLAY_RECORD_SIZE
 _REPLAY_RECORD_CRC_OFFSET = REPLAY_RECORD_SIZE - 4
 _REPLAY_RECORD_CRC_BYTES = _REPLAY_RECORD_CRC_OFFSET
-assert _REPLAY_RECORD_CRC_OFFSET == 1104 and _REPLAY_RECORD_CRC_BYTES == 1104
 
 
 class ReplayFormatError(ValueError):

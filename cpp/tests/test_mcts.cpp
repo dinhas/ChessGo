@@ -165,7 +165,8 @@ TEST(mcts_mate_discount_scales_terminal_value) {
         REQUIRE(mate != Move(Move::NO_MOVE));
         mcts.search(300);
         CHECK(mcts.bestMove() == mate);
-        const RootChildStats* mateStat = mcts_detail::findStat(mcts.rootStats(), mate);
+        const auto stats = mcts.rootStats();
+        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
         REQUIRE(mateStat != nullptr);
         CHECK_NEAR(mateStat->q, 0.5, 0.02);
     }
@@ -181,7 +182,8 @@ TEST(mcts_mate_discount_scales_terminal_value) {
         REQUIRE(mate != Move(Move::NO_MOVE));
         mcts.search(300);
         CHECK(mcts.bestMove() == mate);
-        const RootChildStats* mateStat = mcts_detail::findStat(mcts.rootStats(), mate);
+        const auto stats = mcts.rootStats();
+        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
         REQUIRE(mateStat != nullptr);
         CHECK(mateStat->q > 0.9);
     }

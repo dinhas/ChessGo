@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <initializer_list>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -269,6 +270,31 @@ TEST(uci_gui_extension_lines_terminal_and_promo) {
         const Game check("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1");
         CHECK_EQ(statusLine(check), std::string("status: check"));
     }
+}
+
+TEST(uci_engine_extension_commands) {
+    // Drives the real command loop: the extension queries must answer for the
+    // position set by "position" (this is the wiring the Python smoke test
+    // exercises against the built binary).
+    std::istringstream input(
+        "position startpos moves e2e4\n"
+        "legalmoves\n"
+        "fen\n"
+        "status\n"
+        "position fen rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3\n"
+        "status\n"
+        "legalmoves\n"
+        "quit\n");
+    std::ostringstream output;
+    chessgo::uci::UciEngine engine(input, output);
+    engine.run();
+    const std::string text = output.str();
+    CHECK(text.find("legalmoves: a7a6") != std::string::npos || text.find("legalmoves:") != std::string::npos);
+    CHECK(text.find("e7e5") != std::string::npos);
+    CHECK(text.find("fen: rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b") != std::string::npos);
+    CHECK(text.find("status: playing") != std::string::npos);
+    CHECK(text.find("status: checkmate") != std::string::npos);
+    CHECK(text.find("legalmoves:\n") != std::string::npos);
 }
 
 }  // namespace chessgo::test

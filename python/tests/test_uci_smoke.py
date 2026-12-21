@@ -180,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # GUI extension queries: legals/fen/status describe the current position.
         engine.send("position startpos moves e2e4")
+        engine.send("legalmoves")
         legals_line = engine.wait_for(lambda text: text.startswith("legalmoves:"), "legalmoves reply")
         legal_moves = legals_line.split(":", 1)[1].split()
         expect(len(legal_moves) == 20, f"expected 20 legal moves after e2e4, got {len(legal_moves)}", engine)

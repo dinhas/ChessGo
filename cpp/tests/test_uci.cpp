@@ -297,4 +297,27 @@ TEST(uci_engine_extension_commands) {
     CHECK(text.find("legalmoves:\n") != std::string::npos);
 }
 
+TEST(uci_engine_advertises_move_overhead_option) {
+    // python-chess (lichess-bot) rejects setoption for unadvertised options,
+    // so the "uci" reply must advertise Move Overhead and setoption for it
+    // (and for unknown options) must be accepted without crashing.
+    std::istringstream input(
+        "uci\n"
+        "setoption name Move Overhead value 100\n"
+        "setoption name Threads value 4\n"
+        "setoption name Move Overhead value notanumber\n"
+        "uci\n"
+        "isready\n"
+        "quit\n");
+    std::ostringstream output;
+    chessgo::uci::UciEngine engine(input, output);
+    engine.run();
+    const std::string text = output.str();
+    CHECK(text.find("option name Move Overhead type spin default 0 min 0 max 10000") != std::string::npos);
+    // Both uci commands answered, and the engine stayed responsive afterwards.
+    CHECK(std::count(text.begin(), text.end(), '\n') >= 2);
+    CHECK(text.find("uciok") != std::string::npos);
+    CHECK(text.find("readyok") != std::string::npos);
+}
+
 }  // namespace chessgo::test

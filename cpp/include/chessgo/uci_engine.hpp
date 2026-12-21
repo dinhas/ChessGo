@@ -79,6 +79,7 @@ class UciEngine {
     void handleLine(const std::vector<std::string>& tokens);
     bool applyPosition(const std::vector<std::string>& tokens);
     void handleGo(const std::vector<std::string>& tokens);
+    void handleSetOption(const std::vector<std::string>& tokens);
     void stopSearch();
     void searchWorker(SearchLimits limits);
     void send(const std::string& text);
@@ -94,6 +95,9 @@ class UciEngine {
     int batchSize_ = 1;
     std::thread searchThread_;
     std::atomic<bool> stopRequested_{false};
+    // "Move Overhead" UCI option (ms): subtracted from every time-based
+    // search budget so slow-sync GUIs/bot drivers don't flag the engine.
+    int moveOverheadMs_ = 0;
     // True only for "go infinite" (no node/time bound). On EOF a bounded search is
     // allowed to finish so batch/smoke drivers can pipe commands without a timed
     // "stop"; an unbounded search is always stopped.

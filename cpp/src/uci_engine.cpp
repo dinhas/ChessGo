@@ -235,11 +235,56 @@ bool UciEngine::applyPosition(const std::vector<std::string>& tokens) {
     }
 }
 
+void UciEngine::handleSetOption(const std::vector<std::string>& tokens) {
+    // Grammar: setoption name <multi-word name...> value <value...>
+    // Only "Move Overhead" (spin, ms) is supported; unknown options are
+    // ignored, as UCI requires. GUIs such as python-chess validate options
+    // client-side against what the "uci" reply advertises, so anything set
+    // here must also be advertised there (and vice versa).
+    std::size_t nameIndex = tokens.size();
+    std::size_t valueIndex = tokens.size();
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+        if (tokens[i] == "name" && nameIndex == tokens.size()) {
+            nameIndex = i;
+        } else if (tokens[i] == "value" && nameIndex != tokens.size()) {
+            valueIndex = i;
+            break;
+        }
+    }
+    if (nameIndex == tokens.size() || valueIndex == tokens.size() || valueIndex + 1 >= tokens.size()) {
+        return;
+    }
+    std::string name;
+    for (std::size_t i = nameIndex + 1; i < valueIndex; ++i) {
+        if (!name.empty()) {
+            name += ' ';
+        }
+        name += tokens[i];
+    }
+    // Case-insensitive compare against "Move Overhead".
+    std::string lowered = name;
+    for (char& c : lowered) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    if (lowered != "move overhead") {
+        return;
+    }
+    int value = 0;
+    if (parseInt(tokens[valueIndex + 1], value)) {
+        moveOverheadMs_ = std::clamp(value, 0, 10000);
+    }
+}
+
 void UciEngine::handleGo(const std::vector<std::string>& tokens) {
     // "go" is tokens[0]; parse the arguments after it.
     const std::vector<std::string> args(tokens.begin() + 1, tokens.end());
     const GoParams params = parseGo(args);
-    const SearchLimits limits = limitsFromGo(params, game_.sideToMove());
+    SearchLimits limits = limitsFromGo(params, game_.sideToMove());
+    if (limits.timeMs > 0 && moveOverheadMs_ > 0) {
+        limits.timeMs = std::max(1, limits.timeMs - moveOverheadMs_);
+    }
 
     if (searchThread_.joinable()) {
         stopSearch();  // protocol violation guard: never keep two searches alive
@@ -300,7 +345,8 @@ void UciEngine::handleLine(const std::vector<std::string>& tokens) {
     const std::string& command = tokens[0];
 
     if (command == "uci") {
-        send(std::string("id name ") + kName + "\nid author " + kAuthor + "\nuciok");
+        send(std::string("id name ") + kName + "\nid author " + kAuthor +
+             "\noption name Move Overhead type spin default 0 min 0 max 10000\nuciok");
     } else if (command == "isready") {
         send("readyok");
     } else if (command == "ucinewgame") {
@@ -324,6 +370,8 @@ void UciEngine::handleLine(const std::vector<std::string>& tokens) {
         send(fenLine(game_));
     } else if (command == "status") {
         send(statusLine(game_));
+    } else if (command == "setoption") {
+        handleSetOption(tokens);
     }
     // "quit" is handled in run(); unknown commands are ignored as UCI requires.
 }

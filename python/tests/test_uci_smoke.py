@@ -133,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
         engine.wait_for(lambda line: line == "uciok", "uciok")
         expect(any(line.startswith("id name Chessgo") for line in engine.received), "missing id name", engine)
         expect(any(line.startswith("id author ") for line in engine.received), "missing id author", engine)
+        expect(
+            any(line.startswith("option name Move Overhead ") for line in engine.received),
+            "missing Move Overhead option advertisement",
+            engine,
+        )
+        # python-chess (lichess-bot) setoptions only advertised options; ours must be accepted.
+        engine.send("setoption name Move Overhead value 100")
+        engine.send("setoption name Threads value 4")
         print("[ok] uci handshake")
 
         engine.send("isready")

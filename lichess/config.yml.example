@@ -31,7 +31,9 @@ engine:
   debug: false
 
   uci_options:
-    Move Overhead: 100              # ms safety margin under the clock
+    # NOTE: no engine UCI options here — python-chess rejects setoption for
+    # anything the engine doesn't advertise in its `uci` reply. (The
+    # bot-side `move_overhead:` setting below still applies.)
     # Fixed thinking time per move instead of using the game clock.
     # Handy on this laptop's CPU inference; remove to let chessgo-uci
     # allocate time from wtime/btime itself (slow for bullet/blitz).

@@ -30,15 +30,13 @@ engine:
   ponder: false                     # our UCI ignores ponder; keep it off (less laptop CPU)
   debug: false
 
-  uci_options:
-    # NOTE: no engine UCI options here — python-chess rejects setoption for
-    # anything the engine doesn't advertise in its `uci` reply. (The
-    # bot-side `move_overhead:` setting below still applies.)
-    # Fixed thinking time per move instead of using the game clock.
-    # Handy on this laptop's CPU inference; remove to let chessgo-uci
-    # allocate time from wtime/btime itself (slow for bullet/blitz).
-    go_commands:
-      movetime: 1500
+  # No uci_options / go_commands: the engine thinks off the game clock
+  # (chessgo-uci budgets ~remaining/30 + 75% of increment per move, capped at
+  # half the remaining time), so it uses more time early in a 5-minute blitz
+  # game and tightens up as the clock runs down instead of flagging.
+  # The bot-side `move_overhead: 2000` below is the flag safety margin.
+  # (python-chess also rejects setoption for options the engine doesn't
+  # advertise in its `uci` reply — currently only Move Overhead is offered.)
 
 abort_time: 30
 move_overhead: 2000
@@ -50,7 +48,8 @@ challenge:
   preference: "human"
   variants:
     - standard
-  time_controls:                    # long enough that CPU inference won't flag
+  time_controls:                    # blitz fits: clock-based thinking scales down as time drops
+    - blitz
     - rapid
     - classical
   modes:

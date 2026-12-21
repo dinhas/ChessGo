@@ -37,6 +37,11 @@ def main() -> int:
 
     checkpoint = os.environ.get("CHESSGO_CHECKPOINT") or str(REPO_ROOT / "models" / "best.pt")
     argv = ["--checkpoint", checkpoint, "--device", os.environ.get("CHESSGO_DEVICE", "cpu")]
+    # MCTS leaves per neural RPC (play_uci --batch, default 4). Larger batches
+    # usually raise CPU inference throughput for a single game; override with
+    # $env:CHESSGO_BATCH=16 before launching lichess-bot.
+    if os.environ.get("CHESSGO_BATCH"):
+        argv += ["--batch", os.environ["CHESSGO_BATCH"]]
     uci_bin = os.environ.get("CHESSGO_UCI") or str(REPO_ROOT / "build" / "Release" / "chessgo-uci.exe")
     if Path(uci_bin).is_file():
         argv += ["--uci-bin", uci_bin]

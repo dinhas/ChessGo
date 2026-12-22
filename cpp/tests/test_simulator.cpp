@@ -37,6 +37,11 @@ TEST(simulator_wins_hanging_queen) {
     REQUIRE(!result.rootScores.empty());
     CHECK_EQ(Game::moveToUci(result.rootScores.front().move), std::string("d1d5"));
     CHECK(result.bestScoreCp > 300);
+    // Exact re-scoring: the runner-up must be far behind the free queen, not
+    // an aspiration bound masquerading as a near-equal alternative.
+    REQUIRE(result.rootScores.size() >= 2);
+    CHECK(result.rootScores[1].scoreCp < 400);
+    CHECK(result.exactComplete);
 }
 
 TEST(simulator_root_scores_sorted_and_complete) {
@@ -184,6 +189,15 @@ TEST(simulator_file_includes_played_move_and_depth_column) {
     CHECK(line.find("a2a3:") != std::string::npos);
     // 6th column carries achieved depth (2 for this config on startpos).
     CHECK(line.size() >= 2 && line.substr(line.size() - 2) == "\t2");
+}
+
+TEST(simulator_pinned_defender_does_not_defend_queen) {
+    // Bishop e3 appears to defend Qd4 against Bc5, but Be3 is absolutely
+    // pinned by Re8 against Ke1: the queen is in fact hanging (full loss).
+    const Board pinned = boardFromFen("4r1k1/8/8/2b5/3Q4/4B3/8/4K3 w - - 0 1");
+    const Board pinnedNoBishop = boardFromFen("4r1k1/8/8/8/3Q4/4B3/8/4K3 w - - 0 1");
+    const int swing = evaluateBoard(pinnedNoBishop) - evaluateBoard(pinned);
+    CHECK(swing > 800);
 }
 
 }  // namespace chessgo::test

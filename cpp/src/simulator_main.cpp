@@ -21,7 +21,8 @@ void printUsage() {
         << "  --temp-cp F          soft target temperature in cp (default 30)\n"
         << "  --limit N            only process first N positions (0 = all)\n"
         << "  --threads N          worker threads (0 = hardware concurrency)\n"
-        << "  --scores-out FILE    optional per-option scores: fen \\t move:cp,...\n";
+        << "  --scores-out FILE    optional per-option scores: fen \\t move:cp[*bound],...\n"
+        << "  --min-depth N        skip rows whose achieved search depth is below N\n";
 }
 
 std::string requireValue(int argc, char** argv, int& index, const char* flag) {
@@ -87,6 +88,8 @@ int main(int argc, char** argv) {
                 config.limit = parseU64(requireValue(argc, argv, i, "--limit"), "--limit");
             } else if (flag == "--threads") {
                 config.threads = parseInt(requireValue(argc, argv, i, "--threads"), "--threads");
+            } else if (flag == "--min-depth") {
+                config.minAchievedDepth = parseInt(requireValue(argc, argv, i, "--min-depth"), "--min-depth");
             } else {
                 throw std::invalid_argument("unknown option: " + flag);
             }
@@ -96,6 +99,7 @@ int main(int argc, char** argv) {
         std::cout << "{\"positionsSeen\":" << summary.positionsSeen
                   << ",\"positionsWritten\":" << summary.positionsWritten
                   << ",\"positionsSkipped\":" << summary.positionsSkipped
+                  << ",\"positionsBelowMinDepth\":" << summary.positionsBelowMinDepth
                   << ",\"abortedSearches\":" << summary.abortedSearches
                   << ",\"playedPresent\":" << summary.playedPresent
                   << ",\"playedLegal\":" << summary.playedLegal

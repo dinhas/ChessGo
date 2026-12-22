@@ -34,9 +34,11 @@ struct RootMoveScore {
 struct SimulationResult {
     bool terminal = false;
     bool aborted = false;  // budget stopped search before config.depth
+    bool exactComplete = true;  // every written top-K (and played) move was exactly re-searched
     int achievedDepth = 0;  // last completed iterative-deepening depth
     int bestScoreCp = 0;
     std::vector<RootMoveScore> rootScores;  // sorted best-first, all from achievedDepth
+    std::vector<char> scoreExact;  // parallel to rootScores: 1 = exact value, 0 = bound
     std::uint64_t nodes = 0;
 };
 
@@ -48,8 +50,10 @@ int evaluateBoard(const Board& board);
 // Side-to-move perspective evaluation (negamax leaf value).
 int evaluateSideToMove(const Board& board);
 
-// Full root search: one searched score per legal root move.
-SimulationResult simulatePosition(const Board& board, const SimulatorConfig& config);
+// Full root search: one searched score per legal root move. If playedMove is
+// legal it is always exactly re-scored alongside the written top-K.
+SimulationResult simulatePosition(const Board& board, const SimulatorConfig& config,
+                                  Move playedMove = Move(Move::NO_MOVE));
 
 struct SimulateFileConfig {
     SimulatorConfig sim;
@@ -58,6 +62,7 @@ struct SimulateFileConfig {
     std::string scoresPath;  // optional; fen \t move:cp,... (per-option value lost/earned)
     std::uint64_t limit = 0;  // 0 = all lines
     int threads = 0;          // 0 = hardware concurrency
+    int minAchievedDepth = 0;  // rows below this achieved depth are skipped (counted separately)
 };
 
 struct SimulateSummary {
@@ -68,6 +73,7 @@ struct SimulateSummary {
     std::uint64_t playedPresent = 0;  // input rows with a played_uci column value
     std::uint64_t playedLegal = 0;    // played_uci parsed as a legal move
     std::uint64_t playedWritten = 0;  // played move present in emitted soft targets
+    std::uint64_t positionsBelowMinDepth = 0;
     std::uint64_t totalAchievedDepth = 0;
     std::uint64_t totalNodes = 0;
     std::uint64_t elapsedMs = 0;

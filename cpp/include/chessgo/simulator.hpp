@@ -35,7 +35,8 @@ struct SimulationResult {
     bool terminal = false;
     bool aborted = false;  // budget stopped search before config.depth
     bool exactComplete = true;  // every written top-K (and played) move was exactly re-searched
-    int achievedDepth = 0;  // last completed iterative-deepening depth
+    int achievedDepth = 0;  // last completed iterative-deepening depth (checking lines may
+                            // extend up to 2 plies beyond nominal in search)
     int bestScoreCp = 0;
     std::vector<RootMoveScore> rootScores;  // sorted best-first, all from achievedDepth
     std::vector<char> scoreExact;  // parallel to rootScores: 1 = exact value, 0 = bound

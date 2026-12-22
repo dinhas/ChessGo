@@ -320,10 +320,13 @@ struct Searcher {
             return termScore;
         }
         const int standPat = evaluateSideToMove(board);
-        if (ply >= config.quiescenceMaxPly) {
+        const bool inCheck = board.inCheck();
+        if (ply >= config.quiescenceMaxPly && !inCheck) {
             return standPat;
         }
-        const bool inCheck = board.inCheck();
+        if (ply >= config.quiescenceMaxPly + 4) {
+            return standPat;  // hard stop even in check
+        }
         int best = standPat;
         if (!inCheck) {
             if (best >= beta) {
@@ -339,7 +342,7 @@ struct Searcher {
         for (int i = 0; i < moves.size(); ++i) {
             const Move move = moves[static_cast<std::size_t>(i)];
             bool include = board.isCapture(move) || move.typeOf() == Move::PROMOTION;
-            if (!inCheck && !include && ply == qsearchFirstPly) {
+            if (!inCheck && !include && qsearchFirstPly >= 0 && ply <= qsearchFirstPly + 2) {
                 // Horizon quiet checks: mating attacks often start with a
                 // non-capturing check. Test cheaply via make/unmake.
                 board.makeMove<true>(move);
@@ -378,7 +381,7 @@ struct Searcher {
             // forced mates hide just beyond the horizon. Capped by ply so
             // perpetual-check lines cannot extend forever (repetition draws
             // inside the search also terminate them via terminalCheck).
-            if (board.inCheck() && ply < currentIterationDepth + 24) {
+            if (board.inCheck() && ply < currentIterationDepth + 2) {
                 depth = 1;
             } else {
                 qsearchFirstPly = ply;
@@ -673,12 +676,15 @@ int evaluateBoard(const Board& board) {
             if (passed) {
                 const int relRank = isWhite ? pawn.rank : 7 - pawn.rank;
                 score += kPassedBonus[static_cast<std::size_t>(relRank)];
-                if (relRank == 6 && enemyKingSq >= 0) {
-                    // Promotion race: seventh-rank passer the enemy king cannot reach in time.
-                    const int dist = std::max(std::abs(pawn.file - (enemyKingSq % 8)),
-                                              std::abs(pawn.rank - (enemyKingSq / 8)));
-                    if (dist > 2) {
-                        score += 60;
+                if (relRank >= 4 && enemyKingSq >= 0) {
+                    // Promotion race: passer queens before the enemy king can
+                    // reach the promotion square (5th/6th/7th-rank passers).
+                    const int promoRank = isWhite ? 7 : 0;
+                    const int pawnMoves = isWhite ? (7 - pawn.rank) : pawn.rank;
+                    const int kingDist = std::max(std::abs(pawn.file - (enemyKingSq % 8)),
+                                                  std::abs(promoRank - (enemyKingSq / 8)));
+                    if (pawnMoves < kingDist) {
+                        score += (relRank == 6 ? 60 : (relRank == 5 ? 35 : 20));
                     }
                 }
             }
@@ -755,6 +761,8 @@ int evaluateBoard(const Board& board) {
         const std::uint64_t blackTargetZone = whiteKingSq >= 0 ? kingZoneMask(whiteKingSq) : 0ULL;
         std::uint64_t whiteAttackMask = 0;
         std::uint64_t blackAttackMask = 0;
+        std::uint64_t whiteOccMask = 0;
+        std::uint64_t blackOccMask = 0;
         int whiteZoneWeighted = 0;
         int blackZoneWeighted = 0;
         struct PieceAttackInfo {
@@ -859,11 +867,13 @@ int evaluateBoard(const Board& board) {
                 attacks &= pinMask;
             }
             if (isWhite) {
+                whiteOccMask |= (1ULL << sq);
                 whiteAttackMask |= attacks;
                 if ((attacks & whiteTargetZone) != 0) {
                     whiteZoneWeighted += weight;
                 }
             } else {
+                blackOccMask |= (1ULL << sq);
                 blackAttackMask |= attacks;
                 if ((attacks & blackTargetZone) != 0) {
                     blackZoneWeighted += weight;
@@ -893,12 +903,16 @@ int evaluateBoard(const Board& board) {
         // Stalemate proximity vs a bare king: few escapes left is worth credit
         // to the attacker — but only while escapes remain (0 = stalemate, a
         // terminal draw the search scores 0 before eval ever sees it).
-        const auto stalemateCredit = [&](int kingSq, int enemyPieceCount, std::uint64_t attackerMask) {
+        const auto stalemateCredit = [&](int kingSq, int enemyPieceCount, std::uint64_t attackerMask,
+                                         std::uint64_t attackerOccMask) {
             if (kingSq < 0 || enemyPieceCount != 1) {
                 return 0;
             }
-            const std::uint64_t escapes = kingZoneMask(kingSq) & ~board.occ().getBits() & ~attackerMask &
-                                          ~(1ULL << kingSq);
+            // Escapes: empty squares not attacked, plus attacker-occupied
+            // squares that are not defended (legal king captures).
+            const std::uint64_t zone = kingZoneMask(kingSq);
+            const std::uint64_t escapes = (zone & ~board.occ().getBits() & ~attackerMask) |
+                                          (zone & attackerOccMask & ~attackerMask);
             int count = 0;
             std::uint64_t bits = escapes;
             while (bits != 0) {
@@ -907,8 +921,8 @@ int evaluateBoard(const Board& board) {
             }
             return count == 0 ? 60 : (count == 1 ? 35 : (count == 2 ? 15 : 0));
         };
-        whiteScore += stalemateCredit(blackKingSq, blackPieceCount, whiteAttackMask);
-        blackScore += stalemateCredit(whiteKingSq, whitePieceCount, blackAttackMask);
+        whiteScore += stalemateCredit(blackKingSq, blackPieceCount, whiteAttackMask, whiteOccMask);
+        blackScore += stalemateCredit(whiteKingSq, whitePieceCount, blackAttackMask, blackOccMask);
         for (int i = 0; i < hangingCount; ++i) {
             const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
             const std::uint64_t enemyMask = info.isWhite ? blackAttackMask : whiteAttackMask;
@@ -927,7 +941,7 @@ int evaluateBoard(const Board& board) {
             }
             // SEE-lite (1-ply exchange): undefended pieces lose full value;
             // defended pieces lose value minus the cheapest attacker's value
-            // (the recapture). Pseudo-legal attack masks (pins ignored).
+            // (the recapture). Attack masks are pin-filtered (see computePins).
             const int penalty = defended ? std::max(0, info.value - cheapestAttacker) : info.value;
             if (info.isWhite) {
                 whiteScore -= penalty;
@@ -937,7 +951,15 @@ int evaluateBoard(const Board& board) {
         }
     }
 
-    return whiteScore - blackScore;
+    int diff = whiteScore - blackScore;
+    // Fifty-move proximity: as the halfmove clock approaches 100, material
+    // advantages become drawish — damp the whole evaluation toward 0.
+    const int halfmove = static_cast<int>(board.halfMoveClock());
+    if (halfmove >= 80) {
+        const double factor = std::clamp((100 - halfmove) / 20.0, 0.0, 1.0);
+        diff = static_cast<int>(std::lround(static_cast<double>(diff) * factor));
+    }
+    return diff;
 }
 
 int evaluateSideToMove(const Board& board) {
@@ -1218,6 +1240,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
             std::string outLine;
             std::string scoreLine;
             bool ok = false;
+            bool countedBelowMin = false;
             try {
                 const Board board = boardFromFen(lines[idx].fen);
                 Move playedMove = Move(Move::NO_MOVE);
@@ -1237,6 +1260,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                 }
                 if (!sim.terminal && !sim.rootScores.empty() && sim.achievedDepth < config.minAchievedDepth) {
                     belowMinDepth.fetch_add(1, std::memory_order_relaxed);
+                    countedBelowMin = true;
                 } else if (!sim.terminal && !sim.rootScores.empty()) {
                     // Soft targets: best-first top-K by searched score, PLUS the
                     // played move (if supplied and legal) with its own searched
@@ -1308,7 +1332,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                 if (!scoreLines.empty()) {
                     scoreLines[idx] = std::move(scoreLine);
                 }
-            } else {
+            } else if (!countedBelowMin) {
                 skipped.fetch_add(1, std::memory_order_relaxed);
             }
             const std::uint64_t done = doneCount.fetch_add(1, std::memory_order_relaxed) + 1;

@@ -200,4 +200,22 @@ TEST(simulator_pinned_defender_does_not_defend_queen) {
     CHECK(swing > 800);
 }
 
+TEST(simulator_fifty_move_clock_damps_eval) {
+    const Board fresh = boardFromFen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1");
+    const Board lateClock = boardFromFen("4k3/8/8/8/8/8/8/3QK3 w - - 90 60");
+    const int freshScore = evaluateBoard(fresh);
+    const int lateScore = evaluateBoard(lateClock);
+    CHECK(freshScore > 500);
+    CHECK(lateScore < freshScore * 3 / 4);
+    CHECK(lateScore > 0);
+}
+
+TEST(simulator_promotion_race_bonus_for_distant_king) {
+    // Passed pawn on e6: far black king (a8) cannot reach the promotion
+    // square e8 in time; near black king (e8) can. Far must score higher.
+    const Board farKing = boardFromFen("k7/8/4P3/8/8/8/8/4K3 w - - 0 1");
+    const Board nearKing = boardFromFen("4k3/8/4P3/8/8/8/8/4K3 w - - 0 1");
+    CHECK(evaluateBoard(farKing) > evaluateBoard(nearKing) + 40);
+}
+
 }  // namespace chessgo::test

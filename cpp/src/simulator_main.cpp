@@ -96,6 +96,11 @@ int main(int argc, char** argv) {
                   << ",\"positionsWritten\":" << summary.positionsWritten
                   << ",\"positionsSkipped\":" << summary.positionsSkipped
                   << ",\"abortedSearches\":" << summary.abortedSearches
+                  << ",\"avgAchievedDepth\":"
+                  << (summary.positionsSeen > 0
+                          ? static_cast<double>(summary.totalAchievedDepth) /
+                                static_cast<double>(summary.positionsSeen)
+                          : 0.0)
                   << ",\"totalNodes\":" << summary.totalNodes
                   << ",\"elapsedMs\":" << summary.elapsedMs
                   << ",\"positionsPerSecond\":" << summary.positionsPerSecond << "}\n";

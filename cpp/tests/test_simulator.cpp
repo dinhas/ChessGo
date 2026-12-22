@@ -52,6 +52,23 @@ TEST(simulator_root_scores_sorted_and_complete) {
     CHECK_EQ(result.bestScoreCp, result.rootScores.front().scoreCp);
 }
 
+TEST(simulator_tiny_budget_keeps_uniform_depth_scores) {
+    // Budget too small for depth 12: iterative deepening must still return a
+    // complete, uniformly-scored move list from the last completed depth.
+    const Board board = boardFromFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    SimulatorConfig config;
+    config.depth = 12;
+    config.maxNodesPerPosition = 3000;
+    const SimulationResult result = simulatePosition(board, config);
+    CHECK_EQ(result.rootScores.size(), static_cast<std::size_t>(20));
+    CHECK(result.achievedDepth >= 1);
+    CHECK(result.achievedDepth < 12);
+    CHECK(result.aborted);
+    for (std::size_t i = 1; i < result.rootScores.size(); ++i) {
+        CHECK(result.rootScores[i - 1].scoreCp >= result.rootScores[i].scoreCp);
+    }
+}
+
 TEST(simulator_terminal_position_has_no_moves) {
     // Black to move is checkmated by the rook on e8 (king g8, own pawns f7/g7/h7).
     const Board board = boardFromFen("4R1k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");

@@ -514,34 +514,69 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
     }
 
     searcher.orderMoves(board, moves, 0);
-    result.rootScores.reserve(moves.size());
-    for (const Move move : moves) {
-        int score = 0;
-        if (searcher.aborted) {
-            board.makeMove<true>(move);
-            score = -evaluateSideToMove(board);
-            board.unmakeMove(move);
-        } else {
-            board.makeMove<true>(move);
-            score = -searcher.negamax(board, std::max(0, config.depth - 1), -kInfScore, kInfScore, 1);
-            board.unmakeMove(move);
+
+    // Iterative deepening: every root move is scored at the SAME completed
+    // depth. If the node budget aborts an iteration midway, that iteration's
+    // partial scores are discarded and the previous depth's uniform scores
+    // are kept — so no move ever gets a shallower score than another.
+    const auto byScoreDesc = [](const RootMoveScore& a, const RootMoveScore& b) {
+        if (a.scoreCp != b.scoreCp) {
+            return a.scoreCp > b.scoreCp;
         }
-        result.rootScores.push_back(RootMoveScore{move, score});
-        if (searcher.aborted) {
-            result.aborted = true;
+        return a.move.move() < b.move.move();
+    };
+    std::vector<RootMoveScore> completed;
+    int achievedDepth = 0;
+    for (int target = 1; target <= config.depth; ++target) {
+        std::vector<RootMoveScore> current;
+        current.reserve(moves.size());
+        bool partial = false;
+        for (const Move move : moves) {
+            board.makeMove<true>(move);
+            const int score = -searcher.negamax(board, std::max(0, target - 1), -kInfScore, kInfScore, 1);
+            board.unmakeMove(move);
+            if (searcher.aborted) {
+                partial = true;
+                break;
+            }
+            current.push_back(RootMoveScore{move, score});
+        }
+        if (partial) {
+            break;
+        }
+        completed = current;
+        achievedDepth = target;
+        if (target >= config.depth) {
+            break;
+        }
+        // Next iteration searches best-first (better pruning), same budget pool.
+        std::sort(completed.begin(), completed.end(), byScoreDesc);
+        moves.clear();
+        moves.reserve(completed.size());
+        for (const RootMoveScore& entry : completed) {
+            moves.push_back(entry.move);
         }
     }
 
-    std::sort(result.rootScores.begin(), result.rootScores.end(),
-              [](const RootMoveScore& a, const RootMoveScore& b) {
-                  if (a.scoreCp != b.scoreCp) {
-                      return a.scoreCp > b.scoreCp;
-                  }
-                  return a.move.move() < b.move.move();
-              });
+    if (completed.empty()) {
+        // Budget exhausted even at the first depth: fall back to 1-ply eval
+        // scores for every move (still uniform across moves).
+        completed.reserve(moves.size());
+        for (const Move move : moves) {
+            board.makeMove<true>(move);
+            const int score = -evaluateSideToMove(board);
+            board.unmakeMove(move);
+            completed.push_back(RootMoveScore{move, score});
+        }
+        achievedDepth = 1;
+    }
+
+    std::sort(completed.begin(), completed.end(), byScoreDesc);
+    result.rootScores = std::move(completed);
     result.bestScoreCp = result.rootScores.empty() ? 0 : result.rootScores.front().scoreCp;
     result.nodes = searcher.nodes;
-    result.aborted = searcher.aborted;
+    result.achievedDepth = achievedDepth;
+    result.aborted = achievedDepth < config.depth;
     return result;
 }
 
@@ -598,6 +633,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
     std::vector<char> written(count, 0);
     std::atomic<std::uint64_t> skipped{0};
     std::atomic<std::uint64_t> abortedCount{0};
+    std::atomic<std::uint64_t> depthTotal{0};
     std::atomic<std::uint64_t> nodeTotal{0};
     std::atomic<std::size_t> nextIndex{0};
     std::atomic<std::uint64_t> doneCount{0};
@@ -625,6 +661,8 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                 const Board board = boardFromFen(lines[idx].fen);
                 const SimulationResult sim = simulatePosition(board, config.sim);
                 nodeTotal.fetch_add(sim.nodes, std::memory_order_relaxed);
+                depthTotal.fetch_add(static_cast<std::uint64_t>(std::max(0, sim.achievedDepth)),
+                                     std::memory_order_relaxed);
                 if (sim.aborted) {
                     abortedCount.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -713,6 +751,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
     summary.positionsSeen = count;
     summary.positionsSkipped = skipped.load();
     summary.abortedSearches = abortedCount.load();
+    summary.totalAchievedDepth = depthTotal.load();
     summary.totalNodes = nodeTotal.load();
     std::uint64_t writtenCount = 0;
     for (const char flag : written) {

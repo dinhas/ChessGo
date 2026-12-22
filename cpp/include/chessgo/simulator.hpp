@@ -33,9 +33,10 @@ struct RootMoveScore {
 
 struct SimulationResult {
     bool terminal = false;
-    bool aborted = false;  // node budget hit; scores are partial/eval-based
+    bool aborted = false;  // budget stopped search before config.depth
+    int achievedDepth = 0;  // last completed iterative-deepening depth
     int bestScoreCp = 0;
-    std::vector<RootMoveScore> rootScores;  // sorted best-first
+    std::vector<RootMoveScore> rootScores;  // sorted best-first, all from achievedDepth
     std::uint64_t nodes = 0;
 };
 
@@ -64,6 +65,7 @@ struct SimulateSummary {
     std::uint64_t positionsWritten = 0;
     std::uint64_t positionsSkipped = 0;  // invalid FEN / terminal: no legal move to label
     std::uint64_t abortedSearches = 0;
+    std::uint64_t totalAchievedDepth = 0;
     std::uint64_t totalNodes = 0;
     std::uint64_t elapsedMs = 0;
     double positionsPerSecond = 0.0;

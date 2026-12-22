@@ -218,4 +218,12 @@ TEST(simulator_promotion_race_bonus_for_distant_king) {
     CHECK(evaluateBoard(farKing) > evaluateBoard(nearKing) + 40);
 }
 
+TEST(simulator_mate_threat_credit_for_trapped_king) {
+    // Bc3 covers h8 and the g7 escape; Qg5 covers g8/g7: black king has zero
+    // escapes under heavy pressure. Ba3 leaves h8 open.
+    const Board threat = boardFromFen("7k/7p/8/6Q1/8/2B5/8/6K1 b - - 0 1");
+    const Board control = boardFromFen("7k/7p/8/6Q1/8/B7/8/6K1 b - - 0 1");
+    CHECK(evaluateBoard(threat) > evaluateBoard(control) + 300);
+}
+
 }  // namespace chessgo::test

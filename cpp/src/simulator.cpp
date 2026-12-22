@@ -923,6 +923,36 @@ int evaluateBoard(const Board& board) {
         };
         whiteScore += stalemateCredit(blackKingSq, blackPieceCount, whiteAttackMask, whiteOccMask);
         blackScore += stalemateCredit(whiteKingSq, whitePieceCount, blackAttackMask, blackOccMask);
+        // Mate-threat proximity: enemy king with zero/one escape squares under
+        // heavy zone pressure is typically mated within a move or two even
+        // when the mating move itself is quiet (non-checking primer beyond
+        // the horizon). Credit it decisively so such primers are not scored
+        // as blunders next to a material grab. (Terminal stalemate/mate
+        // positions never reach eval — search scores them before this.)
+        const auto mateThreatCredit = [&](int kingSq, std::uint64_t attackerMask,
+                                          std::uint64_t attackerOccMask, int weighted) {
+            if (kingSq < 0) {
+                return 0;
+            }
+            const std::uint64_t zone = kingZoneMask(kingSq);
+            const std::uint64_t escapes = (zone & ~board.occ().getBits() & ~attackerMask) |
+                                          (zone & attackerOccMask & ~attackerMask);
+            int count = 0;
+            std::uint64_t bits = escapes;
+            while (bits != 0) {
+                bits &= bits - 1;
+                ++count;
+            }
+            if (count == 0 && weighted >= 6) {
+                return 500;
+            }
+            if (count == 1 && weighted >= 8) {
+                return 250;
+            }
+            return 0;
+        };
+        whiteScore += mateThreatCredit(blackKingSq, whiteAttackMask, whiteOccMask, whiteZoneWeighted);
+        blackScore += mateThreatCredit(whiteKingSq, blackAttackMask, blackOccMask, blackZoneWeighted);
         for (int i = 0; i < hangingCount; ++i) {
             const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
             const std::uint64_t enemyMask = info.isWhite ? blackAttackMask : whiteAttackMask;

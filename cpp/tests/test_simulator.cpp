@@ -226,4 +226,33 @@ TEST(simulator_mate_threat_credit_for_trapped_king) {
     CHECK(evaluateBoard(threat) > evaluateBoard(control) + 300);
 }
 
+TEST(simulator_depth0_fallback_scores_stalemate_move_as_draw) {
+    // Qe6-f7 stalemates the bare king on h8. With a tiny budget the depth-1
+    // iteration aborts and the static-eval fallback must still score that
+    // move 0 (terminal), not a material/mate-threat credit.
+    const Board board = boardFromFen("7k/8/4QN2/8/8/8/8/6K1 w - - 0 1");
+    SimulatorConfig config;
+    config.depth = 12;
+    config.maxNodesPerPosition = 5;
+    const SimulationResult result = simulatePosition(board, config);
+    CHECK_EQ(result.achievedDepth, 0);
+    bool found = false;
+    for (const RootMoveScore& entry : result.rootScores) {
+        if (Game::moveToUci(entry.move) == "e6f7") {
+            found = true;
+            CHECK_EQ(entry.scoreCp, 0);
+        }
+    }
+    CHECK(found);
+}
+
+TEST(simulator_mate_threat_requires_queen) {
+    // Same trapped-king geometry as the mate-threat test but with a rook
+    // instead of the queen: no mate-threat credit without queens on board.
+    const Board threat = boardFromFen("7k/7p/8/6R1/8/2B5/8/6K1 b - - 0 1");
+    const Board control = boardFromFen("7k/7p/8/6R1/8/B7/8/6K1 b - - 0 1");
+    const int diff = evaluateBoard(threat) - evaluateBoard(control);
+    CHECK(diff > -100 && diff < 100);
+}
+
 }  // namespace chessgo::test

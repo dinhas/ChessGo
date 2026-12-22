@@ -679,11 +679,18 @@ int evaluateBoard(const Board& board) {
                 if (relRank >= 4 && enemyKingSq >= 0) {
                     // Promotion race: passer queens before the enemy king can
                     // reach the promotion square (5th/6th/7th-rank passers).
+                    // Own piece on the promotion square blocks the race; on a
+                    // distance tie the side to move queens first.
                     const int promoRank = isWhite ? 7 : 0;
+                    const int promoSq = promoRank * 8 + pawn.file;
+                    const chess::Piece promoPiece = board.at(chess::Square(promoSq));
+                    const bool blocked = promoPiece != chess::Piece::NONE &&
+                                         promoPiece.color() == (isWhite ? Color::WHITE : Color::BLACK);
                     const int pawnMoves = isWhite ? (7 - pawn.rank) : pawn.rank;
                     const int kingDist = std::max(std::abs(pawn.file - (enemyKingSq % 8)),
                                                   std::abs(promoRank - (enemyKingSq / 8)));
-                    if (pawnMoves < kingDist) {
+                    const bool pawnToMove = board.sideToMove() == (isWhite ? Color::WHITE : Color::BLACK);
+                    if (!blocked && (pawnMoves < kingDist || (pawnMoves == kingDist && pawnToMove))) {
                         score += (relRank == 6 ? 60 : (relRank == 5 ? 35 : 20));
                     }
                 }
@@ -903,13 +910,15 @@ int evaluateBoard(const Board& board) {
         // Stalemate proximity vs a bare king: few escapes left is worth credit
         // to the attacker — but only while escapes remain (0 = stalemate, a
         // terminal draw the search scores 0 before eval ever sees it).
-        const auto stalemateCredit = [&](int kingSq, int enemyPieceCount, std::uint64_t attackerMask,
-                                         std::uint64_t attackerOccMask) {
-            if (kingSq < 0 || enemyPieceCount != 1) {
-                return 0;
+        // King escape squares, computed once per side and shared by the
+        // stalemate-proximity and mate-threat terms below. Escapes: empty
+        // squares not attacked, plus attacker-occupied squares that are not
+        // defended (legal king captures).
+        const auto escapeCount = [&](int kingSq, std::uint64_t attackerMask,
+                                     std::uint64_t attackerOccMask) {
+            if (kingSq < 0) {
+                return 9;
             }
-            // Escapes: empty squares not attacked, plus attacker-occupied
-            // squares that are not defended (legal king captures).
             const std::uint64_t zone = kingZoneMask(kingSq);
             const std::uint64_t escapes = (zone & ~board.occ().getBits() & ~attackerMask) |
                                           (zone & attackerOccMask & ~attackerMask);
@@ -919,40 +928,44 @@ int evaluateBoard(const Board& board) {
                 bits &= bits - 1;
                 ++count;
             }
-            return count == 0 ? 60 : (count == 1 ? 35 : (count == 2 ? 15 : 0));
+            return count;
         };
-        whiteScore += stalemateCredit(blackKingSq, blackPieceCount, whiteAttackMask, whiteOccMask);
-        blackScore += stalemateCredit(whiteKingSq, whitePieceCount, blackAttackMask, blackOccMask);
+        const int blackEscapes = escapeCount(blackKingSq, whiteAttackMask, whiteOccMask);
+        const int whiteEscapes = escapeCount(whiteKingSq, blackAttackMask, blackOccMask);
+        // Stalemate proximity vs a bare king (the only case where stalemate
+        // can occur next move); mate threat below is excluded there so the
+        // same trapped-king feature is never credited twice.
+        const auto stalemateCredit = [&](int escapes) {
+            return escapes == 0 ? 60 : (escapes == 1 ? 35 : (escapes == 2 ? 15 : 0));
+        };
+        if (blackPieceCount == 1) {
+            whiteScore += stalemateCredit(blackEscapes);
+        }
+        if (whitePieceCount == 1) {
+            blackScore += stalemateCredit(whiteEscapes);
+        }
         // Mate-threat proximity: enemy king with zero/one escape squares under
         // heavy zone pressure is typically mated within a move or two even
         // when the mating move itself is quiet (non-checking primer beyond
         // the horizon). Credit it decisively so such primers are not scored
-        // as blunders next to a material grab. (Terminal stalemate/mate
-        // positions never reach eval — search scores them before this.)
-        const auto mateThreatCredit = [&](int kingSq, std::uint64_t attackerMask,
-                                          std::uint64_t attackerOccMask, int weighted) {
-            if (kingSq < 0) {
+        // as blunders next to a material grab. Gated like zone credit (queen
+        // present) and excluded vs a bare king (stalemate term above owns it).
+        // Terminal stalemate/mate positions never reach eval — search scores
+        // them before this.
+        const auto mateThreatCredit = [&](int escapes, int weighted, int enemyPieceCount) {
+            if (queenCount == 0 || enemyPieceCount == 1) {
                 return 0;
             }
-            const std::uint64_t zone = kingZoneMask(kingSq);
-            const std::uint64_t escapes = (zone & ~board.occ().getBits() & ~attackerMask) |
-                                          (zone & attackerOccMask & ~attackerMask);
-            int count = 0;
-            std::uint64_t bits = escapes;
-            while (bits != 0) {
-                bits &= bits - 1;
-                ++count;
-            }
-            if (count == 0 && weighted >= 6) {
+            if (escapes == 0 && weighted >= 6) {
                 return 500;
             }
-            if (count == 1 && weighted >= 8) {
+            if (escapes == 1 && weighted >= 8) {
                 return 250;
             }
             return 0;
         };
-        whiteScore += mateThreatCredit(blackKingSq, whiteAttackMask, whiteOccMask, whiteZoneWeighted);
-        blackScore += mateThreatCredit(whiteKingSq, blackAttackMask, blackOccMask, blackZoneWeighted);
+        whiteScore += mateThreatCredit(blackEscapes, whiteZoneWeighted, blackPieceCount);
+        blackScore += mateThreatCredit(whiteEscapes, blackZoneWeighted, whitePieceCount);
         for (int i = 0; i < hangingCount; ++i) {
             const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
             const std::uint64_t enemyMask = info.isWhite ? blackAttackMask : whiteAttackMask;
@@ -1093,11 +1106,21 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
     bool exactComplete = false;
     if (completed.empty()) {
         // Even depth 1 aborted: static-eval fallback, honestly reported as
-        // achievedDepth 0 (not a searched depth).
+        // achievedDepth 0 (not a searched depth). Terminal results after the
+        // root move (mate/stalemate/draws) are scored exactly, never via eval:
+        // a stalemating move must score draw 0, not a material/mate-threat credit.
         completed.reserve(moves.size());
         for (const Move move : moves) {
             board.makeMove<true>(move);
-            const int score = -evaluateSideToMove(board);
+            chess::Movelist afterMoves;
+            Searcher::genMoves(board, afterMoves);
+            int termScore = 0;
+            int score = 0;
+            if (searcher.terminalCheck(board, afterMoves, 1, termScore)) {
+                score = -termScore;
+            } else {
+                score = -evaluateSideToMove(board);
+            }
             board.unmakeMove(move);
             completed.push_back(RootMoveScore{move, score});
         }

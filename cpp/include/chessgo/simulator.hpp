@@ -53,7 +53,7 @@ SimulationResult simulatePosition(const Board& board, const SimulatorConfig& con
 
 struct SimulateFileConfig {
     SimulatorConfig sim;
-    std::string inputPath;   // TSV lines: fen \t game_key [\t ignored...]
+    std::string inputPath;   // TSV lines: fen \t game_key [\t played_uci [\t ignored...]]
     std::string outputPath;  // importer-ready: fen \t best_uci \t cp:<cp> \t soft \t game_key
     std::string scoresPath;  // optional; fen \t move:cp,... (per-option value lost/earned)
     std::uint64_t limit = 0;  // 0 = all lines
@@ -65,6 +65,9 @@ struct SimulateSummary {
     std::uint64_t positionsWritten = 0;
     std::uint64_t positionsSkipped = 0;  // invalid FEN / terminal: no legal move to label
     std::uint64_t abortedSearches = 0;
+    std::uint64_t playedPresent = 0;  // input rows with a played_uci column value
+    std::uint64_t playedLegal = 0;    // played_uci parsed as a legal move
+    std::uint64_t playedWritten = 0;  // played move present in emitted soft targets
     std::uint64_t totalAchievedDepth = 0;
     std::uint64_t totalNodes = 0;
     std::uint64_t elapsedMs = 0;

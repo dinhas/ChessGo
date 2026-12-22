@@ -228,17 +228,19 @@ struct Searcher {
     const SimulatorConfig& config;
     std::uint64_t nodes = 0;
     bool aborted = false;
+    std::uint64_t maxNodes;
     std::array<std::array<Move, 2>, 128> killers{};
     std::array<std::array<std::array<int, 64>, 64>, 2> history{};
+    std::array<std::uint64_t, 128> pathKeys{};  // Zobrist keys along current search path
 
-    explicit Searcher(const SimulatorConfig& cfg) : config(cfg) {
+    explicit Searcher(const SimulatorConfig& cfg) : config(cfg), maxNodes(cfg.maxNodesPerPosition) {
         for (auto& pair : killers) {
             pair = {Move(Move::NO_MOVE), Move(Move::NO_MOVE)};
         }
     }
 
     bool overBudget() {
-        if (nodes > config.maxNodesPerPosition) {
+        if (nodes > maxNodes) {
             aborted = true;
         }
         return aborted;
@@ -373,6 +375,29 @@ struct Searcher {
         }
 
         const std::uint64_t key = board.hash();
+        // In-path repetition = draw (standard engine practice): if this exact
+        // position already occurred on the current search path, score 0 before
+        // any TT return — hash alone cannot distinguish history-dependent values.
+        if (ply >= 4 && ply < static_cast<int>(pathKeys.size())) {
+            for (int p = ply - 4; p >= 0; p -= 2) {
+                if (pathKeys[static_cast<std::size_t>(p)] == key) {
+                    return 0;
+                }
+            }
+        }
+        if (ply >= 0 && ply < static_cast<int>(pathKeys.size())) {
+            pathKeys[static_cast<std::size_t>(ply)] = key;
+        }
+
+        // Terminal checks BEFORE the TT probe: fifty-move/repetition values are
+        // history-dependent, so a TT hit must never override them.
+        chess::Movelist moves;
+        genMoves(board, moves);
+        int termScore = 0;
+        if (terminalCheck(board, moves, ply, termScore)) {
+            return termScore;
+        }
+
         TTEntry& entry = transpositionTable()[key & kTTMask];
         Move ttMove = Move(Move::NO_MOVE);
         if (entry.key == key && entry.depth >= 0) {
@@ -393,13 +418,6 @@ struct Searcher {
                     return ttScore;
                 }
             }
-        }
-
-        chess::Movelist moves;
-        genMoves(board, moves);
-        int termScore = 0;
-        if (terminalCheck(board, moves, ply, termScore)) {
-            return termScore;
         }
         orderMoves(board, moves, ply, ttMove);
 
@@ -437,11 +455,16 @@ struct Searcher {
                         hist = 100000;
                     }
                 }
-                entry.key = key;
-                entry.score = ttStoreScore(score, ply);
-                entry.depth = static_cast<std::int16_t>(depth);
-                entry.flag = TTFlag::LowerBound;
-                entry.best = move;
+                {
+                    TTEntry& slot = transpositionTable()[key & kTTMask];
+                    if (slot.key != key || depth >= slot.depth) {
+                        slot.key = key;
+                        slot.score = ttStoreScore(score, ply);
+                        slot.depth = static_cast<std::int16_t>(depth);
+                        slot.flag = TTFlag::LowerBound;
+                        slot.best = move;
+                    }
+                }
                 return score;
             }
             if (score > best) {
@@ -453,11 +476,16 @@ struct Searcher {
             }
         }
 
-        entry.key = key;
-        entry.score = ttStoreScore(best, ply);
-        entry.depth = static_cast<std::int16_t>(depth);
-        entry.flag = (best <= alphaOrig) ? TTFlag::UpperBound : TTFlag::Exact;
-        entry.best = bestMove;
+        {
+            TTEntry& slot = transpositionTable()[key & kTTMask];
+            if (slot.key != key || depth >= slot.depth) {
+                slot.key = key;
+                slot.score = ttStoreScore(best, ply);
+                slot.depth = static_cast<std::int16_t>(depth);
+                slot.flag = (best <= alphaOrig) ? TTFlag::UpperBound : TTFlag::Exact;
+                slot.best = bestMove;
+            }
+        }
         return best;
     }
 };
@@ -488,8 +516,10 @@ std::vector<std::string> simSplitTabs(std::string_view text) {
 }
 
 std::string formatWeight(double weight) {
+    // %g-style: tiny (but nonzero) weights survive formatting instead of
+    // collapsing to 0.0000 and being dropped by the importer.
     std::ostringstream out;
-    out << std::fixed << std::setprecision(4) << weight;
+    out << std::setprecision(6) << weight;
     return out.str();
 }
 
@@ -658,49 +688,113 @@ int evaluateBoard(const Board& board) {
     whiteScore += shield(whiteKingSq, true, whitePawnMask);
     blackScore += shield(blackKingSq, false, blackPawnMask);
 
-    // King-zone pressure (middlegame only): weighted attackers around the
-    // enemy king. This values mating attacks beyond the search horizon.
-    if (queenCount > 0) {
-        const auto zonePressure = [&](int kingSq, Color attacker) {
-            if (kingSq < 0) {
-                return 0;
-            }
-            const std::uint64_t zone = kingZoneMask(kingSq);
-            int weighted = 0;
-            for (int sq = 0; sq < 64; ++sq) {
-                const chess::Piece piece = board.at(chess::Square(sq));
-                if (piece == chess::Piece::NONE || piece.color() != attacker) {
-                    continue;
-                }
-                const chess::PieceType type = piece.type();
-                std::uint64_t attacks = 0;
-                int weight = 0;
-                if (type == chess::PieceType::PAWN) {
-                    attacks = chess::attacks::pawn(attacker, chess::Square(sq)).getBits();
-                    weight = 1;
-                } else if (type == chess::PieceType::KNIGHT) {
-                    attacks = chess::attacks::knight(chess::Square(sq)).getBits();
-                    weight = 2;
-                } else if (type == chess::PieceType::BISHOP) {
-                    attacks = chess::attacks::bishop(chess::Square(sq), board.occ()).getBits();
-                    weight = 2;
-                } else if (type == chess::PieceType::ROOK) {
-                    attacks = chess::attacks::rook(chess::Square(sq), board.occ()).getBits();
-                    weight = 3;
-                } else if (type == chess::PieceType::QUEEN) {
-                    attacks = chess::attacks::queen(chess::Square(sq), board.occ()).getBits();
-                    weight = 4;
-                } else {
-                    continue;
-                }
-                if ((attacks & zone) != 0) {
-                    weighted += weight;
-                }
-            }
-            return std::min(120, weighted * 4);
+    // King-zone pressure (middlegame only) + hanging-piece caution (all
+    // phases): pieces attacking the enemy king earn pressure credit, but a
+    // piece that is en prise (attacked and undefended — e.g. a queen lunging
+    // at the king while a bishop covers her square) is penalised at SEE-lite
+    // exchange value even when the capture beyond the horizon. Counterplay
+    // is priced in, not just attack.
+    {
+        const std::uint64_t whiteTargetZone = blackKingSq >= 0 ? kingZoneMask(blackKingSq) : 0ULL;
+        const std::uint64_t blackTargetZone = whiteKingSq >= 0 ? kingZoneMask(whiteKingSq) : 0ULL;
+        std::uint64_t whiteAttackMask = 0;
+        std::uint64_t blackAttackMask = 0;
+        int whiteZoneWeighted = 0;
+        int blackZoneWeighted = 0;
+        struct PieceAttackInfo {
+            int square = 0;
+            int value = 0;
+            bool isWhite = false;
+            std::uint64_t attacks = 0;
         };
-        whiteScore += zonePressure(blackKingSq, Color::WHITE);
-        blackScore += zonePressure(whiteKingSq, Color::BLACK);
+        std::array<PieceAttackInfo, 32> allPieces{};
+        int allPieceCount = 0;
+        struct PieceInfo {
+            int square = 0;
+            int value = 0;
+            bool isWhite = false;
+        };
+        std::array<PieceInfo, 32> hangingCandidates{};
+        int hangingCount = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            const chess::Piece piece = board.at(chess::Square(sq));
+            if (piece == chess::Piece::NONE) {
+                continue;
+            }
+            const chess::PieceType type = piece.type();
+            const bool isWhite = piece.color() == Color::WHITE;
+            std::uint64_t attacks = 0;
+            int weight = 0;
+            if (type == chess::PieceType::PAWN) {
+                attacks = chess::attacks::pawn(piece.color(), chess::Square(sq)).getBits();
+                weight = 1;
+            } else if (type == chess::PieceType::KNIGHT) {
+                attacks = chess::attacks::knight(chess::Square(sq)).getBits();
+                weight = 2;
+            } else if (type == chess::PieceType::BISHOP) {
+                attacks = chess::attacks::bishop(chess::Square(sq), board.occ()).getBits();
+                weight = 2;
+            } else if (type == chess::PieceType::ROOK) {
+                attacks = chess::attacks::rook(chess::Square(sq), board.occ()).getBits();
+                weight = 3;
+            } else if (type == chess::PieceType::QUEEN) {
+                attacks = chess::attacks::queen(chess::Square(sq), board.occ()).getBits();
+                weight = 4;
+            } else if (type == chess::PieceType::KING) {
+                attacks = chess::attacks::king(chess::Square(sq)).getBits();
+                weight = 0;
+            } else {
+                continue;
+            }
+            if (isWhite) {
+                whiteAttackMask |= attacks;
+                if ((attacks & whiteTargetZone) != 0) {
+                    whiteZoneWeighted += weight;
+                }
+            } else {
+                blackAttackMask |= attacks;
+                if ((attacks & blackTargetZone) != 0) {
+                    blackZoneWeighted += weight;
+                }
+            }
+            if (allPieceCount < 32) {
+                const int attackerValue = (type == chess::PieceType::KING) ? 100000 : pieceMaterial(type);
+                allPieces[static_cast<std::size_t>(allPieceCount++)] = {sq, attackerValue, isWhite, attacks};
+            }
+            if (type != chess::PieceType::PAWN && type != chess::PieceType::KING && hangingCount < 32) {
+                hangingCandidates[static_cast<std::size_t>(hangingCount++)] = {sq, pieceMaterial(type), isWhite};
+            }
+        }
+        if (queenCount > 0) {
+            whiteScore += std::min(120, whiteZoneWeighted * 4);
+            blackScore += std::min(120, blackZoneWeighted * 4);
+        }
+        for (int i = 0; i < hangingCount; ++i) {
+            const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
+            const std::uint64_t enemyMask = info.isWhite ? blackAttackMask : whiteAttackMask;
+            const std::uint64_t ownMask = info.isWhite ? whiteAttackMask : blackAttackMask;
+            const bool attacked = ((enemyMask >> info.square) & 1ULL) != 0;
+            if (!attacked) {
+                continue;
+            }
+            const bool defended = ((ownMask >> info.square) & 1ULL) != 0;
+            int cheapestAttacker = 100000;
+            for (int j = 0; j < allPieceCount; ++j) {
+                const PieceAttackInfo& attacker = allPieces[static_cast<std::size_t>(j)];
+                if (attacker.isWhite != info.isWhite && ((attacker.attacks >> info.square) & 1ULL) != 0) {
+                    cheapestAttacker = std::min(cheapestAttacker, attacker.value);
+                }
+            }
+            // SEE-lite (1-ply exchange): undefended pieces lose full value;
+            // defended pieces lose value minus the cheapest attacker's value
+            // (the recapture). Pseudo-legal attack masks (pins ignored).
+            const int penalty = defended ? std::max(0, info.value - cheapestAttacker) : info.value;
+            if (info.isWhite) {
+                whiteScore -= penalty;
+            } else {
+                blackScore -= penalty;
+            }
+        }
     }
 
     return whiteScore - blackScore;
@@ -729,6 +823,7 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
     std::vector<Move> moves(rootMoves.begin(), rootMoves.end());
     searcher.orderMoves(board, rootMoves, 0, Move(Move::NO_MOVE));
     moves.assign(rootMoves.begin(), rootMoves.end());
+    searcher.pathKeys[0] = board.hash();
 
     // Iterative deepening with root PVS + aspiration window for contenders.
     // Every root move's score comes from the last COMPLETED depth: if the
@@ -741,7 +836,18 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
     };
     std::vector<RootMoveScore> completed;
     int achievedDepth = 0;
+    std::uint64_t iterStartNodes = searcher.nodes;
     for (int target = 1; target <= config.depth; ++target) {
+        if (target > 1) {
+            // Don't start an iteration likely to abort (its work is discarded):
+            // estimate from last iteration cost growth x8, and reserve headroom
+            // for the exact top-K re-scoring phase below.
+            const std::uint64_t lastIterCost = searcher.nodes - iterStartNodes;
+            if (searcher.nodes + lastIterCost * 8 > searcher.maxNodes) {
+                break;
+            }
+        }
+        iterStartNodes = searcher.nodes;
         std::vector<RootMoveScore> current;
         current.reserve(moves.size());
         bool partial = false;
@@ -791,6 +897,8 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
     }
 
     if (completed.empty()) {
+        // Even depth 1 aborted: static-eval fallback, honestly reported as
+        // achievedDepth 0 (not a searched depth).
         completed.reserve(moves.size());
         for (const Move move : moves) {
             board.makeMove<true>(move);
@@ -798,7 +906,26 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
             board.unmakeMove(move);
             completed.push_back(RootMoveScore{move, score});
         }
-        achievedDepth = 1;
+        achievedDepth = 0;
+    } else {
+        // Exact re-scoring: the iterative scores for non-first moves are PVS/
+        // aspiration BOUNDS, not exact values. Re-search the written top-K
+        // moves with an open window at the achieved depth so soft targets are
+        // built from exact centipawns. Moves whose re-search aborts keep their
+        // previous (bound) score.
+        std::sort(completed.begin(), completed.end(), byScoreDesc);
+        const std::size_t exactCount = std::min<std::size_t>(
+            static_cast<std::size_t>(std::max(0, config.topK)), completed.size());
+        for (std::size_t i = 0; i < exactCount && !searcher.aborted; ++i) {
+            const Move move = completed[i].move;
+            board.makeMove<true>(move);
+            const int score = -searcher.negamax(board, std::max(0, achievedDepth - 1), -kInfScore, kInfScore, 1);
+            board.unmakeMove(move);
+            if (searcher.aborted) {
+                break;
+            }
+            completed[i].scoreCp = score;
+        }
     }
 
     std::sort(completed.begin(), completed.end(), byScoreDesc);
@@ -827,6 +954,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
     struct PositionLine {
         std::string fen;
         std::string gameKey;
+        std::string playedUci;  // optional 3rd column: human/solution move to include in targets
     };
     std::vector<PositionLine> lines;
     {
@@ -844,6 +972,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
             PositionLine pos;
             pos.fen = simTrimAscii(cols[0]);
             pos.gameKey = cols.size() >= 2 ? simTrimAscii(cols[1]) : std::string{};
+            pos.playedUci = cols.size() >= 3 ? simTrimAscii(cols[2]) : std::string{};
             if (pos.fen.empty()) {
                 continue;
             }
@@ -862,6 +991,9 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
     }
     std::vector<char> written(count, 0);
     std::atomic<std::uint64_t> skipped{0};
+    std::atomic<std::uint64_t> playedPresent{0};
+    std::atomic<std::uint64_t> playedLegal{0};
+    std::atomic<std::uint64_t> playedWritten{0};
     std::atomic<std::uint64_t> abortedCount{0};
     std::atomic<std::uint64_t> depthTotal{0};
     std::atomic<std::uint64_t> nodeTotal{0};
@@ -889,6 +1021,14 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
             bool ok = false;
             try {
                 const Board board = boardFromFen(lines[idx].fen);
+                Move playedMove = Move(Move::NO_MOVE);
+                if (!lines[idx].playedUci.empty()) {
+                    playedPresent.fetch_add(1, std::memory_order_relaxed);
+                    playedMove = Game::uciToMove(board, lines[idx].playedUci);
+                    if (playedMove != Move(Move::NO_MOVE)) {
+                        playedLegal.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
                 const SimulationResult sim = simulatePosition(board, config.sim);
                 nodeTotal.fetch_add(sim.nodes, std::memory_order_relaxed);
                 depthTotal.fetch_add(static_cast<std::uint64_t>(std::max(0, sim.achievedDepth)),
@@ -897,20 +1037,49 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                     abortedCount.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (!sim.terminal && !sim.rootScores.empty()) {
-                    std::ostringstream soft;
+                    // Soft targets: best-first top-K by searched score, PLUS the
+                    // played move (if supplied and legal) with its own searched
+                    // weight — the dataset then contains human choices weighted
+                    // by verified quality alongside the best move, instead of
+                    // best-move-only labels.
+                    struct SoftEntry {
+                        Move move;
+                        double weight;
+                    };
+                    std::vector<SoftEntry> selected;
                     const int topCount = std::min<std::size_t>(
                         static_cast<std::size_t>(config.sim.topK), sim.rootScores.size());
+                    bool playedSelected = false;
                     for (int i = 0; i < topCount; ++i) {
                         const RootMoveScore& entry = sim.rootScores[static_cast<std::size_t>(i)];
                         const double loss = static_cast<double>(sim.bestScoreCp - entry.scoreCp);
-                        const double weight = std::exp(-loss / config.sim.softTempCp);
-                        if (i > 0 && weight < 0.01) {
+                        double weight = std::exp(-loss / config.sim.softTempCp);
+                        if (entry.move == playedMove) {
+                            playedSelected = true;
+                            weight = std::max(weight, 1e-6);  // survive formatting + importer zero-drop
+                        }
+                        if (i > 0 && weight < 0.01 && entry.move != playedMove) {
                             continue;
                         }
+                        selected.push_back(SoftEntry{entry.move, weight});
+                    }
+                    if (playedMove != Move(Move::NO_MOVE) && !playedSelected) {
+                        for (const RootMoveScore& entry : sim.rootScores) {
+                            if (entry.move == playedMove) {
+                                const double loss = static_cast<double>(sim.bestScoreCp - entry.scoreCp);
+                                const double weight = std::max(std::exp(-loss / config.sim.softTempCp), 1e-6);
+                                selected.push_back(SoftEntry{entry.move, weight});
+                                playedSelected = true;
+                                break;
+                            }
+                        }
+                    }
+                    std::ostringstream soft;
+                    for (std::size_t i = 0; i < selected.size(); ++i) {
                         if (i > 0) {
                             soft << ',';
                         }
-                        soft << Game::moveToUci(entry.move) << ':' << formatWeight(weight);
+                        soft << Game::moveToUci(selected[i].move) << ':' << formatWeight(selected[i].weight);
                     }
                     std::ostringstream scores;
                     scores << lines[idx].fen;
@@ -920,7 +1089,10 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                     scoreLine = scores.str();
                     outLine = lines[idx].fen + '\t' + Game::moveToUci(sim.rootScores.front().move) +
                               "\tcp:" + std::to_string(clampCp(sim.bestScoreCp)) + '\t' + soft.str() + '\t' +
-                              lines[idx].gameKey;
+                              lines[idx].gameKey + '\t' + std::to_string(sim.achievedDepth);
+                    if (playedSelected) {
+                        playedWritten.fetch_add(1, std::memory_order_relaxed);
+                    }
                     ok = true;
                 }
             } catch (...) {
@@ -979,6 +1151,9 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
     summary.positionsSeen = count;
     summary.positionsSkipped = skipped.load();
     summary.abortedSearches = abortedCount.load();
+    summary.playedPresent = playedPresent.load();
+    summary.playedLegal = playedLegal.load();
+    summary.playedWritten = playedWritten.load();
     summary.totalAchievedDepth = depthTotal.load();
     summary.totalNodes = nodeTotal.load();
     std::uint64_t writtenCount = 0;

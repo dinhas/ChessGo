@@ -11,7 +11,8 @@ namespace {
 void printUsage() {
     std::cout
         << "Usage: chessgo-sim --input positions.tsv --output labels.tsv [options]\n"
-        << "  Input lines:  fen \\t game_key [\\t ignored...]\n"
+        << "  Input lines:  fen \\t game_key [\\t played_uci [\\t ignored...]]\n"
+        << "                (played_uci is always included in soft targets with its searched weight)\n"
         << "  Output lines: fen \\t best_uci \\t cp:<cp> \\t move:weight,... \\t game_key\n"
         << "                (drop-in input for chessgo-slimport --format fen)\n"
         << "  --depth N            root search depth in plies (default 12)\n"
@@ -96,6 +97,13 @@ int main(int argc, char** argv) {
                   << ",\"positionsWritten\":" << summary.positionsWritten
                   << ",\"positionsSkipped\":" << summary.positionsSkipped
                   << ",\"abortedSearches\":" << summary.abortedSearches
+                  << ",\"playedPresent\":" << summary.playedPresent
+                  << ",\"playedLegal\":" << summary.playedLegal
+                  << ",\"playedWritten\":" << summary.playedWritten
+                  << ",\"depth\":" << config.sim.depth
+                  << ",\"topK\":" << config.sim.topK
+                  << ",\"tempCp\":" << config.sim.softTempCp
+                  << ",\"maxNodesPerPosition\":" << config.sim.maxNodesPerPosition
                   << ",\"avgAchievedDepth\":"
                   << (summary.positionsSeen > 0
                           ? static_cast<double>(summary.totalAchievedDepth) /

@@ -142,4 +142,48 @@ TEST(simulator_file_roundtrip_importer_ready) {
     CHECK(scoresLine.find("e1e8:9") != std::string::npos);  // mate score 99999 etc.
 }
 
+TEST(simulator_hanging_queen_penalized_see_lite) {
+    // Bishop on e5 attacks the queen on d4. Undefended: lose the queen.
+    const Board undefended = boardFromFen("4k3/8/8/4b3/3Q4/8/8/6K1 w - - 0 1");
+    const Board noBishop = boardFromFen("4k3/8/8/8/3Q4/8/8/6K1 w - - 0 1");
+    const int swing = evaluateBoard(noBishop) - evaluateBoard(undefended);
+    CHECK(swing > 800);
+    // Defended by pawn e3: exchange B for Q still loses ~620 net, less than undefended.
+    const Board defended = boardFromFen("4k3/8/8/4b3/3Q4/4P3/8/6K1 w - - 0 1");
+    const Board defendedNoBishop = boardFromFen("4k3/8/8/8/3Q4/4P3/8/6K1 w - - 0 1");
+    const int swingDefended = evaluateBoard(defendedNoBishop) - evaluateBoard(defended);
+    CHECK(swingDefended > 400);
+    CHECK(swingDefended < swing);
+}
+
+TEST(simulator_file_includes_played_move_and_depth_column) {
+    const auto dir = std::filesystem::temp_directory_path() / "chessgo_simulator_played_test";
+    std::filesystem::create_directories(dir);
+    const std::string inputPath = (dir / "positions.tsv").string();
+    const std::string outputPath = (dir / "labels.tsv").string();
+    {
+        std::ofstream out(inputPath);
+        out << "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\tstart-key\ta2a3\n";
+        out << "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\tno-played-key\n";
+    }
+    SimulateFileConfig config;
+    config.sim.depth = 2;
+    config.sim.maxNodesPerPosition = 1000000;
+    config.inputPath = inputPath;
+    config.outputPath = outputPath;
+    config.threads = 1;
+    const SimulateSummary summary = simulatePositionsFile(config);
+    CHECK_EQ(summary.playedPresent, static_cast<std::uint64_t>(1));
+    CHECK_EQ(summary.playedLegal, static_cast<std::uint64_t>(1));
+    CHECK_EQ(summary.playedWritten, static_cast<std::uint64_t>(1));
+
+    std::ifstream in(outputPath);
+    REQUIRE(in.good());
+    std::string line;
+    REQUIRE(static_cast<bool>(std::getline(in, line)));
+    CHECK(line.find("a2a3:") != std::string::npos);
+    // 6th column carries achieved depth (2 for this config on startpos).
+    CHECK(line.size() >= 2 && line.substr(line.size() - 2) == "\t2");
+}
+
 }  // namespace chessgo::test

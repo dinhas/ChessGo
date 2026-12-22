@@ -69,6 +69,25 @@ TEST(simulator_tiny_budget_keeps_uniform_depth_scores) {
     }
 }
 
+TEST(simulator_endgame_king_prefers_cornered_enemy_king) {
+    // K+Q vs K: endgame king table scores a cornered black king worse for
+    // Black (better for White) than a central black king.
+    const Board cornered = boardFromFen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1");
+    const Board central = boardFromFen("8/8/8/8/4k3/8/8/3QK3 w - - 0 1");
+    CHECK(evaluateBoard(cornered) > evaluateBoard(central));
+}
+
+TEST(simulator_fools_mate_in_1_at_depth_1) {
+    const Board board = boardFromFen("rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2");
+    SimulatorConfig config;
+    config.depth = 1;
+    config.maxNodesPerPosition = 100000;
+    const SimulationResult result = simulatePosition(board, config);
+    REQUIRE(!result.rootScores.empty());
+    CHECK_EQ(Game::moveToUci(result.rootScores.front().move), std::string("d8h4"));
+    CHECK(result.bestScoreCp > 90000);
+}
+
 TEST(simulator_terminal_position_has_no_moves) {
     // Black to move is checkmated by the rook on e8 (king g8, own pawns f7/g7/h7).
     const Board board = boardFromFen("4R1k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");

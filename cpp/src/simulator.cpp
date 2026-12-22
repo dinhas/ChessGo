@@ -108,6 +108,17 @@ constexpr std::array<int, 64> kKingPst = {
     20, 30, 10, 0, 0, 10, 30, 20,
 };
 
+constexpr std::array<int, 64> kKingEndgamePst = {
+    -50, -40, -30, -20, -20, -30, -40, -50,
+    -30, -20, -10, 0, 0, -10, -20, -30,
+    -30, -10, 20, 30, 30, 20, -10, -30,
+    -30, -10, 30, 40, 40, 30, -10, -30,
+    -30, -10, 30, 40, 40, 30, -10, -30,
+    -30, -10, 20, 30, 30, 20, -10, -30,
+    -30, -30, 0, 0, 0, 0, -30, -30,
+    -50, -40, -30, -20, -20, -30, -40, -50,
+};
+
 const std::array<int, 64>& pstFor(chess::PieceType type) noexcept {
     static constexpr std::array<const std::array<int, 64>*, 7> kTables = {
         &kPawnPst, &kKnightPst, &kBishopPst, &kRookPst, &kQueenPst, &kKingPst, &kPawnPst,
@@ -119,11 +130,29 @@ const std::array<int, 64>& pstFor(chess::PieceType type) noexcept {
     return *kTables[static_cast<std::size_t>(index)];
 }
 
-int pstValue(chess::PieceType type, chess::Square square, Color color) noexcept {
+int pstValue(chess::PieceType type, chess::Square square, Color color, bool endgameKing = false) noexcept {
     const int file = static_cast<int>(square.file());
     const int rank = static_cast<int>(square.rank());  // 0 = rank 1
     const int whiteRank = (color == Color::WHITE) ? rank : 7 - rank;
-    return pstFor(type)[static_cast<std::size_t>((7 - whiteRank) * 8 + file)];
+    const std::size_t index = static_cast<std::size_t>((7 - whiteRank) * 8 + file);
+    if (endgameKing && type == chess::PieceType::KING) {
+        return kKingEndgamePst[index];
+    }
+    return pstFor(type)[index];
+}
+
+std::uint64_t kingZoneMask(int square) noexcept {
+    const int file = square % 8;
+    const int rank = square / 8;
+    std::uint64_t mask = 0;
+    for (int f = file - 1; f <= file + 1; ++f) {
+        for (int r = rank - 1; r <= rank + 1; ++r) {
+            if (f >= 0 && f < 8 && r >= 0 && r < 8) {
+                mask |= (1ULL << (r * 8 + f));
+            }
+        }
+    }
+    return mask;
 }
 
 // Squares ahead of a pawn on its own + adjacent files (passed-pawn test).
@@ -289,17 +318,22 @@ struct Searcher {
         if (ply >= config.quiescenceMaxPly) {
             return standPat;
         }
+        const bool inCheck = board.inCheck();
         int best = standPat;
-        if (best >= beta) {
-            return best;
-        }
-        if (best > alpha) {
-            alpha = best;
+        if (!inCheck) {
+            if (best >= beta) {
+                return best;
+            }
+            if (best > alpha) {
+                alpha = best;
+            }
+        } else {
+            best = -kInfScore;  // in check: no stand-pat, every evasion counts
         }
         orderMoves(board, moves, ply, Move(Move::NO_MOVE));
         for (int i = 0; i < moves.size(); ++i) {
             const Move move = moves[static_cast<std::size_t>(i)];
-            if (!board.isCapture(move) && move.typeOf() != Move::PROMOTION) {
+            if (!inCheck && !board.isCapture(move) && move.typeOf() != Move::PROMOTION) {
                 continue;
             }
             board.makeMove<true>(move);
@@ -327,7 +361,15 @@ struct Searcher {
             return evaluateSideToMove(board);
         }
         if (depth <= 0) {
-            return qsearch(board, alpha, beta, ply);
+            // Check extension: searching evasions one extra ply is where
+            // forced mates hide just beyond the horizon. Capped by ply so
+            // perpetual-check lines cannot extend forever (repetition draws
+            // inside the search also terminate them via terminalCheck).
+            if (board.inCheck() && ply < config.depth + 24) {
+                depth = 1;
+            } else {
+                return qsearch(board, alpha, beta, ply);
+            }
         }
 
         const std::uint64_t key = board.hash();
@@ -461,6 +503,12 @@ int evaluateBoard(const Board& board) {
     int whiteScore = 0;
     int blackScore = 0;
 
+    const int queenCount = board.pieces(chess::PieceType::QUEEN).count();
+    const int rookCount = board.pieces(chess::PieceType::ROOK).count();
+    const int minorCount = board.pieces(chess::PieceType::KNIGHT).count() +
+                           board.pieces(chess::PieceType::BISHOP).count();
+    const bool endgamePhase = (queenCount == 0) || (queenCount == 1 && rookCount == 0 && minorCount == 0);
+
     std::array<int, 8> whitePawnFiles{};
     std::array<int, 8> blackPawnFiles{};
     std::array<std::uint64_t, 8> whitePawnMask{};
@@ -490,7 +538,7 @@ int evaluateBoard(const Board& board) {
         }
         const chess::PieceType type = piece.type();
         const Color color = piece.color();
-        const int value = pieceMaterial(type) + pstValue(type, chess::Square(square), color);
+        const int value = pieceMaterial(type) + pstValue(type, chess::Square(square), color, endgamePhase);
         const int file = square % 8;
         const int rank = square / 8;
         if (color == Color::WHITE) {
@@ -609,6 +657,51 @@ int evaluateBoard(const Board& board) {
     };
     whiteScore += shield(whiteKingSq, true, whitePawnMask);
     blackScore += shield(blackKingSq, false, blackPawnMask);
+
+    // King-zone pressure (middlegame only): weighted attackers around the
+    // enemy king. This values mating attacks beyond the search horizon.
+    if (queenCount > 0) {
+        const auto zonePressure = [&](int kingSq, Color attacker) {
+            if (kingSq < 0) {
+                return 0;
+            }
+            const std::uint64_t zone = kingZoneMask(kingSq);
+            int weighted = 0;
+            for (int sq = 0; sq < 64; ++sq) {
+                const chess::Piece piece = board.at(chess::Square(sq));
+                if (piece == chess::Piece::NONE || piece.color() != attacker) {
+                    continue;
+                }
+                const chess::PieceType type = piece.type();
+                std::uint64_t attacks = 0;
+                int weight = 0;
+                if (type == chess::PieceType::PAWN) {
+                    attacks = chess::attacks::pawn(attacker, chess::Square(sq)).getBits();
+                    weight = 1;
+                } else if (type == chess::PieceType::KNIGHT) {
+                    attacks = chess::attacks::knight(chess::Square(sq)).getBits();
+                    weight = 2;
+                } else if (type == chess::PieceType::BISHOP) {
+                    attacks = chess::attacks::bishop(chess::Square(sq), board.occ()).getBits();
+                    weight = 2;
+                } else if (type == chess::PieceType::ROOK) {
+                    attacks = chess::attacks::rook(chess::Square(sq), board.occ()).getBits();
+                    weight = 3;
+                } else if (type == chess::PieceType::QUEEN) {
+                    attacks = chess::attacks::queen(chess::Square(sq), board.occ()).getBits();
+                    weight = 4;
+                } else {
+                    continue;
+                }
+                if ((attacks & zone) != 0) {
+                    weighted += weight;
+                }
+            }
+            return std::min(120, weighted * 4);
+        };
+        whiteScore += zonePressure(blackKingSq, Color::WHITE);
+        blackScore += zonePressure(whiteKingSq, Color::BLACK);
+    }
 
     return whiteScore - blackScore;
 }

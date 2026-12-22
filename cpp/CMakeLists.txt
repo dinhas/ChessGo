@@ -44,6 +44,7 @@ add_library(chessgo_core STATIC
     src/match.cpp
     src/mcts.cpp
     src/uci_engine.cpp
+    src/simulator.cpp
 )
 target_include_directories(chessgo_core PUBLIC "${CHESSGO_INCLUDE_DIR}")
 # The vendored MIT rules library is third-party code: treat it as a system include
@@ -71,6 +72,10 @@ chessgo_set_warnings(chessgo-match)
 add_executable(chessgo-slimport src/slimport_main.cpp)
 target_link_libraries(chessgo-slimport PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-slimport)
+
+add_executable(chessgo-sim src/simulator_main.cpp)
+target_link_libraries(chessgo-sim PRIVATE chessgo_core)
+chessgo_set_warnings(chessgo-sim)
 
 # Unity test binary: test_main.cpp includes the production .cpp files and the test
 # files, which is also what tools/ce_runner.py bundles for cloud-only builds.
@@ -111,4 +116,4 @@ else()
     message(WARNING "Python 3 not found; the uci_smoke and neural_protocol_smoke tests are disabled")
 endif()
 
-install(TARGETS chessgo-uci chessgo-selfplay chessgo-match chessgo-slimport RUNTIME DESTINATION bin)
+install(TARGETS chessgo-uci chessgo-selfplay chessgo-match chessgo-slimport chessgo-sim RUNTIME DESTINATION bin)

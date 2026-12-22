@@ -1,0 +1,76 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "chessgo/game.hpp"
+
+namespace chessgo {
+
+// Hand-written alpha-beta simulator used to LABEL positions with our own
+// engine instead of dragging in Stockfish/human labels: for every root move
+// it reports the searched centipawn score (value that can be earned/lost),
+// from which soft policy targets are built exactly like engine MultiPV labels.
+//
+// Search: negamax alpha-beta, MVV-LVA capture ordering + killers/history,
+// quiescence over captures/promotions. Default depth 12 plies (the user's
+// "12 levels" interpreted as 12 half-moves; 12 full rounds = 24 plies is not
+// feasible per position). A per-position node budget bounds worst-case cost.
+
+struct SimulatorConfig {
+    int depth = 12;                       // plies at the root search
+    std::uint64_t maxNodesPerPosition = 60000;
+    int topK = 8;                         // soft targets written per position
+    double softTempCp = 30.0;             // weight = exp(-cp_loss / temp)
+    int quiescenceMaxPly = 64;            // absolute ply cap inside qsearch
+};
+
+struct RootMoveScore {
+    Move move = Move(Move::NO_MOVE);
+    int scoreCp = 0;  // side-to-move perspective at the root
+};
+
+struct SimulationResult {
+    bool terminal = false;
+    bool aborted = false;  // node budget hit; scores are partial/eval-based
+    int bestScoreCp = 0;
+    std::vector<RootMoveScore> rootScores;  // sorted best-first
+    std::uint64_t nodes = 0;
+};
+
+// Static evaluation from White's perspective in centipawns:
+// material + piece-square tables + bishop pair + pawn structure
+// (doubled/isolated/passed) + king pawn shield + rook open files.
+int evaluateBoard(const Board& board);
+
+// Side-to-move perspective evaluation (negamax leaf value).
+int evaluateSideToMove(const Board& board);
+
+// Full root search: one searched score per legal root move.
+SimulationResult simulatePosition(const Board& board, const SimulatorConfig& config);
+
+struct SimulateFileConfig {
+    SimulatorConfig sim;
+    std::string inputPath;   // TSV lines: fen \t game_key [\t ignored...]
+    std::string outputPath;  // importer-ready: fen \t best_uci \t cp:<cp> \t soft \t game_key
+    std::string scoresPath;  // optional; fen \t move:cp,... (per-option value lost/earned)
+    std::uint64_t limit = 0;  // 0 = all lines
+    int threads = 0;          // 0 = hardware concurrency
+};
+
+struct SimulateSummary {
+    std::uint64_t positionsSeen = 0;
+    std::uint64_t positionsWritten = 0;
+    std::uint64_t positionsSkipped = 0;  // invalid FEN / terminal: no legal move to label
+    std::uint64_t abortedSearches = 0;
+    std::uint64_t totalNodes = 0;
+    std::uint64_t elapsedMs = 0;
+    double positionsPerSecond = 0.0;
+};
+
+// Batch-labelling driver. Throws std::invalid_argument on bad config and
+// std::runtime_error on I/O failures. Input order is preserved in outputs.
+SimulateSummary simulatePositionsFile(const SimulateFileConfig& config);
+
+}  // namespace chessgo

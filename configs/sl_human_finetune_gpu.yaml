@@ -1,0 +1,76 @@
+# Kaggle GPU fine-tune: warm-start the Stockfish SL net on HUMAN games.
+#
+# Purpose: test/fix the distribution mismatch of the Stockfish analysis-position
+# pool (see docs/stockfish-data-migration.md risk 4). The elite human PGN is
+# re-imported as replay-v3 shards (real halfmove clocks, so planes 17/19 get
+# gradient) and the SF checkpoint is adapted for 1 epoch at low LR with a fresh
+# optimizer (train.init_checkpoint = weights-only load, strict shape match).
+#
+# Model MUST match the init checkpoint (configs/sl_kaggle_gpu.yaml:
+# 96ch x 8 blocks, emb32, val32x128, 20 planes) or the load hard-fails.
+#
+# Run (after importing the human PGN to v3 shards, e.g. data/sl_human_v1):
+#   python python/scripts/train_sl.py --config configs/sl_human_finetune_gpu.yaml \
+#       --data-dir data/sl_human_v1 --work-dir runs/sl_human_finetune_gpu \
+#       --set train.init_checkpoint=/kaggle/working/runs/sl_stockfish_kaggle_gpu_v2/best.pt
+name: sl_human_finetune_gpu
+seed: 20261219
+device: cuda
+threads: 4
+interop_threads: 1
+memory_format: channels_last
+cpu_bf16: false
+compile: false
+
+mmap: true
+preload: false
+prefetch: 4
+verify_records: false
+drop_last: false
+
+# 1 epoch is the experiment: enough to adapt distribution/value semantics,
+# short enough to A/B against both parent checkpoints before committing.
+epochs: 1
+val_every_steps: 1000
+log_every_steps: 25
+save_every_minutes: 10.0
+max_minutes: 600.0
+publish_state: false
+
+state:
+  backend: local
+  local_dir: state/sl_human_finetune_gpu
+  hf_repo: ""
+  hf_repo_type: dataset
+
+model:
+  channels: 96
+  blocks: 8
+  embedding: 32
+  value_channels: 32
+  value_hidden: 128
+  groups: 8
+  use_se: false
+
+train:
+  optimizer: adamw
+  batch_size: 512
+  gradient_accumulation_steps: 1
+  # Fine-tune LR: well below the from-scratch 1.5e-3 so SF-learned tactics are
+  # adapted, not erased. One cosine over the single epoch (decay_steps=0 auto).
+  lr_max: 0.0003
+  lr_min: 0.0
+  warmup_steps: 100
+  decay_steps: 0
+  weight_decay: 0.0001
+  momentum: 0.9
+  nesterov: true
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  policy_weight: 1.0
+  value_weight: 0.5
+  adjudicated_value_weight: 0.0
+  grad_clip: 1.0
+  amp: true
+  init_checkpoint: ""    # set via --set train.init_checkpoint=<sf_best.pt>

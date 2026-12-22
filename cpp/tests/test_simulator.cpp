@@ -1,0 +1,109 @@
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "chessgo/game.hpp"
+#include "chessgo/simulator.hpp"
+#include "test_framework.hpp"
+
+namespace chessgo::test {
+
+TEST(simulator_eval_startpos_near_zero) {
+    const Board board = boardFromFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    const int score = evaluateSideToMove(board);
+    CHECK(score > -60 && score < 60);
+}
+
+TEST(simulator_mate_in_1_found) {
+    const Board board = boardFromFen("6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1");
+    SimulatorConfig config;
+    config.depth = 4;
+    config.maxNodesPerPosition = 100000;
+    const SimulationResult result = simulatePosition(board, config);
+    REQUIRE(!result.terminal);
+    REQUIRE(!result.rootScores.empty());
+    CHECK_EQ(Game::moveToUci(result.rootScores.front().move), std::string("e1e8"));
+    CHECK(result.bestScoreCp > 90000);
+}
+
+TEST(simulator_wins_hanging_queen) {
+    // Black queen on d5 attacks White's queen on d1 down the file; Qxd5 wins it.
+    const Board board = boardFromFen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1");
+    SimulatorConfig config;
+    config.depth = 4;
+    config.maxNodesPerPosition = 100000;
+    const SimulationResult result = simulatePosition(board, config);
+    REQUIRE(!result.rootScores.empty());
+    CHECK_EQ(Game::moveToUci(result.rootScores.front().move), std::string("d1d5"));
+    CHECK(result.bestScoreCp > 300);
+}
+
+TEST(simulator_root_scores_sorted_and_complete) {
+    const Board board = boardFromFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    SimulatorConfig config;
+    config.depth = 2;
+    config.maxNodesPerPosition = 1000000;
+    const SimulationResult result = simulatePosition(board, config);
+    CHECK_EQ(result.rootScores.size(), static_cast<std::size_t>(20));
+    for (std::size_t i = 1; i < result.rootScores.size(); ++i) {
+        CHECK(result.rootScores[i - 1].scoreCp >= result.rootScores[i].scoreCp);
+    }
+    CHECK_EQ(result.bestScoreCp, result.rootScores.front().scoreCp);
+}
+
+TEST(simulator_terminal_position_has_no_moves) {
+    // Black to move is checkmated by the rook on e8 (king g8, own pawns f7/g7/h7).
+    const Board board = boardFromFen("4R1k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
+    const SimulationResult result = simulatePosition(board, SimulatorConfig{});
+    CHECK(result.terminal);
+    CHECK(result.rootScores.empty());
+}
+
+TEST(simulator_file_roundtrip_importer_ready) {
+    const auto dir = std::filesystem::temp_directory_path() / "chessgo_simulator_test";
+    std::filesystem::create_directories(dir);
+    const std::string inputPath = (dir / "positions.tsv").string();
+    const std::string outputPath = (dir / "labels.tsv").string();
+    const std::string scoresPath = (dir / "scores.tsv").string();
+    {
+        std::ofstream out(inputPath);
+        out << "6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1\tmate-game\n";
+        out << "not a fen\tbad-game\n";
+        out << "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\tstart-game\n";
+    }
+
+    SimulateFileConfig config;
+    config.sim.depth = 3;
+    config.sim.maxNodesPerPosition = 100000;
+    config.inputPath = inputPath;
+    config.outputPath = outputPath;
+    config.scoresPath = scoresPath;
+    config.threads = 2;
+    const SimulateSummary summary = simulatePositionsFile(config);
+    CHECK_EQ(summary.positionsSeen, static_cast<std::uint64_t>(3));
+    CHECK_EQ(summary.positionsWritten, static_cast<std::uint64_t>(2));
+    CHECK_EQ(summary.positionsSkipped, static_cast<std::uint64_t>(1));
+
+    std::ifstream in(outputPath);
+    REQUIRE(in.good());
+    std::string line1;
+    std::string line2;
+    REQUIRE(static_cast<bool>(std::getline(in, line1)));
+    REQUIRE(static_cast<bool>(std::getline(in, line2)));
+    // Input order preserved: mate position first.
+    CHECK(line1.find("e1e8") != std::string::npos);
+    CHECK(line1.find("\tcp:1500\t") != std::string::npos);
+    CHECK(line1.find("\tmate-game") != std::string::npos);
+    // Startpos line has a legal-looking soft-target column.
+    CHECK(line2.find("\tcp:") != std::string::npos);
+    CHECK(line2.find("start-game") != std::string::npos);
+
+    std::ifstream scoresIn(scoresPath);
+    REQUIRE(scoresIn.good());
+    std::string scoresLine;
+    REQUIRE(static_cast<bool>(std::getline(scoresIn, scoresLine)));
+    CHECK(scoresLine.find("e1e8:9") != std::string::npos);  // mate score 99999 etc.
+}
+
+}  // namespace chessgo::test

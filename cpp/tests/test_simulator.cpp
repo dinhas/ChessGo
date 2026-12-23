@@ -261,4 +261,17 @@ TEST(simulator_mate_threat_tapered_without_queen) {
     CHECK(rookDiff > 0 && rookDiff < queenDiff);
 }
 
+TEST(simulator_hanging_queen_at_tight_budget) {
+    // Budget-regression guard at the original tight budget: best move must
+    // still be the queen capture even when the exact phase cannot complete.
+    const Board board = boardFromFen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1");
+    SimulatorConfig config;
+    config.depth = 4;
+    config.maxNodesPerPosition = 20000;
+    const SimulationResult result = simulatePosition(board, config);
+    REQUIRE(!result.rootScores.empty());
+    CHECK_EQ(Game::moveToUci(result.rootScores.front().move), std::string("d1d5"));
+    CHECK(result.bestScoreCp > 300);
+}
+
 }  // namespace chessgo::test

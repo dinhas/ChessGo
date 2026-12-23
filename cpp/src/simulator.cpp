@@ -1002,13 +1002,23 @@ int evaluateBoard(const Board& board) {
         // (capture/interpose is possible), or occupy a zone square (blocking
         // an escape line). Zone-touching attacks on empty irrelevant squares
         // do not count.
-        const auto capableDefenders = [&](int kingSq, bool defenderIsWhite,
-                                          std::uint64_t attackerOccMask) {
+        const auto capableDefenders = [&](int kingSq, bool defenderIsWhite, bool attackerIsWhite) {
             if (kingSq < 0) {
                 return 0;
             }
             const std::uint64_t zone = kingZoneMask(kingSq);
-            const std::uint64_t pressurerSquares = zone & attackerOccMask;
+            // Pressurer squares: attacker pieces sitting in the zone that
+            // actually contribute zone weight (their attacks touch the zone).
+            std::uint64_t pressurerSquares = 0;
+            for (int j = 0; j < allPieceCount; ++j) {
+                const PieceAttackInfo& ap = allPieces[static_cast<std::size_t>(j)];
+                if (ap.isWhite != attackerIsWhite) {
+                    continue;
+                }
+                if (((1ULL << ap.square) & zone) != 0 && (ap.attacks & zone) != 0) {
+                    pressurerSquares |= (1ULL << ap.square);
+                }
+            }
             int pieces = 0;
             for (int j = 0; j < allPieceCount; ++j) {
                 const PieceAttackInfo& ap = allPieces[static_cast<std::size_t>(j)];
@@ -1017,14 +1027,23 @@ int evaluateBoard(const Board& board) {
                 }
                 const bool attacksPressurer = (ap.attacks & pressurerSquares) != 0;
                 const bool sitsInZone = ((1ULL << ap.square) & zone) != 0;
-                if (attacksPressurer || sitsInZone) {
+                // Pawn push defense: a pawn one step below the zone can push in.
+                bool pawnPushIntoZone = false;
+                const chess::Piece piece = board.at(chess::Square(ap.square));
+                if (piece != chess::Piece::NONE && piece.type() == chess::PieceType::PAWN) {
+                    const int pushedRank = (ap.square / 8) + (defenderIsWhite ? 1 : -1);
+                    if (pushedRank >= 0 && pushedRank < 8) {
+                        pawnPushIntoZone = ((1ULL << (pushedRank * 8 + (ap.square % 8))) & zone) != 0;
+                    }
+                }
+                if (attacksPressurer || sitsInZone || pawnPushIntoZone) {
                     ++pieces;
                 }
             }
             return pieces;
         };
-        const int blackCapable = capableDefenders(blackKingSq, false, whiteOccMask);
-        const int whiteCapable = capableDefenders(whiteKingSq, true, blackOccMask);
+        const int blackCapable = capableDefenders(blackKingSq, false, true);
+        const int whiteCapable = capableDefenders(whiteKingSq, true, false);
         // Mate-threat proximity: enemy king with zero/one escape squares under
         // heavy zone pressure is typically mated within a move or two even
         // when the mating move itself is quiet (non-checking primer beyond
@@ -1429,6 +1448,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
             bool ok = false;
             bool countedBelowMin = false;
             bool countedBoundSkip = false;
+            int writtenDepth = 0;
             try {
                 if (!lines[idx].playedUci.empty()) {
                     playedPresent.fetch_add(1, std::memory_order_relaxed);
@@ -1443,8 +1463,9 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                 }
                 const SimulationResult sim = simulatePosition(board, config.sim, playedMove);
                 nodeTotal.fetch_add(sim.nodes, std::memory_order_relaxed);
-                depthTotal.fetch_add(static_cast<std::uint64_t>(std::max(0, sim.achievedDepth)),
-                                     std::memory_order_relaxed);
+                // depthTotal accumulates only for rows that are actually
+                // written (added at ok=true below), so avgAchievedDepth
+                // divides written-depth by written rows consistently.
                 if (sim.aborted) {
                     abortedCount.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1516,6 +1537,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
                     if (playedSelected) {
                         playedWritten.fetch_add(1, std::memory_order_relaxed);
                     }
+                    writtenDepth = sim.achievedDepth;
                     ok = true;
                 }
             } catch (...) {
@@ -1524,6 +1546,7 @@ SimulateSummary simulatePositionsFile(const SimulateFileConfig& config) {
             if (ok) {
                 outLines[idx] = std::move(outLine);
                 written[idx] = 1;
+                depthTotal.fetch_add(static_cast<std::uint64_t>(std::max(0, writtenDepth)), std::memory_order_relaxed);
                 if (!scoreLines.empty()) {
                     scoreLines[idx] = std::move(scoreLine);
                 }

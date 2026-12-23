@@ -633,8 +633,6 @@ int evaluateBoard(const Board& board) {
     int blackPieceCount = 0;
     bool whiteHasQueen = board.pieces(chess::PieceType::QUEEN, Color::WHITE).count() > 0;
     bool blackHasQueen = board.pieces(chess::PieceType::QUEEN, Color::BLACK).count() > 0;
-    int whiteDefenderCount = 0;
-    int blackDefenderCount = 0;
 
     for (int square = 0; square < 64; ++square) {
         const chess::Piece piece = board.at(chess::Square(square));
@@ -999,30 +997,34 @@ int evaluateBoard(const Board& board) {
         if (whitePieceCount == 1) {
             blackScore += stalemateCredit(whiteEscapes);
         }
-        // Capable defenders: defender pieces (pawns included) that attack the
-        // enemy king zone or sit on it — they can interpose/capture/block.
-        // Capable defenders: defender pieces (pawns included) whose pin-
-        // filtered attacks touch the king zone — they can interpose, capture
-        // a pressurer, or block an escape. Counted per piece via stored attacks.
-        const auto capableDefenders = [&](int kingSq, bool defenderIsWhite) {
+        // Capable defenders: defender pieces that can actually sustain the
+        // defense — they attack an enemy pressurer square inside the zone
+        // (capture/interpose is possible), or occupy a zone square (blocking
+        // an escape line). Zone-touching attacks on empty irrelevant squares
+        // do not count.
+        const auto capableDefenders = [&](int kingSq, bool defenderIsWhite,
+                                          std::uint64_t attackerOccMask) {
             if (kingSq < 0) {
                 return 0;
             }
             const std::uint64_t zone = kingZoneMask(kingSq);
+            const std::uint64_t pressurerSquares = zone & attackerOccMask;
             int pieces = 0;
             for (int j = 0; j < allPieceCount; ++j) {
                 const PieceAttackInfo& ap = allPieces[static_cast<std::size_t>(j)];
                 if (ap.square == kingSq || ap.isWhite != defenderIsWhite) {
                     continue;
                 }
-                if ((ap.attacks & zone) != 0) {
+                const bool attacksPressurer = (ap.attacks & pressurerSquares) != 0;
+                const bool sitsInZone = ((1ULL << ap.square) & zone) != 0;
+                if (attacksPressurer || sitsInZone) {
                     ++pieces;
                 }
             }
             return pieces;
         };
-        const int blackCapable = capableDefenders(blackKingSq, false);
-        const int whiteCapable = capableDefenders(whiteKingSq, true);
+        const int blackCapable = capableDefenders(blackKingSq, false, whiteOccMask);
+        const int whiteCapable = capableDefenders(whiteKingSq, true, blackOccMask);
         // Mate-threat proximity: enemy king with zero/one escape squares under
         // heavy zone pressure is typically mated within a move or two even
         // when the mating move itself is quiet (non-checking primer beyond

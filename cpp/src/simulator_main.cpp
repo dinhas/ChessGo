@@ -13,7 +13,7 @@ void printUsage() {
         << "Usage: chessgo-sim --input positions.tsv --output labels.tsv [options]\n"
         << "  Input lines:  fen \\t game_key [\\t played_uci [\\t ignored...]]\n"
         << "                (played_uci is always included in soft targets with its searched weight)\n"
-        << "  Output lines: fen \\t best_uci \\t cp:<cp> \\t move:weight,... \\t game_key\n"
+        << "  Output lines: fen \\t best_uci \\t cp:<cp> \\t move:weight,... \\t game_key [\\t depth[:bound]]\n"
         << "                (drop-in input for chessgo-slimport --format fen)\n"
         << "  --depth N            root search depth in plies (default 12)\n"
         << "  --max-nodes N        per-position node budget (default 60000)\n"
@@ -100,6 +100,7 @@ int main(int argc, char** argv) {
                   << ",\"positionsWritten\":" << summary.positionsWritten
                   << ",\"positionsSkipped\":" << summary.positionsSkipped
                   << ",\"positionsBelowMinDepth\":" << summary.positionsBelowMinDepth
+                  << ",\"positionsBoundSkipped\":" << summary.positionsBoundSkipped
                   << ",\"abortedSearches\":" << summary.abortedSearches
                   << ",\"playedPresent\":" << summary.playedPresent
                   << ",\"playedLegal\":" << summary.playedLegal
@@ -109,9 +110,9 @@ int main(int argc, char** argv) {
                   << ",\"tempCp\":" << config.sim.softTempCp
                   << ",\"maxNodesPerPosition\":" << config.sim.maxNodesPerPosition
                   << ",\"avgAchievedDepth\":"
-                  << (summary.positionsSeen > 0
+                  << (summary.positionsWritten > 0
                           ? static_cast<double>(summary.totalAchievedDepth) /
-                                static_cast<double>(summary.positionsSeen)
+                                static_cast<double>(summary.positionsWritten)
                           : 0.0)
                   << ",\"totalNodes\":" << summary.totalNodes
                   << ",\"elapsedMs\":" << summary.elapsedMs

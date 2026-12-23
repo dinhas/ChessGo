@@ -32,7 +32,7 @@ TEST(simulator_wins_hanging_queen) {
     const Board board = boardFromFen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1");
     SimulatorConfig config;
     config.depth = 4;
-    config.maxNodesPerPosition = 100000;
+    config.maxNodesPerPosition = 300000;
     const SimulationResult result = simulatePosition(board, config);
     REQUIRE(!result.rootScores.empty());
     CHECK_EQ(Game::moveToUci(result.rootScores.front().move), std::string("d1d5"));
@@ -246,13 +246,19 @@ TEST(simulator_depth0_fallback_scores_stalemate_move_as_draw) {
     CHECK(found);
 }
 
-TEST(simulator_mate_threat_requires_queen) {
-    // Same trapped-king geometry as the mate-threat test but with a rook
-    // instead of the queen: no mate-threat credit without queens on board.
-    const Board threat = boardFromFen("7k/7p/8/6R1/8/2B5/8/6K1 b - - 0 1");
-    const Board control = boardFromFen("7k/7p/8/6R1/8/B7/8/6K1 b - - 0 1");
-    const int diff = evaluateBoard(threat) - evaluateBoard(control);
-    CHECK(diff > -100 && diff < 100);
+TEST(simulator_mate_threat_tapered_without_queen) {
+    // Taper check: the queenless trapped-king pair must score strictly less
+    // than the equivalent queen pair (mate threat at half rate), and the
+    // queen pair must itself exceed its control (credit present).
+    const Board queenThreat = boardFromFen("7k/7p/8/6Q1/8/2B5/8/6K1 b - - 0 1");
+    const Board queenControl = boardFromFen("7k/7p/8/6Q1/8/B7/8/6K1 b - - 0 1");
+    const Board rookThreat = boardFromFen("7k/7p/8/6R1/8/2B5/8/6K1 b - - 0 1");
+    const Board rookControl = boardFromFen("7k/7p/8/6R1/8/B7/8/6K1 b - - 0 1");
+    const int queenDiff = evaluateBoard(queenThreat) - evaluateBoard(queenControl);
+    const int rookDiff = evaluateBoard(rookThreat) - evaluateBoard(rookControl);
+    std::printf("    [info] mate-threat queenDiff=%d rookDiff=%d\n", queenDiff, rookDiff);
+    CHECK(queenDiff > 300);
+    CHECK(rookDiff > 0 && rookDiff < queenDiff);
 }
 
 }  // namespace chessgo::test

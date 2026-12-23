@@ -141,40 +141,64 @@ int pstValue(chess::PieceType type, chess::Square square, Color color, bool endg
     return pstFor(type)[index];
 }
 
-std::uint64_t kingZoneMask(int square) noexcept {
-    const int file = square % 8;
-    const int rank = square / 8;
-    std::uint64_t mask = 0;
-    for (int f = file - 1; f <= file + 1; ++f) {
-        for (int r = rank - 1; r <= rank + 1; ++r) {
-            if (f >= 0 && f < 8 && r >= 0 && r < 8) {
-                mask |= (1ULL << (r * 8 + f));
+// King-zone and passed-pawn masks are recomputed many times per eval
+// (zone: twice per escape count, twice per defender scan); precompute both.
+constexpr std::array<std::uint64_t, 64> makeKingZoneTable() noexcept {
+    std::array<std::uint64_t, 64> table{};
+    for (int square = 0; square < 64; ++square) {
+        const int file = square % 8;
+        const int rank = square / 8;
+        std::uint64_t mask = 0;
+        for (int f = file - 1; f <= file + 1; ++f) {
+            for (int r = rank - 1; r <= rank + 1; ++r) {
+                if (f >= 0 && f < 8 && r >= 0 && r < 8) {
+                    mask |= (1ULL << (r * 8 + f));
+                }
             }
         }
+        table[static_cast<std::size_t>(square)] = mask;
     }
-    return mask;
+    return table;
+}
+constexpr std::array<std::uint64_t, 64> kKingZoneTable = makeKingZoneTable();
+
+std::uint64_t kingZoneMask(int square) noexcept {
+    return kKingZoneTable[static_cast<std::size_t>(square)];
 }
 
 // Squares ahead of a pawn on its own + adjacent files (passed-pawn test).
-std::uint64_t passedAheadMask(bool isWhite, int square) noexcept {
-    const int file = square % 8;
-    const int rank = square / 8;
-    std::uint64_t mask = 0;
-    for (int f = file - 1; f <= file + 1; ++f) {
-        if (f < 0 || f > 7) {
-            continue;
-        }
-        if (isWhite) {
-            for (int r = rank + 1; r < 8; ++r) {
-                mask |= (1ULL << (r * 8 + f));
+// Index 0 = White (ahead = higher ranks), 1 = Black.
+constexpr std::array<std::array<std::uint64_t, 64>, 2> makePassedAheadTable() noexcept {
+    std::array<std::array<std::uint64_t, 64>, 2> table{};
+    for (int colorIdx = 0; colorIdx < 2; ++colorIdx) {
+        const bool isWhite = colorIdx == 0;
+        for (int square = 0; square < 64; ++square) {
+            const int file = square % 8;
+            const int rank = square / 8;
+            std::uint64_t mask = 0;
+            for (int f = file - 1; f <= file + 1; ++f) {
+                if (f < 0 || f > 7) {
+                    continue;
+                }
+                if (isWhite) {
+                    for (int r = rank + 1; r < 8; ++r) {
+                        mask |= (1ULL << (r * 8 + f));
+                    }
+                } else {
+                    for (int r = rank - 1; r >= 0; --r) {
+                        mask |= (1ULL << (r * 8 + f));
+                    }
+                }
             }
-        } else {
-            for (int r = rank - 1; r >= 0; --r) {
-                mask |= (1ULL << (r * 8 + f));
-            }
+            table[static_cast<std::size_t>(colorIdx)][static_cast<std::size_t>(square)] = mask;
         }
     }
-    return mask;
+    return table;
+}
+constexpr std::array<std::array<std::uint64_t, 64>, 2> kPassedAheadTable = makePassedAheadTable();
+
+std::uint64_t passedAheadMask(bool isWhite, int square) noexcept {
+    return kPassedAheadTable[isWhite ? 0 : 1][static_cast<std::size_t>(square)];
 }
 
 // ---------------------------------------------------------------------------
@@ -289,51 +313,93 @@ struct Searcher {
         return false;
     }
 
+    int scoreMoveForOrdering(const Board& board, Move move, int ply, Move ttMove, int colorIdx) const {
+        int score = 0;
+        if (board.isCapture(move)) {
+            const chess::PieceType victim = board.getCapturing<chess::PieceType>(move);
+            const chess::PieceType attacker = board.at<chess::PieceType>(move.from());
+            const int victimValue = pieceMaterial(victim);
+            const int attackerValue = pieceMaterial(attacker);
+            // Losing captures (e.g. QxP defended) rank below killers so PVS
+            // does not burn its full-window first slot on them.
+            score += (victimValue >= attackerValue)
+                         ? 10000 + victimValue * 10 - attackerValue / 10
+                         : 3000 + victimValue - attackerValue / 10;
+        }
+        if (move.typeOf() == Move::PROMOTION) {
+            score += 9000 + pieceMaterial(move.promotionType());
+        }
+        if (move == ttMove) {
+            score += 2000000;
+        }
+        if (ply >= 0 && ply < static_cast<int>(killers.size())) {
+            if (move == killers[static_cast<std::size_t>(ply)][0]) {
+                score += 5000;
+            } else if (move == killers[static_cast<std::size_t>(ply)][1]) {
+                score += 4000;
+            }
+        }
+        score += history[static_cast<std::size_t>(colorIdx)][move.from().index()][move.to().index()] / 64;
+        return score;
+    }
+
+    // Lazy move ordering: scores are computed once, but the best remaining
+    // move is only picked when the search actually reaches it. Beta cutoffs
+    // usually fire after the first few moves, so sorting the whole list at
+    // every node (the old orderMoves) paid O(n log n) for moves never
+    // searched. The picker borrows the caller's movelist (must outlive it).
+    struct MovePicker {
+        const chess::Movelist* moves = nullptr;
+        std::array<int, 256> scores{};
+        std::array<bool, 256> used{};
+        int count = 0;
+        int taken = 0;
+
+        [[nodiscard]] bool hasNext() const noexcept { return taken < count; }
+
+        Move next() noexcept {
+            int bestIdx = -1;
+            int bestScore = std::numeric_limits<int>::min();
+            for (int i = 0; i < count; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                if (!used[idx] && scores[idx] > bestScore) {
+                    bestScore = scores[idx];
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < 0) {
+                return Move(Move::NO_MOVE);
+            }
+            used[static_cast<std::size_t>(bestIdx)] = true;
+            ++taken;
+            return (*moves)[static_cast<std::size_t>(bestIdx)];
+        }
+    };
+
+    MovePicker makePicker(const Board& board, const chess::Movelist& moves, int ply, Move ttMove) const {
+        MovePicker picker;
+        picker.moves = &moves;
+        picker.count = std::min<int>(moves.size(), 256);
+        const int colorIdx = board.sideToMove() == Color::WHITE ? 0 : 1;
+        for (int i = 0; i < picker.count; ++i) {
+            picker.scores[static_cast<std::size_t>(i)] =
+                scoreMoveForOrdering(board, moves[static_cast<std::size_t>(i)], ply, ttMove, colorIdx);
+        }
+        return picker;
+    }
+
+    // Materialising variant (root driver): drains a picker into the list.
     void orderMoves(const Board& board, chess::Movelist& moves, int ply, Move ttMove) const {
         const int count = moves.size();
         if (count <= 1) {
             return;
         }
-        std::array<int, 256> scores{};
-        std::array<int, 256> order{};
-        const int colorIdx = board.sideToMove() == Color::WHITE ? 0 : 1;
-        for (int i = 0; i < count; ++i) {
-            const Move move = moves[static_cast<std::size_t>(i)];
-            int score = 0;
-            if (board.isCapture(move)) {
-                const chess::PieceType victim = board.getCapturing<chess::PieceType>(move);
-                const chess::PieceType attacker = board.at<chess::PieceType>(move.from());
-                const int victimValue = pieceMaterial(victim);
-                const int attackerValue = pieceMaterial(attacker);
-                // Losing captures (e.g. QxP defended) rank below killers so PVS
-                // does not burn its full-window first slot on them.
-                score += (victimValue >= attackerValue)
-                             ? 10000 + victimValue * 10 - attackerValue / 10
-                             : 3000 + victimValue - attackerValue / 10;
-            }
-            if (move.typeOf() == Move::PROMOTION) {
-                score += 9000 + pieceMaterial(move.promotionType());
-            }
-            if (move == ttMove) {
-                score += 2000000;
-            }
-            if (ply >= 0 && ply < static_cast<int>(killers.size())) {
-                if (move == killers[static_cast<std::size_t>(ply)][0]) {
-                    score += 5000;
-                } else if (move == killers[static_cast<std::size_t>(ply)][1]) {
-                    score += 4000;
-                }
-            }
-            score += history[static_cast<std::size_t>(colorIdx)][move.from().index()][move.to().index()] / 64;
-            scores[static_cast<std::size_t>(i)] = score;
-            order[static_cast<std::size_t>(i)] = i;
-        }
-        std::sort(order.begin(), order.begin() + count,
-                  [&](int a, int b) { return scores[static_cast<std::size_t>(a)] > scores[static_cast<std::size_t>(b)]; });
+        MovePicker picker = makePicker(board, moves, ply, ttMove);
         const chess::Movelist original = moves;
+        picker.moves = &original;
         Move* out = moves.begin();
         for (int i = 0; i < count; ++i) {
-            out[i] = original[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])];
+            out[i] = picker.next();
         }
     }
 
@@ -370,9 +436,26 @@ struct Searcher {
         } else {
             best = -kInfScore;  // in check: no stand-pat, every evasion counts
         }
-        orderMoves(board, moves, ply, Move(Move::NO_MOVE));
-        for (int i = 0; i < moves.size(); ++i) {
-            const Move move = moves[static_cast<std::size_t>(i)];
+        // When horizon quiet-check tests are inactive and we are not in
+        // check, only captures/promotions are ever searched: build that
+        // short list up front instead of ordering (and skipping over) every
+        // quiet legal move. In check, or while the horizon-check test below
+        // is active, the full list is searched/filtered as before.
+        const bool horizonCheckTests = qsearchFirstPly >= 0 && ply <= qsearchFirstPly + 2;
+        chess::Movelist filtered;
+        const chess::Movelist* searchable = &moves;
+        if (!inCheck && !horizonCheckTests) {
+            for (int i = 0; i < moves.size(); ++i) {
+                const Move candidate = moves[static_cast<std::size_t>(i)];
+                if (board.isCapture(candidate) || candidate.typeOf() == Move::PROMOTION) {
+                    filtered.add(candidate);
+                }
+            }
+            searchable = &filtered;
+        }
+        MovePicker picker = makePicker(board, *searchable, ply, Move(Move::NO_MOVE));
+        while (picker.hasNext()) {
+            const Move move = picker.next();
             bool include = board.isCapture(move) || move.typeOf() == Move::PROMOTION;
             if (!inCheck && !include && qsearchFirstPly >= 0 && ply <= qsearchFirstPly + 2) {
                 // Horizon quiet checks: mating attacks often start with a
@@ -443,20 +526,17 @@ struct Searcher {
             pathKeys[static_cast<std::size_t>(ply)] = key;
         }
 
-        // Terminal checks BEFORE the TT probe: fifty-move/repetition values are
-        // history-dependent, so a TT hit must never override them.
-        chess::Movelist moves;
-        genMoves(board, moves);
-        int termScore = 0;
-        if (terminalCheck(board, moves, ply, termScore)) {
-            return termScore;
-        }
-
+        // TT probe BEFORE movegen: entries are only written after
+        // terminalCheck passed for the identical Zobrist key (pieces, side,
+        // castling and ep file are all in the hash), in-path repetition was
+        // already handled above, and VALUE reuse stays gated on stamp +
+        // halfmove < 80 (fifty-move damping is not part of the key) - so an
+        // exact/bounds hit need not pay full legal movegen. Entries too
+        // shallow to cut still contribute their best move for ordering, and
+        // non-cutting nodes fall through to the terminal check below as
+        // before.
         TTEntry& entry = transpositionTable()[key & kTTMask];
         Move ttMove = Move(Move::NO_MOVE);
-        // Ordering may always use the stored best move; VALUE reuse is gated
-        // on config stamp and halfmove clock (fifty-move damping for hfm>=80
-        // is not part of the Zobrist key).
         if (entry.key == key && entry.depth >= 0) {
             ttMove = entry.best;
         }
@@ -479,26 +559,55 @@ struct Searcher {
                 }
             }
         }
-        orderMoves(board, moves, ply, ttMove);
+
+        chess::Movelist moves;
+        genMoves(board, moves);
+        int termScore = 0;
+        if (terminalCheck(board, moves, ply, termScore)) {
+            return termScore;
+        }
+
+        const bool inCheckNow = board.inCheck();
+
+        MovePicker picker = makePicker(board, moves, ply, ttMove);
 
         const int alphaOrig = alpha;
         int best = -kInfScore;
         Move bestMove = Move(Move::NO_MOVE);
         const int colorIdx = board.sideToMove() == Color::WHITE ? 0 : 1;
-        for (int i = 0; i < moves.size(); ++i) {
-            const Move move = moves[static_cast<std::size_t>(i)];
+        int moveIndex = 0;
+        while (picker.hasNext()) {
+            const Move move = picker.next();
+            const bool isFirst = moveIndex == 0;
+            const bool isCapture = board.isCapture(move);
+            const bool isPromotion = move.typeOf() == Move::PROMOTION;
             int score = 0;
             board.makeMove<true>(move);
-            if (i == 0) {
+            if (isFirst) {
                 score = -negamax(board, depth - 1, -beta, -alpha, ply + 1);
             } else {
-                // Principal-variation search: null-window probe first.
-                score = -negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1);
+                // Late-move reduction: quiet moves late in the order (index
+                // >= 3) at depth >= 3, neither side giving/taking check, are
+                // probed one ply shallower. A reduced probe that fails low
+                // is accepted; one that beats alpha is re-verified at full
+                // depth (null window, then the usual PVS full window).
+                const bool canReduce = depth >= 3 && moveIndex >= 3 && !inCheckNow && !board.inCheck() &&
+                                       !isCapture && !isPromotion;
+                if (canReduce) {
+                    score = -negamax(board, std::max(0, depth - 2), -alpha - 1, -alpha, ply + 1);
+                    if (!aborted && score > alpha) {
+                        score = -negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1);
+                    }
+                } else {
+                    // Principal-variation search: null-window probe first.
+                    score = -negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1);
+                }
                 if (!aborted && score > alpha && score < beta) {
                     score = -negamax(board, depth - 1, -beta, -alpha, ply + 1);
                 }
             }
             board.unmakeMove(move);
+            ++moveIndex;
             if (aborted) {
                 return best == -kInfScore ? evaluateSideToMove(board) : best;
             }

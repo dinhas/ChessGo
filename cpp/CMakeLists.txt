@@ -11,6 +11,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(CHESSGO_WERROR "Treat project warnings as errors" OFF)
+option(CHESSGO_PEXT "Use BMI2 PEXT sliding attacks from chess-library (x86_64 only)" OFF)
+option(CHESSGO_NATIVE "Tune codegen for the build CPU (-march=native, MSVC: /arch:AVX2)" OFF)
 
 find_package(Threads REQUIRED)
 
@@ -57,25 +59,51 @@ if(WIN32)
 endif()
 chessgo_set_warnings(chessgo_core)
 
+# Optional CPU-specific codegen. Both off by default so CI/release binaries
+# stay portable; enable on a known machine (e.g. a Kaggle kernel) with
+# -DCHESSGO_PEXT=ON -DCHESSGO_NATIVE=ON. The vendored chess-library uses
+# PEXT for slider attacks when CHESS_USE_PEXT is defined (chess.hpp).
+function(chessgo_set_arch target)
+    if(CHESSGO_NATIVE)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /arch:AVX2)
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+            target_compile_options(${target} PRIVATE -march=native)
+        endif()
+    endif()
+    if(CHESSGO_PEXT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        target_compile_definitions(${target} PRIVATE CHESS_USE_PEXT)
+        if(NOT MSVC)
+            target_compile_options(${target} PRIVATE -mbmi2)
+        endif()
+    endif()
+endfunction()
+chessgo_set_arch(chessgo_core)
+
 add_executable(chessgo-uci src/uci_main.cpp)
 target_link_libraries(chessgo-uci PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-uci)
+chessgo_set_arch(chessgo-uci)
 
 add_executable(chessgo-selfplay src/selfplay_main.cpp)
 target_link_libraries(chessgo-selfplay PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-selfplay)
+chessgo_set_arch(chessgo-selfplay)
 
 add_executable(chessgo-match src/match_main.cpp)
 target_link_libraries(chessgo-match PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-match)
+chessgo_set_arch(chessgo-match)
 
 add_executable(chessgo-slimport src/slimport_main.cpp)
 target_link_libraries(chessgo-slimport PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-slimport)
+chessgo_set_arch(chessgo-slimport)
 
 add_executable(chessgo-sim src/simulator_main.cpp)
 target_link_libraries(chessgo-sim PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-sim)
+chessgo_set_arch(chessgo-sim)
 
 # Unity test binary: test_main.cpp includes the production .cpp files and the test
 # files, which is also what tools/ce_runner.py bundles for cloud-only builds.
@@ -87,6 +115,7 @@ if(WIN32)
     target_link_libraries(chessgo-tests PRIVATE ws2_32)
 endif()
 chessgo_set_warnings(chessgo-tests)
+chessgo_set_arch(chessgo-tests)
 
 enable_testing()
 

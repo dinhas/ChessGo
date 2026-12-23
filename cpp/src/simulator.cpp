@@ -1027,13 +1027,39 @@ int evaluateBoard(const Board& board) {
                 }
                 const bool attacksPressurer = (ap.attacks & pressurerSquares) != 0;
                 const bool sitsInZone = ((1ULL << ap.square) & zone) != 0;
-                // Pawn push defense: a pawn one step below the zone can push in.
+                // Pawn push defense: a pawn that can LEGALLY push into the zone
+                // (empty target, not pinned off the push direction; double-push
+                // from the starting rank with a clear intermediate also counts).
                 bool pawnPushIntoZone = false;
                 const chess::Piece piece = board.at(chess::Square(ap.square));
                 if (piece != chess::Piece::NONE && piece.type() == chess::PieceType::PAWN) {
-                    const int pushedRank = (ap.square / 8) + (defenderIsWhite ? 1 : -1);
-                    if (pushedRank >= 0 && pushedRank < 8) {
-                        pawnPushIntoZone = ((1ULL << (pushedRank * 8 + (ap.square % 8))) & zone) != 0;
+                    const int dir = defenderIsWhite ? 1 : -1;
+                    const int file = ap.square % 8;
+                    const int rank = ap.square / 8;
+                    const int oneRank = rank + dir;
+                    const std::uint64_t pinMask =
+                        defenderIsWhite ? whitePinAllowed[static_cast<std::size_t>(ap.square)]
+                                        : blackPinAllowed[static_cast<std::size_t>(ap.square)];
+                    const auto pushLegal = [&](int targetRank) {
+                        const int targetSq = targetRank * 8 + file;
+                        if (board.at(chess::Square(targetSq)) != chess::Piece::NONE) {
+                            return false;
+                        }
+                        if (pinMask != 0 && ((pinMask >> targetSq) & 1ULL) == 0) {
+                            return false;  // pinned pawn may only move along the pin ray
+                        }
+                        return ((1ULL << targetSq) & zone) != 0;
+                    };
+                    if (oneRank >= 0 && oneRank < 8 && pushLegal(oneRank)) {
+                        pawnPushIntoZone = true;
+                    } else if (oneRank >= 0 && oneRank < 8) {
+                        const int startRank = defenderIsWhite ? 1 : 6;
+                        const int twoRank = rank + 2 * dir;
+                        if (rank == startRank && twoRank >= 0 && twoRank < 8 &&
+                            board.at(chess::Square(oneRank * 8 + file)) == chess::Piece::NONE &&
+                            pushLegal(twoRank)) {
+                            pawnPushIntoZone = true;
+                        }
                     }
                 }
                 if (attacksPressurer || sitsInZone || pawnPushIntoZone) {

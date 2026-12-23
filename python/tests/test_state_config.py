@@ -58,6 +58,7 @@ def test_load_config_yaml_and_overrides() -> None:
     assert kaggle.selfplay.concurrent_games == 4
     assert kaggle.selfplay.batch_size == 4
     assert kaggle.selfplay.fpu_reduction > 0
+    assert kaggle.selfplay.mate_discount == kaggle.eval.mate_discount == 0.99
 
     with pytest.raises(ValueError):
         config_from_dict({"unknown_key": 1})
@@ -75,6 +76,22 @@ def test_load_config_yaml_and_overrides() -> None:
         apply_overrides(config, {"model.nope": 1})
     with pytest.raises(ValueError):
         config_from_dict({"finalize_reserve_seconds": 600.0, "max_minutes": 5.0})
+    with pytest.raises(ValueError):
+        config_from_dict({"selfplay": {"mate_discount": 0.0}})
+    with pytest.raises(ValueError):
+        config_from_dict({"eval": {"mate_discount": 1.5}})
+
+
+def test_gpu_campaign_configs_load() -> None:
+    rl = load_config("configs/rl_kaggle_gpu.yaml")
+    assert rl.name == "rl_kaggle_gpu"
+    assert rl.trainer_device == "cuda:0" and rl.inference_device == "cuda:1"
+    assert rl.inference_amp is True and rl.train.amp is True
+    assert rl.model.channels == 96 and rl.model.blocks == 8
+    assert rl.selfplay.visits == 256 and rl.selfplay.mate_discount == 0.99
+    assert rl.eval.visits == rl.selfplay.visits
+    # Warm-starting from the GPU SL checkpoint requires matching shapes.
+    assert rl.model.embedding == 32 and rl.model.value_channels == 32
 
 
 def test_local_state_store_and_manifest_cas(tmp_path) -> None:

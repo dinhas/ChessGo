@@ -411,3 +411,60 @@ def test_play_uci_command_builder() -> None:
     cmd = mod.build_uci_command("/bin/chessgo-uci", host="127.0.0.1", port=5555, batch_size=8)
     assert cmd[:6] == ["/bin/chessgo-uci", "--evaluator", "neural", "--host", "127.0.0.1", "--port"]
     assert "5555" in cmd and "8" in cmd
+    assert "--mate-discount" in cmd and "0.99" in cmd
+
+
+def test_train_sl_init_checkpoint_weights_only(tmp_path: Path) -> None:
+    """train.init_checkpoint warm-starts SL weights with a fresh optimizer/step.
+
+    Covers the Stockfish-SL -> human-game fine-tune path: a 1-epoch run seeded
+    from a previous checkpoint must restart global_step at 0, record init
+    provenance in the new checkpoint's extra, and reject nothing else.
+    """
+    data_dir = tmp_path / "sl_data"
+    _make_onehot_shard(data_dir / "train" / "sl_train_000000.cgr", 64, seed=11)
+    _make_onehot_shard(data_dir / "val" / "sl_val_000000.cgr", 16, seed=21)
+    (data_dir / "dataset_manifest.json").write_text(
+        json.dumps({"format": "chessgo-sl-dataset-v1", "source": "synthetic_test", "license": "CC0"}),
+        encoding="utf-8",
+    )
+    tiny_overrides = [
+        "--set", "model.channels=16",
+        "--set", "model.blocks=1",
+        "--set", "model.embedding=4",
+        "--set", "model.value_channels=4",
+        "--set", "model.value_hidden=16",
+        "--set", "model.groups=4",
+        "--set", "train.warmup_steps=1",
+        "--set", "train.lr_max=0.01",
+    ]
+    base_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "python" / "scripts" / "train_sl.py"),
+        "--config", str(REPO_ROOT / "configs" / "sl_mini_cpu.yaml"),
+        "--data-dir", str(data_dir),
+        "--epochs", "1",
+        "--batch-size", "16",
+        "--threads", "2",
+        "--memory-format", "channels_last",
+        *tiny_overrides,
+    ]
+    seed_work = tmp_path / "seed_run"
+    res = subprocess.run([*base_cmd, "--work-dir", str(seed_work)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr + "\n" + res.stdout
+    seed_best = seed_work / "best.pt"
+    assert seed_best.is_file()
+    assert json.loads((seed_work / "sl_report.json").read_text())["globalStep"] == 4
+
+    ft_work = tmp_path / "finetune_run"
+    res_ft = subprocess.run(
+        [*base_cmd, "--work-dir", str(ft_work), "--set", f"train.init_checkpoint={seed_best}"],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_ft.returncode == 0, res_ft.stderr + "\n" + res_ft.stdout
+    # Fresh step counter: 1 epoch x (64/16) steps, not 4 + 4.
+    assert json.loads((ft_work / "sl_report.json").read_text())["globalStep"] == 4
+    meta = read_checkpoint_metadata(ft_work / "best.pt")
+    assert meta["global_step"] == 4
+    assert meta["extra"]["init_source_global_step"] == 4
+    assert meta["extra"]["init_checkpoint"] == str(seed_best)

@@ -56,9 +56,11 @@ def build_uci_command(
     c_puct: float = 1.5,
     fpu_reduction: float = 0.15,
     fpu_value: float = 0.0,
+    mate_discount: float = 0.99,
     timeout_ms: int = 30000,
+    featureset: int | str | None = None,
 ) -> list[str]:
-    return [
+    command = [
         binary,
         "--evaluator",
         "neural",
@@ -78,7 +80,14 @@ def build_uci_command(
         str(float(fpu_reduction)),
         "--fpu-value",
         str(float(fpu_value)),
+        "--mate-discount",
+        str(float(mate_discount)),
     ]
+    if featureset is not None:
+        from chessgo.constants import featureset_for_planes, planes_for_featureset
+
+        command.extend(["--featureset", featureset_for_planes(planes_for_featureset(featureset))])
+    return command
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,7 +95,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint", type=Path, required=True, help="path to trained .pt checkpoint")
     parser.add_argument("--uci-bin", default=None, help="path to chessgo-uci binary")
     parser.add_argument("--device", default="cpu", help="inference device (default cpu)")
-    parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=False)
+    # AMP only takes effect on CUDA (the server gates it on device type), so
+    # defaulting it on is a free GPU speedup and a no-op on CPU.
+    parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--mate-discount", type=float, default=0.99)
     parser.add_argument("--max-forward-batch", type=int, default=64)
     parser.add_argument("--coalesce-ms", type=float, default=0.5)
     parser.add_argument("--batch", type=int, default=4, help="MCTS batch size per neural RPC")
@@ -124,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
         coalesce_seconds=args.coalesce_ms / 1000.0,
     )
     server.register_checkpoint(0, str(args.checkpoint))
+    # The checkpoint's stem width decides the encoding the C++ process must
+    # use (20-plane current vs 56-plane legacy) — never guess it.
+    featureset = server.model_input_planes(0)
     server.start()
     cmd = build_uci_command(
         binary,
@@ -134,7 +149,9 @@ def main(argv: list[str] | None = None) -> int:
         c_puct=args.c_puct,
         fpu_reduction=args.fpu_reduction,
         fpu_value=args.fpu_value,
+        mate_discount=args.mate_discount,
         timeout_ms=args.timeout_ms,
+        featureset=featureset,
     )
     LOGGER.info("starting neural UCI server on 127.0.0.1:%d, cmd=%s", server.port, cmd)
 

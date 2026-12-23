@@ -371,8 +371,11 @@ def main(argv: list[str] | None = None) -> int:
         best_val_loss = float("inf")
         val_history: list[dict[str, Any]] = []
         epoch_history: list[dict[str, Any]] = []
+        init_info: dict[str, Any] | None = None
 
         if args.resume is not None:
+            if str(train_cfg.init_checkpoint or "").strip():
+                LOGGER.warning("both --resume and train.init_checkpoint set; ignoring init_checkpoint")
             loaded = trainer.load_checkpoint(
                 args.resume, load_optimizer=True, restore_rng=True, strict_config=True
             )
@@ -391,6 +394,17 @@ def main(argv: list[str] | None = None) -> int:
                 start_cursor,
                 trainer.global_step,
                 best_val_loss,
+            )
+        elif str(train_cfg.init_checkpoint or "").strip():
+            # Weights-only warm start (e.g. Stockfish SL -> human-game fine-tune):
+            # fresh optimizer/LR/step, exact model weights, shape-strict.
+            init_info = trainer.load_weights_only(
+                train_cfg.init_checkpoint, strict_model_config=True
+            )
+            LOGGER.info(
+                "warm-started SL weights from %s (source_step=%d, optimizer/LR/step reset to 0)",
+                train_cfg.init_checkpoint,
+                int(init_info["source_global_step"]),
             )
 
         if bool(cfg.get("compile", False)) and hasattr(torch, "compile"):
@@ -446,6 +460,10 @@ def main(argv: list[str] | None = None) -> int:
                 "source": (dataset_manifest or {}).get("source"),
                 "license": (dataset_manifest or {}).get("license"),
             }
+            if init_info is not None:
+                sl_extra["init_checkpoint"] = str(train_cfg.init_checkpoint)
+                sl_extra["init_source_global_step"] = int(init_info["source_global_step"])
+                sl_extra["init_source_generation"] = int(init_info["source_generation"])
             trainer.save_checkpoint(last_ckpt, generation=epoch_idx, extra=sl_extra)
             if is_best:
                 trainer.save_checkpoint(best_ckpt, generation=epoch_idx, extra={**sl_extra, "best": True})

@@ -15,6 +15,7 @@
 #include "../src/neural_client.cpp"
 #include "../src/match.cpp"
 #include "../src/uci_engine.cpp"
+#include "../src/simulator.cpp"
 
 #include "test_framework.hpp"
 #include "test_game.cpp"
@@ -29,6 +30,7 @@
 #include "test_selfplay.cpp"
 #include "test_match.cpp"
 #include "test_uci.cpp"
+#include "test_simulator.cpp"
 
 int main(int argc, char** argv) {
     return chessgo::test::runAll(argc, argv);

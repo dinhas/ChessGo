@@ -147,6 +147,48 @@ TEST(mcts_mate_in_one_found_by_uniform_search) {
     CHECK_EQ(mcts.rootVisits(), mateVisits);
 }
 
+TEST(mcts_mate_discount_scales_terminal_value) {
+    // Mate-in-one position from mcts_mate_in_one_found_by_uniform_search.
+    // With mateDiscount=0.5 the mating child's backed-up Q (root perspective)
+    // must be ~0.5 (terminal -1 at depth 1, discounted once), not 1.0. The
+    // first visit to the child expands it with the uniform evaluator's 0
+    // value, so Q lands just below the pure 0.5.
+    UniformEvaluator evaluator;
+    const std::string fen = "6k1/5ppp/8/8/8/8/8/R6K w - - 0 1";
+    {
+        MctsConfig config;
+        config.mateDiscount = 0.5f;
+        MCTS mcts(evaluator, config);
+        mcts.seed(1234);
+        mcts.reset(fen);
+        const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
+        REQUIRE(mate != Move(Move::NO_MOVE));
+        mcts.search(300);
+        CHECK(mcts.bestMove() == mate);
+        const auto stats = mcts.rootStats();
+        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
+        REQUIRE(mateStat != nullptr);
+        CHECK_NEAR(mateStat->q, 0.5, 0.02);
+    }
+    // Invalid discounts (>1, non-finite handled by the same guard) disable
+    // shaping and restore the plain +-1 terminal value.
+    {
+        MctsConfig config;
+        config.mateDiscount = 2.0f;
+        MCTS mcts(evaluator, config);
+        mcts.seed(1234);
+        mcts.reset(fen);
+        const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
+        REQUIRE(mate != Move(Move::NO_MOVE));
+        mcts.search(300);
+        CHECK(mcts.bestMove() == mate);
+        const auto stats = mcts.rootStats();
+        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
+        REQUIRE(mateStat != nullptr);
+        CHECK(mateStat->q > 0.9);
+    }
+}
+
 TEST(mcts_terminal_roots_are_noops) {
     UniformEvaluator evaluator;
     MCTS mcts(evaluator);

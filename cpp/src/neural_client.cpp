@@ -248,8 +248,8 @@ void NeuralClient::recvAll(std::uint8_t* data, std::size_t size) {
     }
 }
 
-std::vector<NeuralClient::Response> NeuralClient::evaluateOnce(
-    const std::vector<EncodedPosition>& positions,
+std::vector<NeuralClient::Response> NeuralClient::evaluateOncePacked(
+    const std::vector<std::vector<std::uint8_t>>& positions,
     const std::vector<std::vector<std::uint16_t>>& legalIndices) {
     if (positions.empty()) {
         return {};
@@ -260,14 +260,22 @@ std::vector<NeuralClient::Response> NeuralClient::evaluateOnce(
     if (positions.size() > static_cast<std::size_t>(kMaxNeuralBatch)) {
         throw std::invalid_argument("neural batch exceeds kMaxNeuralBatch");
     }
+    const std::size_t encodedBytes = static_cast<std::size_t>(featureSetEncodedBytes(config_.featureSet));
+    for (const auto& position : positions) {
+        if (position.size() != encodedBytes) {
+            throw std::invalid_argument("position size " + std::to_string(position.size()) +
+                                        " does not match featureset " + featureSetName(config_.featureSet) +
+                                        " (" + std::to_string(encodedBytes) + " bytes); pass the matching --featureset");
+        }
+    }
 
     // Encode the complete request into one buffer so one sendAll() call covers it.
-    std::size_t requestSize = 16;
+    std::size_t requestSize = 24;
     for (const auto& indices : legalIndices) {
         if (indices.size() > static_cast<std::size_t>(kMaxNeuralLegalMoves)) {
             throw std::invalid_argument("legal move list exceeds kMaxNeuralLegalMoves");
         }
-        requestSize += kEncodedBytes + 2 + indices.size() * 2;
+        requestSize += encodedBytes + 2 + indices.size() * 2;
     }
     std::vector<std::uint8_t> request;
     request.reserve(requestSize);
@@ -275,9 +283,10 @@ std::vector<NeuralClient::Response> NeuralClient::evaluateOnce(
     writeU32(request, kNeuralVersion);
     writeU32(request, static_cast<std::uint32_t>(positions.size()));
     writeU32(request, static_cast<std::uint32_t>(config_.modelId));
+    writeU32(request, static_cast<std::uint32_t>(featureSetPlanes(config_.featureSet)));
+    writeU32(request, static_cast<std::uint32_t>(encodedBytes));
     for (std::size_t i = 0; i < positions.size(); ++i) {
-        const auto bytes = positions[i].bytes();
-        request.insert(request.end(), bytes.begin(), bytes.end());
+        request.insert(request.end(), positions[i].begin(), positions[i].end());
         writeU16(request, static_cast<std::uint16_t>(legalIndices[i].size()));
         for (const std::uint16_t index : legalIndices[i]) {
             writeU16(request, index);
@@ -290,7 +299,7 @@ std::vector<NeuralClient::Response> NeuralClient::evaluateOnce(
     const std::uint32_t magic = readU32(header.data());
     const std::uint32_t version = readU32(header.data() + 4);
     const std::uint32_t batch = readU32(header.data() + 8);
-    if (magic != kNeuralMagic || version != kNeuralVersion) {
+    if (magic != kNeuralMagic || (version != kNeuralVersion && version != kNeuralVersionLegacy)) {
         throw std::runtime_error("bad neural response header");
     }
     if (batch != positions.size()) {
@@ -321,8 +330,20 @@ std::vector<NeuralClient::Response> NeuralClient::evaluateOnce(
     return responses;
 }
 
-std::vector<NeuralClient::Response> NeuralClient::evaluate(
+std::vector<NeuralClient::Response> NeuralClient::evaluateOnce(
     const std::vector<EncodedPosition>& positions,
+    const std::vector<std::vector<std::uint16_t>>& legalIndices) {
+    std::vector<std::vector<std::uint8_t>> packed;
+    packed.reserve(positions.size());
+    for (const EncodedPosition& position : positions) {
+        const auto bytes = position.bytes();
+        packed.emplace_back(bytes.begin(), bytes.end());
+    }
+    return evaluateOncePacked(packed, legalIndices);
+}
+
+std::vector<NeuralClient::Response> NeuralClient::evaluatePacked(
+    const std::vector<std::vector<std::uint8_t>>& positions,
     const std::vector<std::vector<std::uint16_t>>& legalIndices) {
     if (positions.empty()) {
         return {};
@@ -330,7 +351,7 @@ std::vector<NeuralClient::Response> NeuralClient::evaluate(
     for (int attempt = 0; attempt < 2; ++attempt) {
         try {
             ensureConnected();
-            return evaluateOnce(positions, legalIndices);
+            return evaluateOncePacked(positions, legalIndices);
         } catch (const TransportError&) {
             close();
             if (attempt == 1) {
@@ -341,19 +362,43 @@ std::vector<NeuralClient::Response> NeuralClient::evaluate(
     return {};
 }
 
+std::vector<NeuralClient::Response> NeuralClient::evaluate(
+    const std::vector<EncodedPosition>& positions,
+    const std::vector<std::vector<std::uint16_t>>& legalIndices) {
+    std::vector<std::vector<std::uint8_t>> packed;
+    packed.reserve(positions.size());
+    for (const EncodedPosition& position : positions) {
+        const auto bytes = position.bytes();
+        packed.emplace_back(bytes.begin(), bytes.end());
+    }
+    return evaluatePacked(packed, legalIndices);
+}
+
 std::vector<Evaluation> NeuralEvaluator::evaluateBatch(const std::vector<EvaluationRequest>& requests) const {
-    std::vector<EncodedPosition> positions;
     std::vector<std::vector<std::uint16_t>> legalIndices;
-    positions.reserve(requests.size());
     legalIndices.reserve(requests.size());
 
     static const std::vector<Move> kEmptyLegal;
+    static const PositionHistory kEmptyHistory;
+    // Encode in this client's featureset: legacy checkpoints get the
+    // 56-plane history encoding (request history, or current board only),
+    // current checkpoints get the 20-plane no-history encoding.
+    const bool legacy = client_.featureSet() == FeatureSet::History56;
+    std::vector<std::vector<std::uint8_t>> packedPositions;
+    packedPositions.reserve(requests.size());
     for (const EvaluationRequest& request : requests) {
         if (request.board == nullptr) {
             throw std::invalid_argument("EvaluationRequest has no board");
         }
         const Board& board = *request.board;
-        positions.push_back(encodePosition(board));
+        if (legacy) {
+            const PositionHistory& history = request.history != nullptr ? *request.history : kEmptyHistory;
+            const auto bytes = encodePositionLegacy(board, history).bytes();
+            packedPositions.emplace_back(bytes.begin(), bytes.end());
+        } else {
+            const auto bytes = encodePosition(board).bytes();
+            packedPositions.emplace_back(bytes.begin(), bytes.end());
+        }
         const std::vector<Move>& legal = request.legal != nullptr ? *request.legal : kEmptyLegal;
         std::vector<std::uint16_t> indices;
         indices.reserve(legal.size());
@@ -363,7 +408,7 @@ std::vector<Evaluation> NeuralEvaluator::evaluateBatch(const std::vector<Evaluat
         legalIndices.push_back(std::move(indices));
     }
 
-    const std::vector<NeuralClient::Response> responses = client_.evaluate(positions, legalIndices);
+    const std::vector<NeuralClient::Response> responses = client_.evaluatePacked(packedPositions, legalIndices);
     if (responses.size() != requests.size()) {
         throw std::runtime_error("neural evaluator returned the wrong number of responses");
     }

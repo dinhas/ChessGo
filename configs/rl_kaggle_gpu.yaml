@@ -1,0 +1,128 @@
+# Kaggle GPU reinforcement-learning campaign (free tier, 2xT4 layout).
+# Real-campaign twin of configs/kaggle_smoke.yaml (which stays a 2-generation
+# smoke test with the Mini net). See docs/rl-gpu-plan.md for the full plan.
+#
+# Layout: GPU 0 = trainer, GPU 1 = self-play/eval inference (the session loop
+# is sequential per generation, so a single GPU also works — override with
+#   --set inference_device=cuda:0
+# at some throughput cost during generations).
+# Model MUST match the SL checkpoint you warm-start from
+# (configs/sl_kaggle_gpu.yaml: 96ch x 8 blocks, emb32, val32x128) or the
+# weights-only load hard-fails by design.
+#
+# Warm start (required for a real campaign):
+#   python python/scripts/run_session.py --config configs/rl_kaggle_gpu.yaml \
+#       --set train.init_checkpoint=/path/to/sl_best.pt
+# Also set state.hf_repo (or --hf-repo) to YOUR private dataset repo first;
+# the HF/local manifest is the single commit point for session state.
+#
+# Reward: self-play games are decisive only by checkmate (no resignation).
+# MCTS terminal mate values are discounted by mate_discount**plies_from_root
+# (0.99): faster mates score higher, losses are delayed. Eval matches at the
+# self-play visit budget use the same discount.
+name: rl_kaggle_gpu
+seed: 20261219
+max_generations: 1000
+max_minutes: 660.0
+finalize_reserve_seconds: 300.0
+publish_every_generations: 2
+publish_every_minutes: 15.0
+publish_only_at_end: false
+trainer_device: cuda:0
+inference_device: cuda:1
+inference_amp: true
+max_forward_batch: 1024
+coalesce_ms: 1.0
+
+state:
+  backend: hf
+  local_dir: /kaggle/working/chessgo_state_gpu
+  hf_repo: ""            # e.g. yourname/chessgo-state (private dataset repo)
+  hf_repo_type: dataset
+  max_replay_positions: 4000000
+  verify_restore: true
+
+model:
+  channels: 96
+  blocks: 8
+  embedding: 32
+  value_channels: 32
+  value_hidden: 128
+  groups: 8
+  use_se: false
+
+train:
+  optimizer: adamw
+  batch_size: 512
+  lr_max: 0.0003
+  lr_min: 0.00003
+  warmup_steps: 200
+  # Long-horizon cosine for a multi-session campaign; on resume the schedule
+  # continues from the checkpoint's global_step (strict config match).
+  decay_steps: 60000
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.0001
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  gradient_accumulation_steps: 1
+  value_weight: 1.0
+  policy_weight: 1.0
+  grad_clip: 1.0
+  amp: true
+  # Dynamic steps: replay_ratio * new_positions / batch_size (~2-4
+  # presentations per new position), recent/older replay mixed.
+  replay_ratio: 3.0
+  min_train_steps_per_generation: 1
+  recent_fraction: 0.6
+  recent_generations: 4
+  # Games stopped by the max_plies cap carry a draw value target; weight 0
+  # means their value head learns nothing from them (policy visits still
+  # train). Decisive (checkmate) games always carry full weight.
+  adjudicated_value_weight: 0.0
+  init_checkpoint: ""    # set via --set train.init_checkpoint=...
+
+selfplay:
+  workers: 4
+  games_per_worker: 16
+  # Leaf batches merge across concurrent games/workers in the inference
+  # server; keep per-game batch low (virtual-loss correlation at high
+  # intra-game parallelism is worth ~200 Elo at low visits) and fill the
+  # GPU with concurrency instead.
+  concurrent_games: 8
+  visits: 256
+  batch_size: 4
+  temperature_plies: 20
+  temperature: 1.0
+  c_puct: 1.5
+  dirichlet_alpha: 0.3
+  dirichlet_epsilon: 0.25
+  fpu_reduction: 0.15
+  fpu_value: 0.0
+  mate_discount: 0.99
+  max_plies: 512
+  timeout_seconds: 3600.0
+
+eval:
+  enabled: true
+  every_generations: 5
+  # Promotion matches run at the self-play visit budget (256).
+  visits: 256
+  screening_visits: 64
+  batch_size: 4
+  c_puct: 1.5
+  fpu_reduction: 0.15
+  fpu_value: 0.0
+  mate_discount: 0.99
+  max_plies: 256
+  opening_plies: 4
+  seed: 9001
+  games_vs_random: 20
+  games_vs_champion: 200
+  promote_method: sprt
+  promote_score: 0.55
+  promote_min_games: 100
+  promote_alpha: 0.05
+  promote_beta: 0.05
+  timeout_seconds: 1800.0

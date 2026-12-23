@@ -64,6 +64,14 @@ from the 56-plane format are incompatible and must be regenerated/retrained.
 All metadata comes from the current `board`, whose own move history drives
 the repetition checks.
 
+Legacy inference featureset (`history56`): for matching an old checkpoint
+against a new one, the C++ encoder also produces the pre-ADR-011 layout
+(`encodePositionLegacy`, 56 planes / 448 bytes: 4 history plies in planes
+`0..47`, then the same castling/ep/clock/repetition metadata at planes
+`48..55`, with plane 55 identical to plane 19 here). It is used **only** for
+inference against legacy checkpoints selected with `--featureset history56`;
+training and replay stay on the 20-plane layout above.
+
 ## 4. Canonical policy index
 
 A move is encoded as a 16-bit integer, using oriented squares:

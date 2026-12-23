@@ -23,6 +23,7 @@ from chessgo.encoding import (
     pack_planes,
     unpack_planes,
     unpack_planes_batch,
+    unpack_planes_batch_float32,
 )
 from chessgo.replay import (
     ReplayBuffer,
@@ -61,6 +62,8 @@ def test_pack_unpack_roundtrip_and_bit_order() -> None:
     )
     unpacked_batch = unpack_planes_batch(batch_bytes)
     np.testing.assert_array_equal(unpacked_batch, batch)
+    # The inference server's LUT float32 unpack must be bit-identical.
+    np.testing.assert_array_equal(unpack_planes_batch_float32(batch_bytes), batch.astype(np.float32))
     with pytest.raises(ValueError):
         unpack_planes(b"short")
     with pytest.raises(ValueError):

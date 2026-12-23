@@ -53,6 +53,12 @@ lichess/lichess-bot/
 lichess/*.pgn
 game_records/
 
+# Local logs and scratch output (regenerable, never commit)
+*.log
+lichess_bot_auto_logs/
+/.freebuff/
+outputs/
+
 # Local compiled artifacts / caches
 *.o
 *.obj

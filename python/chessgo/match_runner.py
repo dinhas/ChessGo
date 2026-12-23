@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .constants import featureset_for_planes, planes_for_featureset
+
 VALID_KINDS = ("random", "uniform", "material", "neural")
 
 
@@ -25,10 +27,18 @@ class MatchSide:
     port: int = 0
     model_id: int = 0
     timeout_ms: int = 30000
+    # Input featureset of this side's model: 20 (nohistory20, current) or
+    # 56 (history56, legacy). Neural sides must set it so chessgo-match
+    # encodes positions in the format this side's weights expect — the two
+    # sides of an old-vs-new match legitimately differ here. ``None`` sends
+    # no flag and the C++ side defaults to nohistory20.
+    featureset: int | str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_KINDS:
             raise ValueError(f"invalid match opponent kind {self.kind!r}; expected one of {VALID_KINDS}")
+        if self.featureset is not None:
+            self.featureset = planes_for_featureset(self.featureset)
 
 
 @dataclass
@@ -39,6 +49,7 @@ class MatchSettings:
     c_puct: float = 1.5
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
+    mate_discount: float = 0.99
     max_plies: int = 512
     opening_plies: int = 4
     seed: int = 1
@@ -64,6 +75,8 @@ def build_match_command(
         repr(float(settings.fpu_reduction)),
         "--fpu-value",
         repr(float(settings.fpu_value)),
+        "--mate-discount",
+        repr(float(settings.mate_discount)),
         "--max-plies",
         str(int(settings.max_plies)),
         "--opening-plies",
@@ -93,6 +106,8 @@ def build_match_command(
                     str(int(side.timeout_ms)),
                 ]
             )
+            if side.featureset is not None:
+                command.extend([f"--{prefix}-featureset", featureset_for_planes(int(side.featureset))])
     if settings.details_out is not None:
         settings.details_out.parent.mkdir(parents=True, exist_ok=True)
         command.extend(["--details-out", str(settings.details_out)])
@@ -326,8 +341,18 @@ def run_match(
     summary["score"] = float(summary.get("score", 0.0))
     summary.update(score_interval(int(summary["wins"]), int(summary["losses"]), int(summary["draws"])))
     summary["details"] = details
-    summary["candidate"] = {"kind": candidate.kind, "modelId": candidate.model_id, "visits": candidate.visits}
-    summary["opponent"] = {"kind": opponent.kind, "modelId": opponent.model_id, "visits": opponent.visits}
+    summary["candidate"] = {
+        "kind": candidate.kind,
+        "modelId": candidate.model_id,
+        "visits": candidate.visits,
+        "featureset": featureset_for_planes(int(candidate.featureset)) if candidate.featureset is not None else None,
+    }
+    summary["opponent"] = {
+        "kind": opponent.kind,
+        "modelId": opponent.model_id,
+        "visits": opponent.visits,
+        "featureset": featureset_for_planes(int(opponent.featureset)) if opponent.featureset is not None else None,
+    }
     summary["seed"] = int(settings.seed)
     summary["gamesPerSecond"] = (
         float(summary["games"]) * 1000.0 / float(summary["elapsedMs"])

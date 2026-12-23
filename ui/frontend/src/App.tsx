@@ -167,7 +167,9 @@ export default function App() {
   const [game, setGame] = useState<GameState | null>(null);
   const [engineFound, setEngineFound] = useState<boolean | null>(null);
   const [matchBinaryFound, setMatchBinaryFound] = useState(false);
-  const [checkpoints, setCheckpoints] = useState<{ path: string; label: string }[]>([]);
+  const [checkpoints, setCheckpoints] = useState<
+    { path: string; label: string; input_planes?: number | null; featureset?: string | null }[]
+  >([]);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<'play' | 'bots' | 'match'>('play');
   const [settings, setSettings] = useState<Settings>(loadSettings);
@@ -477,6 +479,11 @@ export default function App() {
         {checkpoints.map((c) => (
           <option key={c.path} value={c.path}>
             {c.label}
+            {c.input_planes === 20 || c.featureset === 'nohistory20'
+              ? ' · 20-plane (new)'
+              : c.input_planes === 56 || c.featureset === 'history56'
+                ? ' · 56-plane history (old)'
+                : ''}
           </option>
         ))}
       </select>
@@ -707,7 +714,7 @@ export default function App() {
               </button>
               {checkpoints.length === 0 && (
                 <p className="hint">
-                  No checkpoints found under <code>runs/</code>, <code>state/</code> or <code>checkpoints/</code> yet.
+                  No checkpoints found under <code>runs/</code>, <code>state/</code>, <code>checkpoints/</code>, <code>models/</code> or <code>outputs/</code> yet.
                   Train one (e.g. <code>train_sl.py</code>) or relaunch with <code>--model-a path/to/best.pt</code> —
                   until then the bot uses the weak material placeholder.
                 </p>

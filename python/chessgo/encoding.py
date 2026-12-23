@@ -10,34 +10,38 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .constants import ENCODED_BYTES, INPUT_PLANES, PLANE_BYTES, POLICY_BASE_LOGITS
+from .constants import ENCODED_BYTES, INPUT_PLANES, PLANE_BYTES, POLICY_BASE_LOGITS, encoded_bytes_for_planes
 
 
-def pack_planes(planes: np.ndarray) -> bytes:
-    """Pack a (20, 8, 8) 0/1 array (plane, rank, file) into 160 plane-major bytes.
+def pack_planes(planes: np.ndarray, input_planes: int = INPUT_PLANES) -> bytes:
+    """Pack a (input_planes, 8, 8) 0/1 array (plane, rank, file) plane-major.
 
     Bit order matches docs/encoding.md: square index = rank * 8 + file, plane 0
     starts at byte 0, and within each plane rank r occupies bytes r*8..r*8+7 with
-    LSB = file a.
+    LSB = file a. Defaults to the current 20-plane featureset; pass
+    ``input_planes=56`` for the legacy history featureset.
     """
     arr = np.asarray(planes)
-    if arr.shape != (INPUT_PLANES, 8, 8):
-        raise ValueError(f"expected planes shape {(INPUT_PLANES, 8, 8)}, got {arr.shape}")
+    if arr.shape != (input_planes, 8, 8):
+        raise ValueError(f"expected planes shape {(input_planes, 8, 8)}, got {arr.shape}")
     if arr.dtype != np.uint8:
         arr = (arr != 0).astype(np.uint8)
-    packed = np.packbits(arr, axis=2, bitorder="little")  # (20, 8, 1)
-    return packed.reshape(ENCODED_BYTES).tobytes()
+    packed = np.packbits(arr, axis=2, bitorder="little")  # (planes, 8, 1)
+    return packed.reshape(encoded_bytes_for_planes(input_planes)).tobytes()
 
 
-def unpack_planes(raw: bytes | bytearray | memoryview | np.ndarray) -> np.ndarray:
-    """Unpack 160 encoded bytes into a (20, 8, 8) uint8 array (1 = occupied/flag)."""
+def unpack_planes(
+    raw: bytes | bytearray | memoryview | np.ndarray, input_planes: int = INPUT_PLANES
+) -> np.ndarray:
+    """Unpack encoded bytes into a (input_planes, 8, 8) uint8 array (1 = occupied/flag)."""
+    expected = encoded_bytes_for_planes(input_planes)
     if isinstance(raw, np.ndarray):
-        buf = np.ascontiguousarray(raw, dtype=np.uint8).reshape(INPUT_PLANES, PLANE_BYTES)
+        buf = np.ascontiguousarray(raw, dtype=np.uint8).reshape(input_planes, PLANE_BYTES)
     else:
-        if len(raw) != ENCODED_BYTES:
-            raise ValueError(f"expected {ENCODED_BYTES} bytes, got {len(raw)}")
-        buf = np.frombuffer(raw, dtype=np.uint8).reshape(INPUT_PLANES, PLANE_BYTES)
-    return np.unpackbits(buf, axis=1, bitorder="little").reshape(INPUT_PLANES, 8, 8)
+        if len(raw) != expected:
+            raise ValueError(f"expected {expected} bytes, got {len(raw)}")
+        buf = np.frombuffer(raw, dtype=np.uint8).reshape(input_planes, PLANE_BYTES)
+    return np.unpackbits(buf, axis=1, bitorder="little").reshape(input_planes, 8, 8)
 
 
 _UNPACK_LUT_F32 = np.unpackbits(
@@ -45,24 +49,26 @@ _UNPACK_LUT_F32 = np.unpackbits(
 ).astype(np.float32)
 
 
-def unpack_planes_batch(raw: np.ndarray) -> np.ndarray:
-    """Unpack (B, 160) uint8 bytes into (B, 20, 8, 8) uint8 planes."""
+def unpack_planes_batch(raw: np.ndarray, input_planes: int = INPUT_PLANES) -> np.ndarray:
+    """Unpack (B, planes*8) uint8 bytes into (B, planes, 8, 8) uint8 planes."""
     arr = np.asarray(raw, dtype=np.uint8)
-    if arr.ndim != 2 or arr.shape[1] != ENCODED_BYTES:
-        raise ValueError(f"expected shape (B, {ENCODED_BYTES}), got {arr.shape}")
+    expected = encoded_bytes_for_planes(input_planes)
+    if arr.ndim != 2 or arr.shape[1] != expected:
+        raise ValueError(f"expected shape (B, {expected}), got {arr.shape}")
     b = arr.shape[0]
-    return np.unpackbits(arr.reshape(b, INPUT_PLANES, PLANE_BYTES), axis=2, bitorder="little").reshape(
-        b, INPUT_PLANES, 8, 8
+    return np.unpackbits(arr.reshape(b, input_planes, PLANE_BYTES), axis=2, bitorder="little").reshape(
+        b, input_planes, 8, 8
     )
 
 
-def unpack_planes_batch_float32(raw: np.ndarray) -> np.ndarray:
-    """Fast LUT unpack of (B, 160) uint8 bytes directly into (B, 20, 8, 8) float32."""
+def unpack_planes_batch_float32(raw: np.ndarray, input_planes: int = INPUT_PLANES) -> np.ndarray:
+    """Fast LUT unpack of (B, planes*8) uint8 bytes directly into (B, planes, 8, 8) float32."""
     arr = np.asarray(raw, dtype=np.uint8)
-    if arr.ndim != 2 or arr.shape[1] != ENCODED_BYTES:
-        raise ValueError(f"expected shape (B, {ENCODED_BYTES}), got {arr.shape}")
+    expected = encoded_bytes_for_planes(input_planes)
+    if arr.ndim != 2 or arr.shape[1] != expected:
+        raise ValueError(f"expected shape (B, {expected}), got {arr.shape}")
     b = arr.shape[0]
-    return _UNPACK_LUT_F32[arr].reshape(b, INPUT_PLANES, 8, 8)
+    return _UNPACK_LUT_F32[arr].reshape(b, input_planes, 8, 8)
 
 
 @dataclass(frozen=True)

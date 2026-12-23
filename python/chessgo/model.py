@@ -2,7 +2,10 @@
 
 Matches PLAN.md sections 5.3-5.4 and docs/encoding.md:
 
-* Input: (B, 20, 8, 8) bit planes from the C++ encoder (no history — ADR-011).
+* Input: (B, input_planes, 8, 8) bit planes from the C++ encoder. The current
+  featureset is no-history 20-plane (ADR-011); ``input_planes=56`` selects the
+  legacy 4-history-ply featureset so an old checkpoint can be loaded and
+  matched against a new one through one inference server.
 * Trunk: stem conv + ``blocks`` pre-activation residual blocks with GroupNorm
   and ReLU (GroupNorm behaves identically in train/eval and with batch size 1).
 * Policy head: per-square from/to embeddings whose inner product yields 4096
@@ -36,6 +39,10 @@ from .constants import INPUT_PLANES, MAX_POLICY_INDEX, POLICY_BASE_LOGITS, POLIC
 
 @dataclass(frozen=True)
 class ModelConfig:
+    # Input featureset width. 20 = current no-history (ADR-011); 56 = legacy
+    # history featureset. Checkpoints saved before this field existed are
+    # inferred from their stem weight shape by the loader (see trainer.py).
+    input_planes: int = INPUT_PLANES
     channels: int = 64
     blocks: int = 4
     embedding: int = 16
@@ -147,8 +154,11 @@ class ChessNet(nn.Module):
         cfg = self.config
         if cfg.channels <= 0 or cfg.blocks < 0 or cfg.embedding <= 0:
             raise ValueError(f"invalid model config: {cfg}")
+        if cfg.input_planes <= 0:
+            raise ValueError(f"invalid model config input_planes: {cfg.input_planes}")
+        self.input_planes = int(cfg.input_planes)
 
-        self.stem = nn.Conv2d(INPUT_PLANES, cfg.channels, kernel_size=3, padding=1, bias=False)
+        self.stem = nn.Conv2d(self.input_planes, cfg.channels, kernel_size=3, padding=1, bias=False)
         _kaiming(self.stem)
         self.blocks = nn.ModuleList(
             [ResidualBlock(cfg.channels, cfg.groups, use_se=cfg.use_se) for _ in range(cfg.blocks)]
@@ -180,8 +190,8 @@ class ChessNet(nn.Module):
         nn.init.zeros_(self.value_fc2.bias)
 
     def forward(self, x: torch.Tensor) -> ModelOutput:
-        if x.ndim != 4 or x.shape[1] != INPUT_PLANES or x.shape[2:] != (8, 8):
-            raise ValueError(f"expected input shape (B, {INPUT_PLANES}, 8, 8), got {tuple(x.shape)}")
+        if x.ndim != 4 or x.shape[1] != self.input_planes or x.shape[2:] != (8, 8):
+            raise ValueError(f"expected input shape (B, {self.input_planes}, 8, 8), got {tuple(x.shape)}")
         if not x.is_floating_point():
             x = x.float()
         h = self.stem(x)

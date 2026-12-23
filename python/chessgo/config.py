@@ -37,6 +37,9 @@ class SelfPlaySettings:
     # (0.0 preserves the historical neutral-Q behaviour).
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
+    # Terminal mate values backed up in MCTS are scaled by
+    # mate_discount**plies_from_root (1.0 = off; see MctsConfig).
+    mate_discount: float = 0.99
     max_plies: int = 512
     timeout_seconds: float = 900.0
 
@@ -65,6 +68,7 @@ class EvalSettings:
     promote_beta: float = 0.05
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
+    mate_discount: float = 0.99
     timeout_seconds: float = 900.0
 
 
@@ -249,6 +253,8 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("invalid selfplay Dirichlet settings")
     if not math.isfinite(sp.fpu_reduction) or sp.fpu_reduction < 0 or not math.isfinite(sp.fpu_value):
         raise ValueError("invalid selfplay FPU settings")
+    if not math.isfinite(sp.mate_discount) or not 0 < sp.mate_discount <= 1:
+        raise ValueError("selfplay.mate_discount must be in (0, 1]")
     if sp.timeout_seconds <= 0:
         raise ValueError("selfplay timeout_seconds must be > 0")
 
@@ -276,6 +282,8 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("eval.promote_alpha + eval.promote_beta must be < 1 for SPRT")
     if not math.isfinite(ev.fpu_reduction) or ev.fpu_reduction < 0 or not math.isfinite(ev.fpu_value):
         raise ValueError("invalid eval FPU settings")
+    if not math.isfinite(ev.mate_discount) or not 0 < ev.mate_discount <= 1:
+        raise ValueError("eval.mate_discount must be in (0, 1]")
     if ev.timeout_seconds <= 0:
         raise ValueError("eval.timeout_seconds must be > 0")
 

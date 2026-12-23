@@ -129,10 +129,10 @@ def test_protocol_pack_and_socket_roundtrip() -> None:
         legal_indices=[[0, 65, 19519], [4096]],
     )
     payload = pack_request(request)
-    header = struct.unpack_from("<IIII", payload, 0)
-    assert header == (NEURAL_MAGIC, NEURAL_VERSION, 2, 7)
-    # 16-byte header + 2 x (160 + 2) + 3*2 + 1*2 bytes
-    assert len(payload) == 16 + 2 * (ENCODED_BYTES + 2) + 8
+    header = struct.unpack_from("<IIIIII", payload, 0)
+    assert header == (NEURAL_MAGIC, NEURAL_VERSION, 2, 7, INPUT_PLANES, ENCODED_BYTES)
+    # 24-byte v2 header + 2 x (160 + 2) + 3*2 + 1*2 bytes
+    assert len(payload) == 24 + 2 * (ENCODED_BYTES + 2) + 8
 
     left, right = socket.socketpair()
     try:
@@ -149,6 +149,54 @@ def test_protocol_pack_and_socket_roundtrip() -> None:
         assert parsed_responses[0].policy == pytest.approx([0.2, 0.3, 0.5])
         assert parsed_responses[1].value == pytest.approx(-1.0)
         assert parsed_responses[1].policy == pytest.approx([1.0])
+    finally:
+        left.close()
+        right.close()
+
+
+def test_dual_featureset_checkpoints_and_v1_frames(tmp_path) -> None:
+    """Old (56-plane) and new (20-plane) checkpoints coexist on one server."""
+    from chessgo.constants import LEGACY_ENCODED_BYTES, LEGACY_INPUT_PLANES
+
+    tiny = dict(channels=16, blocks=1, embedding=4, value_channels=4, value_hidden=16, groups=4)
+    paths = {}
+    for planes, name in ((INPUT_PLANES, "new.pt"), (LEGACY_INPUT_PLANES, "old.pt")):
+        trainer = Trainer(ModelConfig(input_planes=planes, **tiny), TrainConfig(), device="cpu", seed=3)
+        path = tmp_path / name
+        trainer.save_checkpoint(path, generation=1)
+        paths[planes] = path
+        metadata = read_checkpoint_metadata(path)
+        assert metadata["input_planes"] == planes
+        assert metadata["featureset"] == ("nohistory20" if planes == 20 else "history56")
+        loaded = load_model_from_checkpoint(path)
+        assert loaded.input_planes == planes
+        out = loaded(torch.zeros(1, planes, 8, 8))
+        assert out.base_logits.shape == (1, 4096)
+
+    # A hand-built legacy v1 frame (16-byte header, 448-byte positions, as an
+    # already-built old C++ binary sends) parses via the resolver.
+    flat56 = bytes(LEGACY_ENCODED_BYTES)
+    left, right = socket.socketpair()
+    try:
+        frame = struct.pack("<IIII", NEURAL_MAGIC, 1, 1, 3) + flat56 + struct.pack("<H", 1) + struct.pack("<H", 65)
+        left.sendall(frame)
+        parsed = read_request(right, resolve_input_planes=lambda _mid: LEGACY_INPUT_PLANES)
+        assert parsed.input_planes == LEGACY_INPUT_PLANES
+        assert parsed.positions == [flat56]
+        assert parsed.legal_indices == [[65]]
+    finally:
+        left.close()
+        right.close()
+
+    # v2 packing of a 56-plane request round-trips and self-describes.
+    request = EvalRequest(model_id=3, positions=[flat56], legal_indices=[[65]])
+    assert request.input_planes == LEGACY_INPUT_PLANES
+    left, right = socket.socketpair()
+    try:
+        left.sendall(pack_request(request))
+        parsed = read_request(right)
+        assert parsed.input_planes == LEGACY_INPUT_PLANES
+        assert parsed.positions == [flat56]
     finally:
         left.close()
         right.close()
@@ -182,7 +230,7 @@ def test_protocol_rejects_malformed_frames() -> None:
 
     left, right = socket.socketpair()
     try:
-        left.sendall(struct.pack("<III", NEURAL_MAGIC, 2, 1))
+        left.sendall(struct.pack("<III", NEURAL_MAGIC, 99, 1))
         with pytest.raises(ProtocolError):
             read_response(right)
     finally:

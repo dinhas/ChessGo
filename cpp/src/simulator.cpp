@@ -190,7 +190,7 @@ struct TTEntry {
     std::int16_t depth = -1;  // -1 = empty
     TTFlag flag = TTFlag::Exact;
     Move best = Move(Move::NO_MOVE);
-    std::uint32_t stamp = 0;  // config stamp (quiescence cap); mismatches are ignored
+    std::uint32_t stamp = UINT32_MAX;  // config stamp (quiescence cap); empty entries never match
 };
 
 constexpr std::size_t kTTSize = std::size_t{1} << 20;
@@ -454,11 +454,14 @@ struct Searcher {
 
         TTEntry& entry = transpositionTable()[key & kTTMask];
         Move ttMove = Move(Move::NO_MOVE);
-        // TT values are conditioned on the generating config (stamp) and on
-        // the halfmove clock (fifty-move damping below hfm>=80 is not in the key).
+        // Ordering may always use the stored best move; VALUE reuse is gated
+        // on config stamp and halfmove clock (fifty-move damping for hfm>=80
+        // is not part of the Zobrist key).
+        if (entry.key == key && entry.depth >= 0) {
+            ttMove = entry.best;
+        }
         if (entry.key == key && entry.depth >= 0 && entry.stamp == configStamp &&
             board.halfMoveClock() < 80) {
-            ttMove = entry.best;
             if (entry.depth >= depth) {
                 const int ttScore = ttLoadScore(entry.score, ply);
                 if (entry.flag == TTFlag::Exact) {
@@ -622,8 +625,8 @@ int evaluateBoard(const Board& board) {
     std::array<PawnInfo, 8> blackPawns{};
     int whitePawnCount = 0;
     int blackPawnCount = 0;
-    std::array<int, 8> whiteRooks{};
-    std::array<int, 8> blackRooks{};
+    std::array<int, 10> whiteRooks{};
+    std::array<int, 10> blackRooks{};
     int whiteRookCount = 0;
     int blackRookCount = 0;
     int whitePieceCount = 0;
@@ -651,9 +654,6 @@ int evaluateBoard(const Board& board) {
         const int rank = square / 8;
         if (color == Color::WHITE) {
             ++whitePieceCount;
-            if (type != chess::PieceType::KING && type != chess::PieceType::PAWN) {
-                ++whiteDefenderCount;
-            }
             whiteScore += value;
             if (type == chess::PieceType::PAWN) {
                 whitePawnFiles[static_cast<std::size_t>(file)]++;
@@ -672,9 +672,6 @@ int evaluateBoard(const Board& board) {
             }
         } else {
             ++blackPieceCount;
-            if (type != chess::PieceType::KING && type != chess::PieceType::PAWN) {
-                ++blackDefenderCount;
-            }
             blackScore += value;
             if (type == chess::PieceType::PAWN) {
                 blackPawnFiles[static_cast<std::size_t>(file)]++;
@@ -754,7 +751,7 @@ int evaluateBoard(const Board& board) {
     whiteScore += pawnExtras(whitePawns, whitePawnCount, true, whitePawnFiles, blackPawnMask, blackKingSq);
     blackScore += pawnExtras(blackPawns, blackPawnCount, false, blackPawnFiles, whitePawnMask, whiteKingSq);
 
-    const auto rookExtras = [&](const std::array<int, 8>& rooks, int count,
+    const auto rookExtras = [&](const std::array<int, 10>& rooks, int count,
                                 const std::array<int, 8>& ownFiles, const std::array<int, 8>& enemyFiles) {
         int score = 0;
         for (int i = 0; i < count; ++i) {
@@ -1002,6 +999,30 @@ int evaluateBoard(const Board& board) {
         if (whitePieceCount == 1) {
             blackScore += stalemateCredit(whiteEscapes);
         }
+        // Capable defenders: defender pieces (pawns included) that attack the
+        // enemy king zone or sit on it — they can interpose/capture/block.
+        // Capable defenders: defender pieces (pawns included) whose pin-
+        // filtered attacks touch the king zone — they can interpose, capture
+        // a pressurer, or block an escape. Counted per piece via stored attacks.
+        const auto capableDefenders = [&](int kingSq, bool defenderIsWhite) {
+            if (kingSq < 0) {
+                return 0;
+            }
+            const std::uint64_t zone = kingZoneMask(kingSq);
+            int pieces = 0;
+            for (int j = 0; j < allPieceCount; ++j) {
+                const PieceAttackInfo& ap = allPieces[static_cast<std::size_t>(j)];
+                if (ap.square == kingSq || ap.isWhite != defenderIsWhite) {
+                    continue;
+                }
+                if ((ap.attacks & zone) != 0) {
+                    ++pieces;
+                }
+            }
+            return pieces;
+        };
+        const int blackCapable = capableDefenders(blackKingSq, false);
+        const int whiteCapable = capableDefenders(whiteKingSq, true);
         // Mate-threat proximity: enemy king with zero/one escape squares under
         // heavy zone pressure is typically mated within a move or two even
         // when the mating move itself is quiet (non-checking primer beyond
@@ -1011,10 +1032,11 @@ int evaluateBoard(const Board& board) {
         // 500cp term), scales down with capable defenders (a defender who
         // can interpose/capture the pressurer sustains the defense), and is
         // excluded vs a bare king (stalemate term above owns that case).
+        // Scaling is computed in permille to stay monotonic at boundaries.
         // Terminal stalemate/mate positions never reach eval — search scores
         // them before this.
         const auto mateThreatCredit = [&](int escapes, int weighted, int enemyPieceCount,
-                                          bool attackerHasQueen, int capableDefenders) {
+                                          bool attackerHasQueen, int capableDefendersCount) {
             if (enemyPieceCount == 1) {
                 return 0;
             }
@@ -1027,20 +1049,21 @@ int evaluateBoard(const Board& board) {
             if (base == 0) {
                 return 0;
             }
+            int permille = 1000;
             if (!attackerHasQueen) {
-                base /= 2;
+                permille /= 2;
             }
-            if (capableDefenders >= 4) {
-                base /= 2;
-            } else if (capableDefenders >= 2) {
-                base = base * 3 / 4;
+            if (capableDefendersCount >= 4) {
+                permille /= 2;
+            } else if (capableDefendersCount >= 2) {
+                permille = permille * 3 / 4;
             }
-            return base;
+            return base * permille / 1000;
         };
         whiteScore += mateThreatCredit(blackEscapes, whiteZoneWeighted, blackPieceCount, whiteHasQueen,
-                                       blackDefenderCount);
+                                       blackCapable);
         blackScore += mateThreatCredit(whiteEscapes, blackZoneWeighted, whitePieceCount, blackHasQueen,
-                                       whiteDefenderCount);
+                                       whiteCapable);
         for (int i = 0; i < hangingCount; ++i) {
             const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
             const std::uint64_t enemyMask = info.isWhite ? blackAttackMask : whiteAttackMask;
@@ -1089,6 +1112,18 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
     SimulationResult result;
     Board board = rootBoard;
     Searcher searcher(config);
+    // Age the persistent history once per position so stale entries from old
+    // positions cannot dominate ordering forever (halving keeps recent signal).
+    {
+        HistoryTable& hist = threadHistory();
+        for (auto& byColor : hist) {
+            for (auto& row : byColor) {
+                for (int& value : row) {
+                    value /= 2;
+                }
+            }
+        }
+    }
 
     chess::Movelist rootMoves;
     Searcher::genMoves(board, rootMoves);
@@ -1277,7 +1312,22 @@ SimulationResult simulatePosition(const Board& rootBoard, const SimulatorConfig&
         }
     }
 
-    std::sort(completed.begin(), completed.end(), byScoreDesc);
+    // Sort (score, exactFlag) pairs together so flags stay attached to moves.
+    {
+        std::vector<std::pair<RootMoveScore, char>> paired;
+        paired.reserve(completed.size());
+        for (std::size_t i = 0; i < completed.size(); ++i) {
+            paired.emplace_back(completed[i], i < exactFlags.size() ? exactFlags[i] : 0);
+        }
+        std::sort(paired.begin(), paired.end(),
+                  [&](const auto& a, const auto& b) { return byScoreDesc(a.first, b.first); });
+        completed.clear();
+        exactFlags.clear();
+        for (const auto& item : paired) {
+            completed.push_back(item.first);
+            exactFlags.push_back(item.second);
+        }
+    }
     result.rootScores = std::move(completed);
     result.scoreExact = std::move(exactFlags);
     result.exactComplete = exactComplete && achievedDepth > 0;

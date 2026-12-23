@@ -266,6 +266,92 @@ def test_registry_reads_featureset_from_checkpoint(tmp_path) -> None:
     assert registry.featureset_for_path(None) is None
 
 
+def test_registry_masks_unseen_planes_only_for_finalstockfish(tmp_path) -> None:
+    # finalstockfish.pt was trained with FEN counters "0 1" and no history, so
+    # planes 17-19 were always zero; the UI must mask them for that checkpoint
+    # only (other checkpoints in the same head-to-head match stay untouched).
+    class FakeModel:
+        def __init__(self, planes: int) -> None:
+            self.input_planes = planes
+
+    class FakeServer:
+        def __init__(self, planes: int = 20) -> None:
+            self.planes = planes
+            self.masks: dict[int, tuple[int, ...]] = {}
+
+        def register_checkpoint(self, model_id, path):
+            return FakeModel(self.planes)
+
+        def set_zero_planes(self, model_id, planes) -> None:
+            self.masks[int(model_id)] = tuple(planes)
+
+        def model_input_planes(self, model_id) -> int:
+            return self.planes
+
+    server = FakeServer()
+    registry = ModelRegistry(server)
+    ids = {}
+    for name in ("finalstockfish.pt", "other.pt"):
+        path = tmp_path / name
+        path.write_bytes(b"stub")
+        ids[name] = registry.register(str(path))
+    assert server.masks == {ids["finalstockfish.pt"]: (17, 18, 19)}
+    entries = {entry["label"]: entry for entry in registry.registered()}
+    assert entries["finalstockfish.pt"]["zero_planes"] == [17, 18, 19]
+    assert entries["other.pt"]["zero_planes"] == []
+
+    # Startup path (--model-a/--model-b via note_model) applies the same mask.
+    server2 = FakeServer()
+    registry2 = ModelRegistry(server2)
+    registry2.note_model(7, str(tmp_path / "finalstockfish.pt"), FakeModel(20))
+    assert server2.masks == {7: (17, 18, 19)}
+
+    # A 56-plane file that happens to share the name is never masked.
+    server3 = FakeServer(planes=56)
+    registry3 = ModelRegistry(server3)
+    registry3.note_model(9, str(tmp_path / "finalstockfish.pt"), FakeModel(56))
+    assert server3.masks == {}
+
+
+def test_registry_masks_stockfish_eval_checkpoints_by_source(tmp_path, monkeypatch) -> None:
+    # Retrains of the same Stockfish-eval pool downloaded under a new name
+    # (e.g. dec23.pt) carry the pool in extra.source and need the same mask.
+    from chessgo.ui_server import zero_planes_for_checkpoint
+
+    source = "dddddfdssaer/chess-stockfish (from Lichess/chess-position-evaluations)"
+    assert zero_planes_for_checkpoint("models/dec23.pt", 20, source) == (17, 18, 19)
+    assert zero_planes_for_checkpoint("models/dec23.pt", 20, "some/human-games") is None
+    assert zero_planes_for_checkpoint("models/dec23.pt", 56, source) is None
+    assert zero_planes_for_checkpoint("models/finalstockfish.pt", 20, "") == (17, 18, 19)
+
+    class FakeModel:
+        input_planes = 20
+
+    class FakeServer:
+        def __init__(self) -> None:
+            self.masks: dict[int, tuple[int, ...]] = {}
+
+        def register_checkpoint(self, model_id, path):
+            return FakeModel()
+
+        def set_zero_planes(self, model_id, planes) -> None:
+            self.masks[int(model_id)] = tuple(planes)
+
+        def model_input_planes(self, model_id) -> int:
+            return 20
+
+    monkeypatch.setattr(
+        "chessgo.ui_server._checkpoint_source",
+        lambda path: "dddddfdssaer/chess-stockfish (from Lichess/chess-position-evaluations)",
+    )
+    server = FakeServer()
+    registry = ModelRegistry(server)
+    path = tmp_path / "dec23.pt"
+    path.write_bytes(b"stub")
+    model_id = registry.register(str(path))
+    assert server.masks == {model_id: (17, 18, 19)}
+
+
 def test_uci_client_rejects_illegal_position_line() -> None:
     client_engine = UciClient([sys.executable, str(FAKE_UCI)], name="fake-test")
     try:

@@ -168,7 +168,13 @@ export default function App() {
   const [engineFound, setEngineFound] = useState<boolean | null>(null);
   const [matchBinaryFound, setMatchBinaryFound] = useState(false);
   const [checkpoints, setCheckpoints] = useState<
-    { path: string; label: string; input_planes?: number | null; featureset?: string | null }[]
+    {
+      path: string;
+      label: string;
+      input_planes?: number | null;
+      featureset?: string | null;
+      zero_planes?: number[] | null;
+    }[]
   >([]);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<'play' | 'bots' | 'match'>('play');
@@ -484,6 +490,9 @@ export default function App() {
               : c.input_planes === 56 || c.featureset === 'history56'
                 ? ' · 56-plane history (old)'
                 : ''}
+            {c.zero_planes && c.zero_planes.length > 0
+              ? ` · planes ${c.zero_planes.join(', ')} masked to training values (0)`
+              : ''}
           </option>
         ))}
       </select>

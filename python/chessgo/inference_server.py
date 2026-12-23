@@ -53,6 +53,7 @@ class InferenceServer:
         max_forward_batch: int = 512,
         coalesce_seconds: float = 0.0005,
         models: dict[int, ChessNet] | None = None,
+        zero_planes_by_model: dict[int, tuple[int, ...]] | None = None,
     ) -> None:
         if max_forward_batch <= 0:
             raise ValueError("max_forward_batch must be positive")
@@ -63,6 +64,14 @@ class InferenceServer:
         self.coalesce_seconds = max(0.0, float(coalesce_seconds))
 
         self._models: dict[int, ChessNet] = {}
+        # Per-model input planes forced to zero before the forward pass. This
+        # is an inference-only train/play alignment knob (e.g. a checkpoint
+        # trained with FEN counters fixed at "0 1" never saw halfmove or
+        # repetition planes 17-19 vary); encoding itself stays authoritative.
+        self._zero_planes_by_model: dict[int, tuple[int, ...]] = {}
+        if zero_planes_by_model:
+            for zero_model_id, zero_planes in zero_planes_by_model.items():
+                self._zero_planes_by_model[int(zero_model_id)] = self._validate_zero_planes(zero_planes)
         self._models_lock = threading.Lock()
         # Lazily-built device copy of the byte->bits float32 unpack LUT
         # (only touched by the single inference thread).
@@ -98,6 +107,27 @@ class InferenceServer:
         self.port = int(self._listen_socket.getsockname()[1])
 
     # ------------------------------------------------------------------- models
+    @staticmethod
+    def _validate_zero_planes(planes: tuple[int, ...] | list[int]) -> tuple[int, ...]:
+        cleaned: list[int] = []
+        for plane in planes:
+            if isinstance(plane, bool) or not isinstance(plane, int) or not 0 <= plane <= 255:
+                raise ValueError(f"zero plane index out of range: {plane!r}")
+            if plane not in cleaned:
+                cleaned.append(plane)
+        return tuple(sorted(cleaned))
+
+    def set_zero_planes(self, model_id: int, planes: tuple[int, ...] | list[int]) -> None:
+        """Force ``planes`` to zero in this model's inputs (matched models only)."""
+        if not 0 <= int(model_id) <= 0xFFFFFFFF:
+            raise ValueError(f"model_id out of range: {model_id}")
+        with self._models_lock:
+            self._zero_planes_by_model[int(model_id)] = self._validate_zero_planes(planes)
+
+    def get_zero_planes(self, model_id: int) -> tuple[int, ...]:
+        with self._models_lock:
+            return self._zero_planes_by_model.get(int(model_id), ())
+
     def register_model(self, model_id: int, model: ChessNet) -> None:
         if not 0 <= int(model_id) <= 0xFFFFFFFF:
             raise ValueError(f"model_id out of range: {model_id}")
@@ -118,6 +148,7 @@ class InferenceServer:
     def remove_model(self, model_id: int) -> None:
         with self._models_lock:
             self._models.pop(int(model_id), None)
+            self._zero_planes_by_model.pop(int(model_id), None)
 
     def model_ids(self) -> list[int]:
         with self._models_lock:
@@ -142,7 +173,16 @@ class InferenceServer:
                 featureset = featureset_for_planes(planes)
             except ValueError:
                 featureset = None
-            info.append({"model_id": model_id, "input_planes": planes, "featureset": featureset})
+            with self._models_lock:
+                zero_planes = self._zero_planes_by_model.get(model_id, ())
+            info.append(
+                {
+                    "model_id": model_id,
+                    "input_planes": planes,
+                    "featureset": featureset,
+                    "zero_planes": list(zero_planes),
+                }
+            )
         return info
 
     # --------------------------------------------------------------- lifecycle
@@ -383,6 +423,15 @@ class InferenceServer:
         start = time.perf_counter()
         raw = np.frombuffer(b"".join(flats), dtype=np.uint8).reshape(batch, encoded_bytes)
         planes = self._unpack_planes(raw, input_planes)
+        zero_planes = self.get_zero_planes(model_id)
+        if zero_planes:
+            out_of_range = [p for p in zero_planes if not 0 <= p < input_planes]
+            if out_of_range:
+                raise ValueError(
+                    f"model_id {model_id} zero_planes {out_of_range} are outside its "
+                    f"{input_planes}-plane input"
+                )
+            planes[:, list(zero_planes), :, :] = 0
         max_legal = max((len(legal) for legal in legal_lists), default=0)
         width = max(1, max_legal)
         index_np = np.zeros((batch, width), dtype=np.int64)

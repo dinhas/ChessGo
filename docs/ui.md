@@ -57,7 +57,9 @@ python python/scripts/play_ui.py --model-a runs/sl_mini_cpu/best.pt
 # → http://127.0.0.1:8911
 ```
 
-Without a checkpoint (material bot only):
+Without a checkpoint preloaded: the UI still starts an empty inference server,
+so you can pick/register a discovered checkpoint from the UI after launch. The
+material placeholder remains available without loading any model.
 
 ```sh
 python python/scripts/play_ui.py

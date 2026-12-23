@@ -79,17 +79,20 @@ def main(argv: list[str] | None = None) -> int:
         uci_binary = uci_binary or "chessgo-uci"
     match_binary = args.match_bin or default_match_binary() or "chessgo-match"
 
-    server: InferenceServer | None = None
-    if initial_models:
-        server = InferenceServer(
-            host="127.0.0.1",
-            port=0,
-            device=args.device,
-            amp=args.amp,
-            max_forward_batch=64,
-            coalesce_seconds=0.0005,
-        )
-        server.start()
+    # Always start an inference server, even when no checkpoint is supplied at
+    # launch. The UI lists checkpoints and may register one after startup; a
+    # missing server here made selecting a neural model fail with HTTP 503.
+    # With no initial models this is a lightweight empty registry until the user
+    # selects a checkpoint. The material placeholder still needs no inference.
+    server: InferenceServer | None = InferenceServer(
+        host="127.0.0.1",
+        port=0,
+        device=args.device,
+        amp=args.amp,
+        max_forward_batch=64,
+        coalesce_seconds=0.0005,
+    )
+    server.start()
 
     app = create_app(
         uci_binary=uci_binary,

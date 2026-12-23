@@ -26,23 +26,14 @@ constexpr double kClampCp = 1500.0;
 // Evaluation constants
 // ---------------------------------------------------------------------------
 
+constexpr std::array<int, 7> kMaterialTable = {100, 320, 330, 500, 950, 0, 0};
+
 int pieceMaterial(chess::PieceType type) noexcept {
-    if (type == chess::PieceType::PAWN) {
-        return 100;
+    const int index = static_cast<int>(type.internal());
+    if (index < 0 || index >= static_cast<int>(kMaterialTable.size())) {
+        return 0;
     }
-    if (type == chess::PieceType::KNIGHT) {
-        return 320;
-    }
-    if (type == chess::PieceType::BISHOP) {
-        return 330;
-    }
-    if (type == chess::PieceType::ROOK) {
-        return 500;
-    }
-    if (type == chess::PieceType::QUEEN) {
-        return 950;
-    }
-    return 0;
+    return kMaterialTable[static_cast<std::size_t>(index)];
 }
 
 // Piece-square tables, White perspective, written rank 8 -> rank 1
@@ -119,27 +110,81 @@ constexpr std::array<int, 64> kKingEndgamePst = {
     -50, -40, -30, -20, -20, -30, -40, -50,
 };
 
-const std::array<int, 64>& pstFor(chess::PieceType type) noexcept {
-    static constexpr std::array<const std::array<int, 64>*, 7> kTables = {
-        &kPawnPst, &kKnightPst, &kBishopPst, &kRookPst, &kQueenPst, &kKingPst, &kPawnPst,
-    };
-    const int index = static_cast<int>(type.internal());
-    if (index < 0 || index >= static_cast<int>(kTables.size())) {
-        return kPawnPst;
-    }
-    return *kTables[static_cast<std::size_t>(index)];
-}
+// Material + piece-square values precomputed per colour and square so the
+// hot evaluation loop needs one table lookup per piece instead of a chain of
+// branches, material calls and rank/file index arithmetic.
+struct EvalValueTables {
+    int value[2][6][64]{};  // [0 = White, 1 = Black][piece type 0..5][square]
+    int kingEg[2][64]{};
+};
 
-int pstValue(chess::PieceType type, chess::Square square, Color color, bool endgameKing = false) noexcept {
-    const int file = static_cast<int>(square.file());
-    const int rank = static_cast<int>(square.rank());  // 0 = rank 1
-    const int whiteRank = (color == Color::WHITE) ? rank : 7 - rank;
-    const std::size_t index = static_cast<std::size_t>((7 - whiteRank) * 8 + file);
-    if (endgameKing && type == chess::PieceType::KING) {
-        return kKingEndgamePst[index];
+constexpr EvalValueTables makeEvalValueTables() noexcept {
+    EvalValueTables tables{};
+    const std::array<const std::array<int, 64>*, 6> psts = {
+        &kPawnPst, &kKnightPst, &kBishopPst, &kRookPst, &kQueenPst, &kKingPst};
+    for (int c = 0; c < 2; ++c) {
+        const bool isWhite = c == 0;
+        for (int type = 0; type < 6; ++type) {
+            const std::array<int, 64>& pst = *psts[static_cast<std::size_t>(type)];
+            for (int sq = 0; sq < 64; ++sq) {
+                const int file = sq & 7;
+                const int rank = sq >> 3;
+                const int whiteRank = isWhite ? rank : 7 - rank;
+                const std::size_t index = static_cast<std::size_t>((7 - whiteRank) * 8 + file);
+                tables.value[c][type][sq] = kMaterialTable[static_cast<std::size_t>(type)] + pst[index];
+                if (type == 5) {
+                    tables.kingEg[c][sq] = kKingEndgamePst[index];
+                }
+            }
+        }
     }
-    return pstFor(type)[index];
+    return tables;
 }
+constexpr EvalValueTables kEvalTables = makeEvalValueTables();
+
+// Squares strictly between two aligned squares (0 when not on one rank, file
+// or diagonal). Used for bitboard pin detection.
+constexpr std::array<std::array<std::uint64_t, 64>, 64> makeBetweenTable() noexcept {
+    std::array<std::array<std::uint64_t, 64>, 64> table{};
+    for (int a = 0; a < 64; ++a) {
+        const int af = a & 7;
+        const int ar = a >> 3;
+        for (int b = 0; b < 64; ++b) {
+            const int bf = b & 7;
+            const int br = b >> 3;
+            const int df = bf - af;
+            const int dr = br - ar;
+            if (df == 0 && dr == 0) {
+                continue;
+            }
+            const int adf = df < 0 ? -df : df;
+            const int adr = dr < 0 ? -dr : dr;
+            int stepF = 0;
+            int stepR = 0;
+            if (df == 0) {
+                stepR = dr > 0 ? 1 : -1;
+            } else if (dr == 0) {
+                stepF = df > 0 ? 1 : -1;
+            } else if (adf == adr) {
+                stepF = df > 0 ? 1 : -1;
+                stepR = dr > 0 ? 1 : -1;
+            } else {
+                continue;
+            }
+            std::uint64_t mask = 0;
+            int f = af + stepF;
+            int r = ar + stepR;
+            while (f != bf || r != br) {
+                mask |= (1ULL << (r * 8 + f));
+                f += stepF;
+                r += stepR;
+            }
+            table[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] = mask;
+        }
+    }
+    return table;
+}
+constexpr std::array<std::array<std::uint64_t, 64>, 64> kBetweenTable = makeBetweenTable();
 
 // King-zone and passed-pawn masks are recomputed many times per eval
 // (zone: twice per escape count, twice per defender scan); precompute both.
@@ -225,6 +270,21 @@ std::vector<TTEntry>& transpositionTable() {
     return table;
 }
 
+// Direct-mapped static-evaluation cache (thread-local). The raw White-
+// perspective score depends only on the Zobrist-keyed board state (pieces,
+// side to move, castling rights; halfmove damping is applied after lookup).
+struct EvalCacheEntry {
+    std::uint64_t key = 0;
+    int value = 0;
+};
+constexpr std::size_t kEvalCacheSize = std::size_t{1} << 16;
+constexpr std::uint64_t kEvalCacheMask = kEvalCacheSize - 1;
+
+std::vector<EvalCacheEntry>& evalCache() {
+    thread_local std::vector<EvalCacheEntry> cache(kEvalCacheSize);
+    return cache;
+}
+
 int ttStoreScore(int score, int ply) noexcept {
     if (score > kMateBound) {
         return score + ply;
@@ -261,6 +321,86 @@ KillerTable& threadKillers() {
         return t;
     }();
     return table;
+}
+
+// Ray tables for the evaluator's own slider attack generation. Small (4 KB)
+// and branch-cheap, so evaluation does not depend on the library's large
+// magic/PEXT attack tables on every leaf.
+constexpr std::array<std::array<std::uint64_t, 8>, 64> makeSliderRayTable() noexcept {
+    std::array<std::array<std::uint64_t, 8>, 64> table{};
+    constexpr int kDirs[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    for (int sq = 0; sq < 64; ++sq) {
+        const int f0 = sq & 7;
+        const int r0 = sq >> 3;
+        for (int d = 0; d < 8; ++d) {
+            std::uint64_t mask = 0;
+            for (int step = 1;; ++step) {
+                const int f = f0 + kDirs[d][0] * step;
+                const int r = r0 + kDirs[d][1] * step;
+                if (f < 0 || f > 7 || r < 0 || r > 7) {
+                    break;
+                }
+                mask |= (1ULL << (r * 8 + f));
+            }
+            table[static_cast<std::size_t>(sq)][static_cast<std::size_t>(d)] = mask;
+        }
+    }
+    return table;
+}
+constexpr std::array<std::array<std::uint64_t, 8>, 64> kSliderRays = makeSliderRayTable();
+
+inline std::uint64_t rayAttacks(int sq, int d, bool nearestIsLow, std::uint64_t occ) noexcept {
+    const std::uint64_t ray = kSliderRays[static_cast<std::size_t>(sq)][static_cast<std::size_t>(d)];
+    const std::uint64_t blocker = ray & occ;
+    if (blocker == 0) {
+        return ray;
+    }
+    const int blockerSq = nearestIsLow ? static_cast<int>(__builtin_ctzll(blocker))
+                                       : 63 - static_cast<int>(__builtin_clzll(blocker));
+    return ray ^ kSliderRays[static_cast<std::size_t>(blockerSq)][static_cast<std::size_t>(d)];
+}
+
+inline std::uint64_t evalBishopAttacks(int sq, std::uint64_t occ) noexcept {
+    return rayAttacks(sq, 4, true, occ) | rayAttacks(sq, 5, false, occ) | rayAttacks(sq, 6, true, occ) |
+           rayAttacks(sq, 7, false, occ);
+}
+
+inline std::uint64_t evalRookAttacks(int sq, std::uint64_t occ) noexcept {
+    return rayAttacks(sq, 0, true, occ) | rayAttacks(sq, 1, false, occ) | rayAttacks(sq, 2, true, occ) |
+           rayAttacks(sq, 3, false, occ);
+}
+
+bool inCheckFast(const Board& board) noexcept {
+    const Color stm = board.sideToMove();
+    const std::uint64_t kingBits = board.pieces(chess::PieceType::KING, stm).getBits();
+    if (kingBits == 0) {
+        return false;
+    }
+    const int kingSq = static_cast<int>(__builtin_ctzll(kingBits));
+    const Color enemy = stm == Color::WHITE ? Color::BLACK : Color::WHITE;
+    if ((board.pieces(chess::PieceType::PAWN, enemy).getBits() &
+         chess::attacks::pawn(stm, chess::Square(kingSq)).getBits()) != 0) {
+        return true;
+    }
+    if ((board.pieces(chess::PieceType::KNIGHT, enemy).getBits() &
+         chess::attacks::knight(chess::Square(kingSq)).getBits()) != 0) {
+        return true;
+    }
+    if ((board.pieces(chess::PieceType::KING, enemy).getBits() &
+         chess::attacks::king(chess::Square(kingSq)).getBits()) != 0) {
+        return true;
+    }
+    const std::uint64_t occ = board.occ().getBits();
+    const std::uint64_t enemyQueens = board.pieces(chess::PieceType::QUEEN, enemy).getBits();
+    if (((board.pieces(chess::PieceType::BISHOP, enemy).getBits() | enemyQueens) &
+         evalBishopAttacks(kingSq, occ)) != 0) {
+        return true;
+    }
+    if (((board.pieces(chess::PieceType::ROOK, enemy).getBits() | enemyQueens) &
+         evalRookAttacks(kingSq, occ)) != 0) {
+        return true;
+    }
+    return false;
 }
 
 HistoryTable& threadHistory() {
@@ -300,13 +440,35 @@ struct Searcher {
         chess::movegen::legalmoves(moves, board);
     }
 
+    // Repetition against the current search path, matching
+    // board.isRepetition() (default count = 2, i.e. the position must have
+    // occurred twice before within the halfmove window) without rescanning
+    // the board's move-history vector at every node.
+    bool pathRepetition(std::uint64_t key, int ply, std::uint32_t halfmoveClock) const noexcept {
+        if (ply < 2 || ply >= static_cast<int>(pathKeys.size())) {
+            return false;
+        }
+        const int lowerBound = ply - static_cast<int>(halfmoveClock) - 1;
+        int count = 0;
+        for (int p = ply - 2; p >= 0 && p >= lowerBound; p -= 2) {
+            if (pathKeys[static_cast<std::size_t>(p)] == key) {
+                if (++count >= 2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Returns true when the position is terminal; score is side-to-move view.
-    bool terminalCheck(const Board& board, const chess::Movelist& moves, int ply, int& scoreOut) const {
+    bool terminalCheck(const Board& board, const chess::Movelist& moves, int ply, int& scoreOut,
+                       bool checkRepetition = true) const {
         if (moves.size() == 0) {
-            scoreOut = board.inCheck() ? (-kMateScore + ply) : 0;
+            scoreOut = inCheckFast(board) ? (-kMateScore + ply) : 0;
             return true;
         }
-        if (board.isHalfMoveDraw() || board.isInsufficientMaterial() || board.isRepetition()) {
+        if (board.isHalfMoveDraw() || board.isInsufficientMaterial() ||
+            (checkRepetition && pathRepetition(board.hash(), ply, board.halfMoveClock()))) {
             scoreOut = 0;
             return true;
         }
@@ -315,31 +477,36 @@ struct Searcher {
 
     int scoreMoveForOrdering(const Board& board, Move move, int ply, Move ttMove, int colorIdx) const {
         int score = 0;
-        if (board.isCapture(move)) {
-            const chess::PieceType victim = board.getCapturing<chess::PieceType>(move);
-            const chess::PieceType attacker = board.at<chess::PieceType>(move.from());
-            const int victimValue = pieceMaterial(victim);
-            const int attackerValue = pieceMaterial(attacker);
+        const std::uint16_t moveType = move.typeOf();
+        const chess::Square from = move.from();
+        const chess::Square to = move.to();
+        const chess::Piece target = board.at(to);
+        const bool isCapture = (target != chess::Piece::NONE && moveType != Move::CASTLING) ||
+                               moveType == Move::ENPASSANT;
+        if (isCapture) {
+            const int victimValue = moveType == Move::ENPASSANT ? 100 : pieceMaterial(target.type());
+            const int attackerValue = pieceMaterial(board.at(from).type());
             // Losing captures (e.g. QxP defended) rank below killers so PVS
             // does not burn its full-window first slot on them.
             score += (victimValue >= attackerValue)
                          ? 10000 + victimValue * 10 - attackerValue / 10
                          : 3000 + victimValue - attackerValue / 10;
         }
-        if (move.typeOf() == Move::PROMOTION) {
+        if (moveType == Move::PROMOTION) {
             score += 9000 + pieceMaterial(move.promotionType());
         }
         if (move == ttMove) {
             score += 2000000;
         }
         if (ply >= 0 && ply < static_cast<int>(killers.size())) {
-            if (move == killers[static_cast<std::size_t>(ply)][0]) {
+            const auto& killerPair = killers[static_cast<std::size_t>(ply)];
+            if (move == killerPair[0]) {
                 score += 5000;
-            } else if (move == killers[static_cast<std::size_t>(ply)][1]) {
+            } else if (move == killerPair[1]) {
                 score += 4000;
             }
         }
-        score += history[static_cast<std::size_t>(colorIdx)][move.from().index()][move.to().index()] / 64;
+        score += history[static_cast<std::size_t>(colorIdx)][from.index()][to.index()] / 64;
         return score;
     }
 
@@ -350,29 +517,31 @@ struct Searcher {
     // searched. The picker borrows the caller's movelist (must outlive it).
     struct MovePicker {
         const chess::Movelist* moves = nullptr;
-        std::array<int, 256> scores{};
-        std::array<bool, 256> used{};
+        // keys[i] = score * 256 + (255 - originalIndex) keeps the exact
+        // best-first, lowest-original-index-on-tie order of the old used[]
+        // scan while only touching the [taken, count) range and avoiding the
+        // per-node 1.25 KB zero-initialisation of the old arrays.
+        int keys[256];
+        std::uint16_t order[256];
         int count = 0;
         int taken = 0;
 
         [[nodiscard]] bool hasNext() const noexcept { return taken < count; }
 
         Move next() noexcept {
-            int bestIdx = -1;
-            int bestScore = std::numeric_limits<int>::min();
-            for (int i = 0; i < count; ++i) {
-                const std::size_t idx = static_cast<std::size_t>(i);
-                if (!used[idx] && scores[idx] > bestScore) {
-                    bestScore = scores[idx];
+            int bestIdx = taken;
+            int bestKey = keys[taken];
+            for (int i = taken + 1; i < count; ++i) {
+                if (keys[i] > bestKey) {
+                    bestKey = keys[i];
                     bestIdx = i;
                 }
             }
-            if (bestIdx < 0) {
-                return Move(Move::NO_MOVE);
-            }
-            used[static_cast<std::size_t>(bestIdx)] = true;
+            std::swap(keys[bestIdx], keys[taken]);
+            std::swap(order[bestIdx], order[taken]);
+            const int moveIndex = order[taken];
             ++taken;
-            return (*moves)[static_cast<std::size_t>(bestIdx)];
+            return (*moves)[static_cast<std::size_t>(moveIndex)];
         }
     };
 
@@ -382,8 +551,10 @@ struct Searcher {
         picker.count = std::min<int>(moves.size(), 256);
         const int colorIdx = board.sideToMove() == Color::WHITE ? 0 : 1;
         for (int i = 0; i < picker.count; ++i) {
-            picker.scores[static_cast<std::size_t>(i)] =
+            const int score =
                 scoreMoveForOrdering(board, moves[static_cast<std::size_t>(i)], ply, ttMove, colorIdx);
+            picker.keys[i] = (score << 8) + (255 - i);
+            picker.order[i] = static_cast<std::uint16_t>(i);
         }
         return picker;
     }
@@ -408,14 +579,45 @@ struct Searcher {
         if (overBudget()) {
             return evaluateSideToMove(board);
         }
+        const bool inCheck = inCheckFast(board);
+        const bool horizonCheckTests = qsearchFirstPly >= 0 && ply <= qsearchFirstPly + 2;
         chess::Movelist moves;
-        genMoves(board, moves);
+        // When not in check and no pawn is one step from promoting, only
+        // captures are ever searched: generate that short list directly
+        // instead of generating (and filtering) every legal move. Capture-
+        // only generation keeps the same relative order as filtering the
+        // full list, so the searched sequence is unchanged.
+        bool captureOnly = false;
+        if (!inCheck && !horizonCheckTests) {
+            const chess::Color stm = board.sideToMove();
+            const std::uint64_t promoRankMask = stm == Color::WHITE ? (0xFFULL << 48) : (0xFFULL << 8);
+            if ((board.pieces(chess::PieceType::PAWN, stm).getBits() & promoRankMask) == 0) {
+                chess::movegen::legalmoves<chess::movegen::MoveGenType::CAPTURE>(moves, board);
+                captureOnly = true;
+            } else {
+                genMoves(board, moves);
+            }
+        } else {
+            genMoves(board, moves);
+        }
+        const std::uint64_t key = board.hash();
         int termScore = 0;
-        if (terminalCheck(board, moves, ply, termScore)) {
+        if (captureOnly) {
+            if (moves.size() == 0 &&
+                !chess::movegen::anylegalmoves<chess::movegen::MoveGenType::QUIET>(board)) {
+                return 0;  // stalemate (not in check)
+            }
+            if (board.isHalfMoveDraw() || board.isInsufficientMaterial() ||
+                pathRepetition(key, ply, board.halfMoveClock())) {
+                return 0;
+            }
+        } else if (terminalCheck(board, moves, ply, termScore)) {
             return termScore;
         }
+        if (ply >= 0 && ply < static_cast<int>(pathKeys.size())) {
+            pathKeys[static_cast<std::size_t>(ply)] = key;
+        }
         const int standPat = evaluateSideToMove(board);
-        const bool inCheck = board.inCheck();
         if (ply >= config.quiescenceMaxPly && !inCheck) {
             return standPat;
         }
@@ -441,10 +643,9 @@ struct Searcher {
         // short list up front instead of ordering (and skipping over) every
         // quiet legal move. In check, or while the horizon-check test below
         // is active, the full list is searched/filtered as before.
-        const bool horizonCheckTests = qsearchFirstPly >= 0 && ply <= qsearchFirstPly + 2;
         chess::Movelist filtered;
         const chess::Movelist* searchable = &moves;
-        if (!inCheck && !horizonCheckTests) {
+        if (!inCheck && !horizonCheckTests && !captureOnly) {
             for (int i = 0; i < moves.size(); ++i) {
                 const Move candidate = moves[static_cast<std::size_t>(i)];
                 if (board.isCapture(candidate) || candidate.typeOf() == Move::PROMOTION) {
@@ -456,14 +657,14 @@ struct Searcher {
         MovePicker picker = makePicker(board, *searchable, ply, Move(Move::NO_MOVE));
         while (picker.hasNext()) {
             const Move move = picker.next();
-            bool include = board.isCapture(move) || move.typeOf() == Move::PROMOTION;
+            bool include = captureOnly ? true : (board.isCapture(move) || move.typeOf() == Move::PROMOTION);
             if (!inCheck && !include && qsearchFirstPly >= 0 && ply <= qsearchFirstPly + 2) {
                 // Horizon quiet checks: mating attacks often start with a
                 // non-capturing check. Test via make/unmake; charged to the
                 // node budget so checking lines cannot do free work.
                 ++nodes;
                 board.makeMove<true>(move);
-                include = board.inCheck();
+                include = inCheckFast(board);
                 board.unmakeMove(move);
                 if (overBudget()) {
                     return best;
@@ -501,7 +702,7 @@ struct Searcher {
             // forced mates hide just beyond the horizon. Capped by ply so
             // perpetual-check lines cannot extend forever (repetition draws
             // inside the search also terminate them via terminalCheck).
-            if (board.inCheck() && ply < currentIterationDepth + 2) {
+            if (inCheckFast(board) && ply < currentIterationDepth + 2) {
                 depth = 1;
             } else {
                 qsearchFirstPly = ply;
@@ -563,11 +764,11 @@ struct Searcher {
         chess::Movelist moves;
         genMoves(board, moves);
         int termScore = 0;
-        if (terminalCheck(board, moves, ply, termScore)) {
+        if (terminalCheck(board, moves, ply, termScore, false)) {
             return termScore;
         }
 
-        const bool inCheckNow = board.inCheck();
+        const bool inCheckNow = inCheckFast(board);
 
         MovePicker picker = makePicker(board, moves, ply, ttMove);
 
@@ -591,7 +792,7 @@ struct Searcher {
                 // probed one ply shallower. A reduced probe that fails low
                 // is accepted; one that beats alpha is re-verified at full
                 // depth (null window, then the usual PVS full window).
-                const bool canReduce = depth >= 3 && moveIndex >= 3 && !inCheckNow && !board.inCheck() &&
+                const bool canReduce = depth >= 3 && moveIndex >= 3 && !inCheckNow && !inCheckFast(board) &&
                                        !isCapture && !isPromotion;
                 if (canReduce) {
                     score = -negamax(board, std::max(0, depth - 2), -alpha - 1, -alpha, ply + 1);
@@ -705,97 +906,270 @@ int clampCp(int scoreCp) {
 }  // namespace
 
 int evaluateBoard(const Board& board) {
+    const std::uint64_t boardKey = board.hash();
+    EvalCacheEntry& cacheSlot = evalCache()[static_cast<std::size_t>(boardKey) & kEvalCacheMask];
+    const int halfmove = static_cast<int>(board.halfMoveClock());
+    if (cacheSlot.key == boardKey) {
+        int diff = cacheSlot.value;
+        if (halfmove >= 80) {
+            const double factor = std::clamp((100 - halfmove) / 20.0, 0.0, 1.0);
+            diff = static_cast<int>(std::lround(static_cast<double>(diff) * factor));
+        }
+        return diff;
+    }
     int whiteScore = 0;
     int blackScore = 0;
 
-    const int queenCount = board.pieces(chess::PieceType::QUEEN).count();
+    const chess::Bitboard occBB = board.occ();
+    const std::uint64_t occBits = occBB.getBits();
+    const std::uint64_t whiteOcc = board.us(Color::WHITE).getBits();
+    const std::uint64_t blackOcc = board.us(Color::BLACK).getBits();
+    const bool whiteToMove = board.sideToMove() == Color::WHITE;
+
+    std::uint64_t pieceBits[2][6];
+    for (int type = 0; type < 6; ++type) {
+        const chess::PieceType pt = static_cast<chess::PieceType>(static_cast<chess::PieceType::underlying>(type));
+        const std::uint64_t typeBits = board.pieces(pt).getBits();
+        pieceBits[0][type] = typeBits & whiteOcc;
+        pieceBits[1][type] = typeBits & blackOcc;
+    }
+
+    const int whitePieceCount = __builtin_popcountll(whiteOcc);
+    const int blackPieceCount = __builtin_popcountll(blackOcc);
+    const int queenCount = __builtin_popcountll(pieceBits[0][4] | pieceBits[1][4]);
     // Tapered king table: interpolate middlegame->endgame by remaining
     // non-pawn material (4200 = full material), avoiding phase cliffs.
-    const int phaseMaterial = board.pieces(chess::PieceType::KNIGHT).count() * 320 +
-                              board.pieces(chess::PieceType::BISHOP).count() * 330 +
-                              board.pieces(chess::PieceType::ROOK).count() * 500 +
-                              board.pieces(chess::PieceType::QUEEN).count() * 950;
+    const int phaseMaterial = __builtin_popcountll(pieceBits[0][1] | pieceBits[1][1]) * 320 +
+                              __builtin_popcountll(pieceBits[0][2] | pieceBits[1][2]) * 330 +
+                              __builtin_popcountll(pieceBits[0][3] | pieceBits[1][3]) * 500 +
+                              queenCount * 950;
     const double endgameFactor = std::clamp(1.0 - static_cast<double>(phaseMaterial) / 4200.0, 0.0, 1.0);
+
+    const int whiteBishops = __builtin_popcountll(pieceBits[0][2]);
+    const int blackBishops = __builtin_popcountll(pieceBits[1][2]);
+    const bool whiteHasQueen = pieceBits[0][4] != 0;
+    const bool blackHasQueen = pieceBits[1][4] != 0;
+    const int whiteKingSq = pieceBits[0][5] != 0 ? static_cast<int>(__builtin_ctzll(pieceBits[0][5])) : -1;
+    const int blackKingSq = pieceBits[1][5] != 0 ? static_cast<int>(__builtin_ctzll(pieceBits[1][5])) : -1;
 
     std::array<int, 8> whitePawnFiles{};
     std::array<int, 8> blackPawnFiles{};
     std::array<std::uint64_t, 8> whitePawnMask{};
     std::array<std::uint64_t, 8> blackPawnMask{};
-    int whiteBishops = 0;
-    int blackBishops = 0;
-    int whiteKingSq = -1;
-    int blackKingSq = -1;
     struct PawnInfo {
-        int file = 0;
-        int rank = 0;
-        int square = 0;
+        int file;
+        int rank;
+        int square;
     };
-    std::array<PawnInfo, 8> whitePawns{};
-    std::array<PawnInfo, 8> blackPawns{};
+    std::array<PawnInfo, 8> whitePawns;
+    std::array<PawnInfo, 8> blackPawns;
     int whitePawnCount = 0;
     int blackPawnCount = 0;
-    std::array<int, 10> whiteRooks{};
-    std::array<int, 10> blackRooks{};
+    std::array<int, 10> whiteRooks;
+    std::array<int, 10> blackRooks;
     int whiteRookCount = 0;
     int blackRookCount = 0;
-    int whitePieceCount = 0;
-    int blackPieceCount = 0;
-    bool whiteHasQueen = board.pieces(chess::PieceType::QUEEN, Color::WHITE).count() > 0;
-    bool blackHasQueen = board.pieces(chess::PieceType::QUEEN, Color::BLACK).count() > 0;
 
-    for (int square = 0; square < 64; ++square) {
-        const chess::Piece piece = board.at(chess::Square(square));
-        if (piece == chess::Piece::NONE) {
-            continue;
+    // King-zone pressure (middlegame only) + hanging-piece caution (all
+    // phases): pieces attacking the enemy king earn pressure credit, but a
+    // piece that is en prise (attacked and undefended — e.g. a queen lunging
+    // at the king while a bishop covers her square) is penalised at SEE-lite
+    // exchange value even when the capture beyond the horizon. Counterplay
+    // is priced in, not just attack.
+    const std::uint64_t whiteTargetZone = blackKingSq >= 0 ? kingZoneMask(blackKingSq) : 0ULL;
+    const std::uint64_t blackTargetZone = whiteKingSq >= 0 ? kingZoneMask(whiteKingSq) : 0ULL;
+    std::uint64_t whiteAttackMask = 0;
+    std::uint64_t blackAttackMask = 0;
+    int whiteZoneWeighted = 0;
+    int blackZoneWeighted = 0;
+    struct PieceAttackInfo {
+        std::uint8_t square;
+        std::uint8_t type;
+        std::uint64_t attacks;
+    };
+    std::array<PieceAttackInfo, 32> sidePieces[2];
+    int sidePieceCount[2] = {0, 0};
+    struct PieceInfo {
+        std::uint8_t square;
+        int value;
+        std::uint8_t side;  // 0 = White, 1 = Black
+    };
+    std::array<PieceInfo, 32> hangingCandidates;
+    int hangingCount = 0;
+    // Absolute pins: a pinned piece only attacks/defends along its pin ray.
+    std::uint64_t pinnedSquares = 0;
+    std::uint64_t pinMaskBySquare[64];
+    const auto collectPins = [&](int kingSq, int kingSide) {
+        if (kingSq < 0) {
+            return;
         }
-        const chess::PieceType type = piece.type();
-        const Color color = piece.color();
-        int pst = pstValue(type, chess::Square(square), color, false);
-        if (type == chess::PieceType::KING) {
-            const int egPst = pstValue(type, chess::Square(square), color, true);
-            pst = static_cast<int>(std::lround(static_cast<double>(pst) +
-                                               static_cast<double>(egPst - pst) * endgameFactor));
-        }
-        const int value = pieceMaterial(type) + pst;
-        const int file = square % 8;
-        const int rank = square / 8;
-        if (color == Color::WHITE) {
-            ++whitePieceCount;
-            whiteScore += value;
-            if (type == chess::PieceType::PAWN) {
-                whitePawnFiles[static_cast<std::size_t>(file)]++;
-                whitePawnMask[static_cast<std::size_t>(file)] |= (1ULL << square);
-                if (whitePawnCount < 8) {
-                    whitePawns[static_cast<std::size_t>(whitePawnCount++)] = {file, rank, square};
+        const int enemySide = 1 - kingSide;
+        const std::uint64_t ownOcc = kingSide == 0 ? whiteOcc : blackOcc;
+        const std::uint64_t enemyBishops = pieceBits[enemySide][2];
+        const std::uint64_t enemyRooks = pieceBits[enemySide][3];
+        const std::uint64_t enemyQueens = pieceBits[enemySide][4];
+        const std::uint64_t diagMask = enemyBishops | enemyQueens;
+        const std::uint64_t orthMask = enemyRooks | enemyQueens;
+        std::uint64_t sliders = diagMask | orthMask;
+        const int kf = kingSq & 7;
+        const int kr = kingSq >> 3;
+        while (sliders != 0) {
+            const int sq = static_cast<int>(__builtin_ctzll(sliders));
+            sliders &= sliders - 1;
+            const int df = (sq & 7) - kf;
+            const int dr = (sq >> 3) - kr;
+            const int adf = df < 0 ? -df : df;
+            const int adr = dr < 0 ? -dr : dr;
+            bool diagonal;
+            if (df == 0) {
+                if (dr == 0) {
+                    continue;
                 }
-            } else if (type == chess::PieceType::BISHOP) {
-                ++whiteBishops;
-            } else if (type == chess::PieceType::KING) {
-                whiteKingSq = square;
-            } else if (type == chess::PieceType::ROOK) {
-                if (whiteRookCount < 10) {
-                    whiteRooks[static_cast<std::size_t>(whiteRookCount++)] = file;
+                diagonal = false;
+            } else if (dr == 0) {
+                diagonal = false;
+            } else if (adf == adr) {
+                diagonal = true;
+            } else {
+                continue;
+            }
+            const std::uint64_t sqBit = 1ULL << sq;
+            if (diagonal ? ((diagMask & sqBit) == 0) : ((orthMask & sqBit) == 0)) {
+                continue;
+            }
+            const std::uint64_t between =
+                kBetweenTable[static_cast<std::size_t>(kingSq)][static_cast<std::size_t>(sq)];
+            if (between == 0) {
+                continue;
+            }
+            const std::uint64_t blockers = between & occBits;
+            if (blockers == 0 || (blockers & (blockers - 1)) != 0 || (blockers & ownOcc) == 0) {
+                continue;
+            }
+            const int pinnedSq = static_cast<int>(__builtin_ctzll(blockers));
+            pinMaskBySquare[pinnedSq] = between | sqBit;
+            pinnedSquares |= 1ULL << pinnedSq;
+        }
+    };
+    collectPins(whiteKingSq, 0);
+    collectPins(blackKingSq, 1);
+    std::uint64_t attackByType[2][5] = {};
+    std::uint64_t whitePressurers = 0;
+    std::uint64_t blackPressurers = 0;
+
+    // Single pass over all pieces: material/PST score, pawn/rook structure
+    // data and attack maps are all gathered together (one iteration pass
+    // instead of separate scoring and attack passes).
+    const auto processPieces = [&](int side, auto typeTag) {
+        constexpr int Type = decltype(typeTag)::value;
+        constexpr int Weight = (Type == 0) ? 1 : (Type == 1) ? 2 : (Type == 2) ? 2 : (Type == 3) ? 3 : (Type == 4) ? 4 : 0;
+        const bool isWhite = side == 0;
+        const Color color = isWhite ? Color::WHITE : Color::BLACK;
+        int& score = isWhite ? whiteScore : blackScore;
+        std::uint64_t bb = pieceBits[side][Type];
+        while (bb != 0) {
+            const int sq = static_cast<int>(__builtin_ctzll(bb));
+            bb &= bb - 1;
+            const std::uint64_t sqBit = 1ULL << sq;
+            if constexpr (Type == 5) {
+                const int mid = kEvalTables.value[side][5][sq];
+                const int eg = kEvalTables.kingEg[side][sq];
+                score += static_cast<int>(std::lround(static_cast<double>(mid) +
+                                                       static_cast<double>(eg - mid) * endgameFactor));
+            } else {
+                score += kEvalTables.value[side][Type][sq];
+            }
+            if constexpr (Type == 0) {
+                const int file = sq & 7;
+                const int rank = sq >> 3;
+                if (isWhite) {
+                    whitePawnFiles[static_cast<std::size_t>(file)]++;
+                    whitePawnMask[static_cast<std::size_t>(file)] |= sqBit;
+                    if (whitePawnCount < 8) {
+                        whitePawns[static_cast<std::size_t>(whitePawnCount++)] = {file, rank, sq};
+                    }
+                } else {
+                    blackPawnFiles[static_cast<std::size_t>(file)]++;
+                    blackPawnMask[static_cast<std::size_t>(file)] |= sqBit;
+                    if (blackPawnCount < 8) {
+                        blackPawns[static_cast<std::size_t>(blackPawnCount++)] = {file, rank, sq};
+                    }
+                }
+            } else if constexpr (Type == 3) {
+                if (isWhite) {
+                    if (whiteRookCount < 10) {
+                        whiteRooks[static_cast<std::size_t>(whiteRookCount++)] = sq & 7;
+                    }
+                } else if (blackRookCount < 10) {
+                    blackRooks[static_cast<std::size_t>(blackRookCount++)] = sq & 7;
                 }
             }
-        } else {
-            ++blackPieceCount;
-            blackScore += value;
-            if (type == chess::PieceType::PAWN) {
-                blackPawnFiles[static_cast<std::size_t>(file)]++;
-                blackPawnMask[static_cast<std::size_t>(file)] |= (1ULL << square);
-                if (blackPawnCount < 8) {
-                    blackPawns[static_cast<std::size_t>(blackPawnCount++)] = {file, rank, square};
+
+            std::uint64_t attacks;
+            if constexpr (Type == 0) {
+                attacks = chess::attacks::pawn(color, chess::Square(sq)).getBits();
+            } else if constexpr (Type == 1) {
+                attacks = chess::attacks::knight(chess::Square(sq)).getBits();
+            } else if constexpr (Type == 2) {
+                attacks = evalBishopAttacks(sq, occBits);
+            } else if constexpr (Type == 3) {
+                attacks = evalRookAttacks(sq, occBits);
+            } else if constexpr (Type == 4) {
+                attacks = evalBishopAttacks(sq, occBits) | evalRookAttacks(sq, occBits);
+            } else {
+                attacks = chess::attacks::king(chess::Square(sq)).getBits();
+            }
+            if ((pinnedSquares & sqBit) != 0) {
+                attacks &= pinMaskBySquare[sq];
+            }
+            if (isWhite) {
+                whiteAttackMask |= attacks;
+                if ((attacks & whiteTargetZone) != 0) {
+                    whiteZoneWeighted += Weight;
+                    if ((sqBit & whiteTargetZone) != 0) {
+                        whitePressurers |= sqBit;
+                    }
                 }
-            } else if (type == chess::PieceType::BISHOP) {
-                ++blackBishops;
-            } else if (type == chess::PieceType::KING) {
-                blackKingSq = square;
-            } else if (type == chess::PieceType::ROOK) {
-                if (blackRookCount < 10) {
-                    blackRooks[static_cast<std::size_t>(blackRookCount++)] = file;
+            } else {
+                blackAttackMask |= attacks;
+                if ((attacks & blackTargetZone) != 0) {
+                    blackZoneWeighted += Weight;
+                    if ((sqBit & blackTargetZone) != 0) {
+                        blackPressurers |= sqBit;
+                    }
+                }
+            }
+            if constexpr (Type < 5) {
+                attackByType[side][Type] |= attacks;
+            }
+            if constexpr (Type != 5) {
+                if (sidePieceCount[side] < 32) {
+                    sidePieces[side][static_cast<std::size_t>(sidePieceCount[side]++)] = {
+                        static_cast<std::uint8_t>(sq), static_cast<std::uint8_t>(Type), attacks};
+                }
+            }
+            if constexpr (Type != 0 && Type != 5) {
+                if (hangingCount < 32) {
+                    hangingCandidates[static_cast<std::size_t>(hangingCount++)] = {
+                        static_cast<std::uint8_t>(sq), kMaterialTable[static_cast<std::size_t>(Type)],
+                        static_cast<std::uint8_t>(side)};
                 }
             }
         }
+    };
+    const std::integral_constant<int, 0> tag0{};
+    const std::integral_constant<int, 1> tag1{};
+    const std::integral_constant<int, 2> tag2{};
+    const std::integral_constant<int, 3> tag3{};
+    const std::integral_constant<int, 4> tag4{};
+    const std::integral_constant<int, 5> tag5{};
+    for (int side = 0; side < 2; ++side) {
+        processPieces(side, tag0);
+        processPieces(side, tag1);
+        processPieces(side, tag2);
+        processPieces(side, tag3);
+        processPieces(side, tag4);
+        processPieces(side, tag5);
     }
 
     if (whiteBishops >= 2) {
@@ -807,8 +1181,8 @@ int evaluateBoard(const Board& board) {
 
     static constexpr std::array<int, 8> kPassedBonus = {0, 0, 5, 10, 20, 35, 60, 0};
     const auto pawnExtras = [&](const std::array<PawnInfo, 8>& pawns, int count, bool isWhite,
-                                const std::array<int, 8>& ownFiles,
-                                const std::array<std::uint64_t, 8>& enemyPawnMask, int enemyKingSq) {
+                                const std::array<int, 8>& ownFiles, std::uint64_t enemyPawns,
+                                int enemyKingSq) {
         int score = 0;
         for (int i = 0; i < count; ++i) {
             const PawnInfo pawn = pawns[static_cast<std::size_t>(i)];
@@ -821,16 +1195,8 @@ int evaluateBoard(const Board& board) {
             if (!neighbourFile) {
                 score -= 10;
             }
-            bool passed = true;
             const std::uint64_t aheadMask = passedAheadMask(isWhite, pawn.square);
-            for (int f = pawn.file - 1; f <= pawn.file + 1 && passed; ++f) {
-                if (f < 0 || f > 7) {
-                    continue;
-                }
-                if ((enemyPawnMask[static_cast<std::size_t>(f)] & aheadMask) != 0) {
-                    passed = false;
-                }
-            }
+            const bool passed = (enemyPawns & aheadMask) == 0;
             if (passed) {
                 const int relRank = isWhite ? pawn.rank : 7 - pawn.rank;
                 score += kPassedBonus[static_cast<std::size_t>(relRank)];
@@ -841,12 +1207,11 @@ int evaluateBoard(const Board& board) {
                     // distance tie the side to move queens first.
                     const int promoRank = isWhite ? 7 : 0;
                     const int promoSq = promoRank * 8 + pawn.file;
-                    const chess::Piece promoPiece = board.at(chess::Square(promoSq));
-                    const bool blocked = promoPiece != chess::Piece::NONE;
+                    const bool blocked = ((occBits >> promoSq) & 1ULL) != 0;
                     const int pawnMoves = isWhite ? (7 - pawn.rank) : pawn.rank;
                     const int kingDist = std::max(std::abs(pawn.file - (enemyKingSq % 8)),
                                                   std::abs(promoRank - (enemyKingSq / 8)));
-                    const bool pawnToMove = board.sideToMove() == (isWhite ? Color::WHITE : Color::BLACK);
+                    const bool pawnToMove = whiteToMove == isWhite;
                     if (!blocked && (pawnMoves < kingDist || (pawnMoves == kingDist && pawnToMove))) {
                         score += (relRank == 6 ? 60 : (relRank == 5 ? 35 : 20));
                     }
@@ -855,8 +1220,8 @@ int evaluateBoard(const Board& board) {
         }
         return score;
     };
-    whiteScore += pawnExtras(whitePawns, whitePawnCount, true, whitePawnFiles, blackPawnMask, blackKingSq);
-    blackScore += pawnExtras(blackPawns, blackPawnCount, false, blackPawnFiles, whitePawnMask, whiteKingSq);
+    whiteScore += pawnExtras(whitePawns, whitePawnCount, true, whitePawnFiles, pieceBits[1][0], blackKingSq);
+    blackScore += pawnExtras(blackPawns, blackPawnCount, false, blackPawnFiles, pieceBits[0][0], whiteKingSq);
 
     const auto rookExtras = [&](const std::array<int, 10>& rooks, int count,
                                 const std::array<int, 8>& ownFiles, const std::array<int, 8>& enemyFiles) {
@@ -919,345 +1284,197 @@ int evaluateBoard(const Board& board) {
     whiteScore += shield(whiteKingSq, true, whitePawnMask);
     blackScore += shield(blackKingSq, false, blackPawnMask);
 
-    // King-zone pressure (middlegame only) + hanging-piece caution (all
-    // phases): pieces attacking the enemy king earn pressure credit, but a
-    // piece that is en prise (attacked and undefended — e.g. a queen lunging
-    // at the king while a bishop covers her square) is penalised at SEE-lite
-    // exchange value even when the capture beyond the horizon. Counterplay
-    // is priced in, not just attack.
-    {
-        const std::uint64_t whiteTargetZone = blackKingSq >= 0 ? kingZoneMask(blackKingSq) : 0ULL;
-        const std::uint64_t blackTargetZone = whiteKingSq >= 0 ? kingZoneMask(whiteKingSq) : 0ULL;
-        std::uint64_t whiteAttackMask = 0;
-        std::uint64_t blackAttackMask = 0;
-        std::uint64_t whiteOccMask = 0;
-        std::uint64_t blackOccMask = 0;
-        int whiteZoneWeighted = 0;
-        int blackZoneWeighted = 0;
-        struct PieceAttackInfo {
-            int square = 0;
-            int value = 0;
-            bool isWhite = false;
-            std::uint64_t attacks = 0;
-        };
-        std::array<PieceAttackInfo, 32> allPieces{};
-        int allPieceCount = 0;
-        struct PieceInfo {
-            int square = 0;
-            int value = 0;
-            bool isWhite = false;
-        };
-        std::array<PieceInfo, 32> hangingCandidates{};
-        int hangingCount = 0;
-        // Absolute pins: a pinned piece only attacks/defends along its pin ray.
-        std::array<std::uint64_t, 64> whitePinAllowed{};
-        std::array<std::uint64_t, 64> blackPinAllowed{};
-        const auto computePins = [&](int kingSq, Color color, std::array<std::uint64_t, 64>& allowed) {
-            if (kingSq < 0) {
-                return;
-            }
-            const int kf = kingSq % 8;
-            const int kr = kingSq / 8;
-            static constexpr int kDirs[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
-            for (const auto& dir : kDirs) {
-                int candidateSq = -1;
-                for (int step = 1; step < 8; ++step) {
-                    const int f = kf + dir[0] * step;
-                    const int r = kr + dir[1] * step;
-                    if (f < 0 || f > 7 || r < 0 || r > 7) {
-                        break;
-                    }
-                    const int sq = r * 8 + f;
-                    const chess::Piece piece = board.at(chess::Square(sq));
-                    if (piece == chess::Piece::NONE) {
-                        continue;
-                    }
-                    if (candidateSq < 0) {
-                        if (piece.color() != color) {
-                            break;
-                        }
-                        candidateSq = sq;
-                        continue;
-                    }
-                    if (piece.color() == color) {
-                        break;
-                    }
-                    const bool diagonal = dir[0] != 0 && dir[1] != 0;
-                    const chess::PieceType pinner = piece.type();
-                    const bool pinnerMatches = diagonal
-                                                   ? (pinner == chess::PieceType::BISHOP || pinner == chess::PieceType::QUEEN)
-                                                   : (pinner == chess::PieceType::ROOK || pinner == chess::PieceType::QUEEN);
-                    if (pinnerMatches) {
-                        std::uint64_t mask = 0;
-                        for (int s2 = 1; s2 <= step; ++s2) {
-                            mask |= (1ULL << ((kr + dir[1] * s2) * 8 + (kf + dir[0] * s2)));
-                        }
-                        allowed[static_cast<std::size_t>(candidateSq)] = mask;
-                    }
-                    break;
-                }
-            }
-        };
-        computePins(whiteKingSq, Color::WHITE, whitePinAllowed);
-        computePins(blackKingSq, Color::BLACK, blackPinAllowed);
-        for (int sq = 0; sq < 64; ++sq) {
-            const chess::Piece piece = board.at(chess::Square(sq));
-            if (piece == chess::Piece::NONE) {
+    const auto zoneCredit = [](int weighted) {
+        int credit = std::min(120, weighted * 4);
+        if (weighted >= 8) {
+            credit += 40;
+        } else if (weighted >= 5) {
+            credit += 15;
+        }
+        return std::min(180, credit);
+    };
+    if (queenCount > 0) {
+        whiteScore += zoneCredit(whiteZoneWeighted);
+        blackScore += zoneCredit(blackZoneWeighted);
+    }
+    // Stalemate proximity vs a bare king: few escapes left is worth credit
+    // to the attacker — but only while escapes remain (0 = stalemate, a
+    // terminal draw the search scores 0 before eval ever sees it).
+    // King escape squares, computed once per side and shared by the
+    // stalemate-proximity and mate-threat terms below. Escapes: empty
+    // squares not attacked, plus attacker-occupied squares that are not
+    // defended (legal king captures).
+    const auto escapeCount = [&](int kingSq, std::uint64_t attackerMask, std::uint64_t attackerOccMask) {
+        if (kingSq < 0) {
+            return 9;
+        }
+        const std::uint64_t zone = kingZoneMask(kingSq);
+        const std::uint64_t escapes = (zone & ~occBits & ~attackerMask) | (zone & attackerOccMask & ~attackerMask);
+        return __builtin_popcountll(escapes);
+    };
+    const int blackEscapes = escapeCount(blackKingSq, whiteAttackMask, whiteOcc);
+    const int whiteEscapes = escapeCount(whiteKingSq, blackAttackMask, blackOcc);
+    // Stalemate proximity vs a bare king (the only case where stalemate
+    // can occur next move); mate threat below is excluded there so the
+    // same trapped-king feature is never credited twice.
+    const auto stalemateCredit = [&](int escapes) {
+        return escapes == 0 ? 60 : (escapes == 1 ? 35 : (escapes == 2 ? 15 : 0));
+    };
+    if (blackPieceCount == 1) {
+        whiteScore += stalemateCredit(blackEscapes);
+    }
+    if (whitePieceCount == 1) {
+        blackScore += stalemateCredit(whiteEscapes);
+    }
+    // Capable defenders: defender pieces that can actually sustain the
+    // defense — they attack an enemy pressurer square inside the zone
+    // (capture/interpose is possible), or occupy a zone square (blocking
+    // an escape line). Zone-touching attacks on empty irrelevant squares
+    // do not count.
+    const auto capableDefenders = [&](int kingSq, int defenderSide, std::uint64_t pressurerSquares) {
+        if (kingSq < 0) {
+            return 0;
+        }
+        const std::uint64_t zone = kingZoneMask(kingSq);
+        const bool defenderIsWhite = defenderSide == 0;
+        int piecesCount = 0;
+        const int count = sidePieceCount[defenderSide];
+        for (int j = 0; j < count; ++j) {
+            const PieceAttackInfo& ap = sidePieces[defenderSide][static_cast<std::size_t>(j)];
+            if (ap.square == kingSq) {
                 continue;
             }
-            const chess::PieceType type = piece.type();
-            const bool isWhite = piece.color() == Color::WHITE;
-            std::uint64_t attacks = 0;
-            int weight = 0;
-            if (type == chess::PieceType::PAWN) {
-                attacks = chess::attacks::pawn(piece.color(), chess::Square(sq)).getBits();
-                weight = 1;
-            } else if (type == chess::PieceType::KNIGHT) {
-                attacks = chess::attacks::knight(chess::Square(sq)).getBits();
-                weight = 2;
-            } else if (type == chess::PieceType::BISHOP) {
-                attacks = chess::attacks::bishop(chess::Square(sq), board.occ()).getBits();
-                weight = 2;
-            } else if (type == chess::PieceType::ROOK) {
-                attacks = chess::attacks::rook(chess::Square(sq), board.occ()).getBits();
-                weight = 3;
-            } else if (type == chess::PieceType::QUEEN) {
-                attacks = chess::attacks::queen(chess::Square(sq), board.occ()).getBits();
-                weight = 4;
-            } else if (type == chess::PieceType::KING) {
-                attacks = chess::attacks::king(chess::Square(sq)).getBits();
-                weight = 0;
-            } else {
-                continue;
-            }
-            const std::uint64_t pinMask = isWhite ? whitePinAllowed[static_cast<std::size_t>(sq)]
-                                                  : blackPinAllowed[static_cast<std::size_t>(sq)];
-            if (pinMask != 0) {
-                attacks &= pinMask;
-            }
-            if (isWhite) {
-                whiteOccMask |= (1ULL << sq);
-                whiteAttackMask |= attacks;
-                if ((attacks & whiteTargetZone) != 0) {
-                    whiteZoneWeighted += weight;
-                }
-            } else {
-                blackOccMask |= (1ULL << sq);
-                blackAttackMask |= attacks;
-                if ((attacks & blackTargetZone) != 0) {
-                    blackZoneWeighted += weight;
-                }
-            }
-            if (allPieceCount < 32) {
-                const int attackerValue = (type == chess::PieceType::KING) ? 100000 : pieceMaterial(type);
-                allPieces[static_cast<std::size_t>(allPieceCount++)] = {sq, attackerValue, isWhite, attacks};
-            }
-            if (type != chess::PieceType::PAWN && type != chess::PieceType::KING && hangingCount < 32) {
-                hangingCandidates[static_cast<std::size_t>(hangingCount++)] = {sq, pieceMaterial(type), isWhite};
-            }
-        }
-        const auto zoneCredit = [](int weighted) {
-            int credit = std::min(120, weighted * 4);
-            if (weighted >= 8) {
-                credit += 40;
-            } else if (weighted >= 5) {
-                credit += 15;
-            }
-            return std::min(180, credit);
-        };
-        if (queenCount > 0) {
-            whiteScore += zoneCredit(whiteZoneWeighted);
-            blackScore += zoneCredit(blackZoneWeighted);
-        }
-        // Stalemate proximity vs a bare king: few escapes left is worth credit
-        // to the attacker — but only while escapes remain (0 = stalemate, a
-        // terminal draw the search scores 0 before eval ever sees it).
-        // King escape squares, computed once per side and shared by the
-        // stalemate-proximity and mate-threat terms below. Escapes: empty
-        // squares not attacked, plus attacker-occupied squares that are not
-        // defended (legal king captures).
-        const auto escapeCount = [&](int kingSq, std::uint64_t attackerMask,
-                                     std::uint64_t attackerOccMask) {
-            if (kingSq < 0) {
-                return 9;
-            }
-            const std::uint64_t zone = kingZoneMask(kingSq);
-            const std::uint64_t escapes = (zone & ~board.occ().getBits() & ~attackerMask) |
-                                          (zone & attackerOccMask & ~attackerMask);
-            int count = 0;
-            std::uint64_t bits = escapes;
-            while (bits != 0) {
-                bits &= bits - 1;
-                ++count;
-            }
-            return count;
-        };
-        const int blackEscapes = escapeCount(blackKingSq, whiteAttackMask, whiteOccMask);
-        const int whiteEscapes = escapeCount(whiteKingSq, blackAttackMask, blackOccMask);
-        // Stalemate proximity vs a bare king (the only case where stalemate
-        // can occur next move); mate threat below is excluded there so the
-        // same trapped-king feature is never credited twice.
-        const auto stalemateCredit = [&](int escapes) {
-            return escapes == 0 ? 60 : (escapes == 1 ? 35 : (escapes == 2 ? 15 : 0));
-        };
-        if (blackPieceCount == 1) {
-            whiteScore += stalemateCredit(blackEscapes);
-        }
-        if (whitePieceCount == 1) {
-            blackScore += stalemateCredit(whiteEscapes);
-        }
-        // Capable defenders: defender pieces that can actually sustain the
-        // defense — they attack an enemy pressurer square inside the zone
-        // (capture/interpose is possible), or occupy a zone square (blocking
-        // an escape line). Zone-touching attacks on empty irrelevant squares
-        // do not count.
-        const auto capableDefenders = [&](int kingSq, bool defenderIsWhite, bool attackerIsWhite) {
-            if (kingSq < 0) {
-                return 0;
-            }
-            const std::uint64_t zone = kingZoneMask(kingSq);
-            // Pressurer squares: attacker pieces sitting in the zone that
-            // actually contribute zone weight (their attacks touch the zone).
-            std::uint64_t pressurerSquares = 0;
-            for (int j = 0; j < allPieceCount; ++j) {
-                const PieceAttackInfo& ap = allPieces[static_cast<std::size_t>(j)];
-                if (ap.isWhite != attackerIsWhite) {
-                    continue;
-                }
-                if (((1ULL << ap.square) & zone) != 0 && (ap.attacks & zone) != 0) {
-                    pressurerSquares |= (1ULL << ap.square);
-                }
-            }
-            int pieces = 0;
-            for (int j = 0; j < allPieceCount; ++j) {
-                const PieceAttackInfo& ap = allPieces[static_cast<std::size_t>(j)];
-                if (ap.square == kingSq || ap.isWhite != defenderIsWhite) {
-                    continue;
-                }
-                const bool attacksPressurer = (ap.attacks & pressurerSquares) != 0;
-                const bool sitsInZone = ((1ULL << ap.square) & zone) != 0;
-                // Pawn push defense: a pawn that can LEGALLY push into the zone
-                // (empty target, not pinned off the push direction; double-push
-                // from the starting rank with a clear intermediate also counts).
-                bool pawnPushIntoZone = false;
-                const chess::Piece piece = board.at(chess::Square(ap.square));
-                if (piece != chess::Piece::NONE && piece.type() == chess::PieceType::PAWN) {
-                    const int dir = defenderIsWhite ? 1 : -1;
-                    const int file = ap.square % 8;
-                    const int rank = ap.square / 8;
-                    const int oneRank = rank + dir;
-                    const std::uint64_t pinMask =
-                        defenderIsWhite ? whitePinAllowed[static_cast<std::size_t>(ap.square)]
-                                        : blackPinAllowed[static_cast<std::size_t>(ap.square)];
-                    const auto pushLegal = [&](int targetRank) {
-                        const int targetSq = targetRank * 8 + file;
-                        if (board.at(chess::Square(targetSq)) != chess::Piece::NONE) {
-                            return false;
-                        }
-                        if (pinMask != 0 && ((pinMask >> targetSq) & 1ULL) == 0) {
-                            return false;  // pinned pawn may only move along the pin ray
-                        }
-                        return ((1ULL << targetSq) & zone) != 0;
-                    };
-                    if (oneRank >= 0 && oneRank < 8 && pushLegal(oneRank)) {
+            const bool attacksPressurer = (ap.attacks & pressurerSquares) != 0;
+            const bool sitsInZone = ((1ULL << ap.square) & zone) != 0;
+            // Pawn push defense: a pawn that can LEGALLY push into the zone
+            // (empty target, not pinned off the push direction; double-push
+            // from the starting rank with a clear intermediate also counts).
+            bool pawnPushIntoZone = false;
+            if (ap.type == 0) {
+                const int dir = defenderIsWhite ? 1 : -1;
+                const int file = ap.square & 7;
+                const int rank = ap.square >> 3;
+                const int oneRank = rank + dir;
+                const std::uint64_t pinMask =
+                    ((pinnedSquares >> ap.square) & 1ULL) != 0 ? pinMaskBySquare[ap.square] : 0;
+                const auto pushLegal = [&](int targetRank) {
+                    const int targetSq = targetRank * 8 + file;
+                    if (((occBits >> targetSq) & 1ULL) != 0) {
+                        return false;
+                    }
+                    if (pinMask != 0 && ((pinMask >> targetSq) & 1ULL) == 0) {
+                        return false;  // pinned pawn may only move along the pin ray
+                    }
+                    return ((1ULL << targetSq) & zone) != 0;
+                };
+                if (oneRank >= 0 && oneRank < 8 && pushLegal(oneRank)) {
+                    pawnPushIntoZone = true;
+                } else if (oneRank >= 0 && oneRank < 8) {
+                    const int startRank = defenderIsWhite ? 1 : 6;
+                    const int twoRank = rank + 2 * dir;
+                    if (rank == startRank && twoRank >= 0 && twoRank < 8 &&
+                        ((occBits >> (oneRank * 8 + file)) & 1ULL) == 0 && pushLegal(twoRank)) {
                         pawnPushIntoZone = true;
-                    } else if (oneRank >= 0 && oneRank < 8) {
-                        const int startRank = defenderIsWhite ? 1 : 6;
-                        const int twoRank = rank + 2 * dir;
-                        if (rank == startRank && twoRank >= 0 && twoRank < 8 &&
-                            board.at(chess::Square(oneRank * 8 + file)) == chess::Piece::NONE &&
-                            pushLegal(twoRank)) {
-                            pawnPushIntoZone = true;
-                        }
                     }
                 }
-                if (attacksPressurer || sitsInZone || pawnPushIntoZone) {
-                    ++pieces;
-                }
             }
-            return pieces;
-        };
-        const int blackCapable = capableDefenders(blackKingSq, false, true);
-        const int whiteCapable = capableDefenders(whiteKingSq, true, false);
-        // Mate-threat proximity: enemy king with zero/one escape squares under
-        // heavy zone pressure is typically mated within a move or two even
-        // when the mating move itself is quiet (non-checking primer beyond
-        // the horizon). Credit it decisively so such primers are not scored
-        // as blunders next to a material grab. The credit tapers with queen
-        // presence (no hard gate: capturing the last queen must not flip a
-        // 500cp term), scales down with capable defenders (a defender who
-        // can interpose/capture the pressurer sustains the defense), and is
-        // excluded vs a bare king (stalemate term above owns that case).
-        // Scaling is computed in permille to stay monotonic at boundaries.
-        // Terminal stalemate/mate positions never reach eval — search scores
-        // them before this.
-        const auto mateThreatCredit = [&](int escapes, int weighted, int enemyPieceCount,
-                                          bool attackerHasQueen, int capableDefendersCount) {
-            if (enemyPieceCount == 1) {
-                return 0;
+            if (attacksPressurer || sitsInZone || pawnPushIntoZone) {
+                ++piecesCount;
             }
-            int base = 0;
-            if (escapes == 0 && weighted >= 6) {
-                base = 500;
-            } else if (escapes == 1 && weighted >= 8) {
-                base = 250;
+        }
+        return piecesCount;
+    };
+    // Mate-threat proximity: enemy king with zero/one escape squares under
+    // heavy zone pressure is typically mated within a move or two even
+    // when the mating move itself is quiet (non-checking primer beyond
+    // the horizon). Credit it decisively so such primers are not scored
+    // as blunders next to a material grab. The credit tapers with queen
+    // presence (no hard gate: capturing the last queen must not flip a
+    // 500cp term), scales down with capable defenders (a defender who
+    // can interpose/capture the pressurer sustains the defense), and is
+    // excluded vs a bare king (stalemate term above owns that case).
+    // Scaling is computed in permille to stay monotonic at boundaries.
+    // Terminal stalemate/mate positions never reach eval — search scores
+    // them before this.
+    const auto mateThreatCredit = [&](int escapes, int weighted, int enemyPieceCount, bool attackerHasQueen,
+                                      int capableDefendersCount) {
+        if (enemyPieceCount == 1) {
+            return 0;
+        }
+        int base = 0;
+        if (escapes == 0 && weighted >= 6) {
+            base = 500;
+        } else if (escapes == 1 && weighted >= 8) {
+            base = 250;
+        }
+        if (base == 0) {
+            return 0;
+        }
+        int permille = 1000;
+        if (!attackerHasQueen) {
+            permille /= 2;
+        }
+        if (capableDefendersCount >= 4) {
+            permille /= 2;
+        } else if (capableDefendersCount >= 2) {
+            permille = permille * 3 / 4;
+        }
+        return base * permille / 1000;
+    };
+    // Only compute capable defenders when a mate-threat credit could
+    // actually be awarded (otherwise the count is unused).
+    const bool needBlackDefenders =
+        blackPieceCount != 1 &&
+        ((blackEscapes == 0 && whiteZoneWeighted >= 6) || (blackEscapes == 1 && whiteZoneWeighted >= 8));
+    const bool needWhiteDefenders =
+        whitePieceCount != 1 &&
+        ((whiteEscapes == 0 && blackZoneWeighted >= 6) || (whiteEscapes == 1 && blackZoneWeighted >= 8));
+    const int blackCapable = needBlackDefenders ? capableDefenders(blackKingSq, 1, whitePressurers) : 0;
+    const int whiteCapable = needWhiteDefenders ? capableDefenders(whiteKingSq, 0, blackPressurers) : 0;
+    whiteScore += mateThreatCredit(blackEscapes, whiteZoneWeighted, blackPieceCount, whiteHasQueen, blackCapable);
+    blackScore += mateThreatCredit(whiteEscapes, blackZoneWeighted, whitePieceCount, blackHasQueen, whiteCapable);
+    for (int i = 0; i < hangingCount; ++i) {
+        const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
+        const bool isWhite = info.side == 0;
+        const std::uint64_t enemyMask = isWhite ? blackAttackMask : whiteAttackMask;
+        const std::uint64_t ownMask = isWhite ? whiteAttackMask : blackAttackMask;
+        const std::uint64_t sqBit = 1ULL << info.square;
+        if ((enemyMask & sqBit) == 0) {
+            continue;
+        }
+        const bool defended = (ownMask & sqBit) != 0;
+        int cheapestAttacker = 100000;
+        const int enemySide = 1 - static_cast<int>(info.side);
+        for (int t = 0; t < 5; ++t) {
+            if ((attackByType[enemySide][t] & sqBit) != 0) {
+                cheapestAttacker = kMaterialTable[static_cast<std::size_t>(t)];
+                break;
             }
-            if (base == 0) {
-                return 0;
-            }
-            int permille = 1000;
-            if (!attackerHasQueen) {
-                permille /= 2;
-            }
-            if (capableDefendersCount >= 4) {
-                permille /= 2;
-            } else if (capableDefendersCount >= 2) {
-                permille = permille * 3 / 4;
-            }
-            return base * permille / 1000;
-        };
-        whiteScore += mateThreatCredit(blackEscapes, whiteZoneWeighted, blackPieceCount, whiteHasQueen,
-                                       blackCapable);
-        blackScore += mateThreatCredit(whiteEscapes, blackZoneWeighted, whitePieceCount, blackHasQueen,
-                                       whiteCapable);
-        for (int i = 0; i < hangingCount; ++i) {
-            const PieceInfo& info = hangingCandidates[static_cast<std::size_t>(i)];
-            const std::uint64_t enemyMask = info.isWhite ? blackAttackMask : whiteAttackMask;
-            const std::uint64_t ownMask = info.isWhite ? whiteAttackMask : blackAttackMask;
-            const bool attacked = ((enemyMask >> info.square) & 1ULL) != 0;
-            if (!attacked) {
-                continue;
-            }
-            const bool defended = ((ownMask >> info.square) & 1ULL) != 0;
-            int cheapestAttacker = 100000;
-            for (int j = 0; j < allPieceCount; ++j) {
-                const PieceAttackInfo& attacker = allPieces[static_cast<std::size_t>(j)];
-                if (attacker.isWhite != info.isWhite && ((attacker.attacks >> info.square) & 1ULL) != 0) {
-                    cheapestAttacker = std::min(cheapestAttacker, attacker.value);
-                }
-            }
-            // SEE-lite (1-ply exchange): undefended pieces lose full value;
-            // defended pieces lose value minus the cheapest attacker's value
-            // (the recapture). Attack masks are pin-filtered (see computePins).
-            const int penalty = defended ? std::max(0, info.value - cheapestAttacker) : info.value;
-            if (info.isWhite) {
-                whiteScore -= penalty;
-            } else {
-                blackScore -= penalty;
-            }
+        }
+        // SEE-lite (1-ply exchange): undefended pieces lose full value;
+        // defended pieces lose value minus the cheapest attacker's value
+        // (the recapture). Attack masks are pin-filtered (see computePins).
+        const int penalty = defended ? std::max(0, info.value - cheapestAttacker) : info.value;
+        if (isWhite) {
+            whiteScore -= penalty;
+        } else {
+            blackScore -= penalty;
         }
     }
 
     int diff = whiteScore - blackScore;
+    cacheSlot.key = boardKey;
+    cacheSlot.value = diff;
     // Fifty-move proximity: as the halfmove clock approaches 100, material
     // advantages become drawish — damp the whole evaluation toward 0.
-    const int halfmove = static_cast<int>(board.halfMoveClock());
     if (halfmove >= 80) {
         const double factor = std::clamp((100 - halfmove) / 20.0, 0.0, 1.0);
         diff = static_cast<int>(std::lround(static_cast<double>(diff) * factor));
     }
     return diff;
 }
+
+
 
 int evaluateSideToMove(const Board& board) {
     const int white = evaluateBoard(board);

@@ -182,6 +182,12 @@ class MCTS {
     void ensureBoard(int index);
     Board& boardOf(int index);
     const Board& boardOf(int index) const;
+    // Rebuilds tree_ keeping only the current root's subtree (dead branches
+    // abandoned by advanceRoot otherwise accumulate for the whole game:
+    // at 256 visits a long game retains ~10^5-10^6 nodes). Exact subtree
+    // preservation — statistics, priors, proven states and boards carry
+    // over unchanged; only indices are remapped.
+    void compactTree();
     // Expands `index` (or marks it terminal) and returns the position's value from
     // its side-to-move perspective.
     float expand(int index);

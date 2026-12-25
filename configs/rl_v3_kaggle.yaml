@@ -108,13 +108,14 @@ train:
     "7": 0.0
 
 selfplay:
-  workers: 4
+  # Bench v5 (steady-state, campaign-like games/worker): 2 worker processes
+  # beat 4 (14.2k vs 12.0k inf pos/s wall @256v, batches ~188 vs ~141) and
+  # 16 in-flight games/worker already saturates batch filling at batch32 —
+  # more threads only add RAM (trees) without throughput. One worker per
+  # inference GPU (primary cuda:1, aux cuda:0) keeps both T4s fed.
+  workers: 2
   games_per_worker: 16
-  # Batching for GPU saturation (smoke at 4/8/2-workers measured mean server
-  # batch 6.7 and 1.2k inf pos/s; bench v3 at 32x16 still only reached mean
-  # batch ~25 with GPUs ~30% busy — the pipeline is latency-bound, so the
-  # fix is more in-flight work: 64 games/worker x 32 leaves/game).
-  concurrent_games: 64
+  concurrent_games: 16
   visits: 256
   batch_size: 32
   temperature_plies: 20

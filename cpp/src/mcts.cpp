@@ -733,6 +733,43 @@ void MCTS::addDirichletNoise() {
     }
 }
 
+void MCTS::compactTree() {
+    if (root_ < 0 || tree_.empty()) {
+        return;
+    }
+    // Collect the live subtree (root first so it lands at index 0).
+    std::vector<int> order;
+    order.reserve(tree_.size());
+    std::vector<int> remap(tree_.size(), -1);
+    std::vector<int> stack{root_};
+    while (!stack.empty()) {
+        const int index = stack.back();
+        stack.pop_back();
+        if (remap[index] != -1) {
+            continue;
+        }
+        remap[index] = static_cast<int>(order.size());
+        order.push_back(index);
+        for (const int child : tree_[index].children) {
+            stack.push_back(child);
+        }
+    }
+    if (order.size() == tree_.size()) {
+        return;  // nothing dead to reclaim
+    }
+    std::deque<Node> compacted;
+    for (const int oldIndex : order) {
+        Node node = std::move(tree_[oldIndex]);
+        node.parent = node.parent >= 0 ? remap[node.parent] : -1;
+        for (int& child : node.children) {
+            child = remap[child];
+        }
+        compacted.push_back(std::move(node));
+    }
+    tree_ = std::move(compacted);
+    root_ = 0;
+}
+
 bool MCTS::advanceRoot(Move move) {
     if (root_ < 0) {
         return false;
@@ -744,6 +781,12 @@ bool MCTS::advanceRoot(Move move) {
             ensureBoard(childIndex);
             tree_[childIndex].parent = -1;
             root_ = childIndex;
+            // Reclaim dead branches periodically: without this the deque
+            // grows by ~visits*children nodes every ply for the whole game
+            // (hundreds of MB per long game thread at 256 visits).
+            if (tree_.size() > 200000) {
+                compactTree();
+            }
             return true;
         }
     }

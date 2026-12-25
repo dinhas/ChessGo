@@ -655,6 +655,42 @@ TEST(mcts_advance_root_preserves_subtree_and_rejects_non_children) {
     CHECK_NEAR(mcts_detail::sumPriors(reusedStats), 1.0, 1e-5);
 }
 
+TEST(mcts_tree_compaction_preserves_state_across_long_game) {
+    // Regression: advanceRoot compacts the tree once it exceeds 200k nodes
+    // (dead branches from earlier plies). Drive a long game with big searches
+    // so compaction triggers repeatedly, checking after every re-root that
+    // the preserved subtree still describes the played position exactly and
+    // that search continues to work from the compacted tree.
+    UniformEvaluator evaluator;
+    MCTS mcts(evaluator);
+    mcts.seed(424242);
+    Game game;
+    mcts.reset(game.board());
+    int pliesPlayed = 0;
+    for (int ply = 0; ply < 40; ++ply) {
+        if (game.terminalStatus().isTerminal) {
+            break;
+        }
+        mcts.searchBatched(800, 8);
+        CHECK_EQ(mcts.rootBoard().hash(), game.board().hash());
+        const Move move = mcts.bestMove();
+        REQUIRE(move != Move(Move::NO_MOVE));
+        Board expected = game.board();
+        expected.makeMove<true>(move);
+        REQUIRE(mcts.advanceRoot(move));
+        CHECK_EQ(mcts.rootBoard().hash(), expected.hash());
+        CHECK_EQ(mcts.rootBoard().getFen(), expected.getFen());
+        REQUIRE(game.play(move));
+        ++pliesPlayed;
+    }
+    CHECK(pliesPlayed >= 30);  // game really went long enough to compact
+    if (!game.terminalStatus().isTerminal) {
+        mcts.searchBatched(200, 8);
+        CHECK(mcts.rootVisits() >= 200);
+        CHECK_EQ(mcts.rootBoard().hash(), game.board().hash());
+    }
+}
+
 TEST(mcts_seeded_search_with_noise_is_reproducible) {
     UniformEvaluator evaluator;
     MCTS a(evaluator);

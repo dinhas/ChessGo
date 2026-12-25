@@ -143,6 +143,10 @@ class QuotaReplaySampler:
         self._bucket_generations: dict[tuple[str, int], np.ndarray] = {}
         # start_type -> sorted distinct shard generations present
         self._rl_generations: dict[int, list[int]] = {}
+        # start_type -> (recent_pool, older_pool) row indices, cached per
+        # index epoch: sample_batch otherwise re-runs np.isin/flatnonzero
+        # over every RL row on every training step.
+        self._recent_pool_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self.last_batch_stats: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ shards
@@ -277,6 +281,7 @@ class QuotaReplaySampler:
             key: np.concatenate(gens) for key, (_s, _l, gens) in buckets.items()
         }
         self._rl_generations = {key: sorted(gens) for key, gens in rl_generations.items()}
+        self._recent_pool_cache = {}
         self._index_dirty = False
 
     def _recent_generations_for(self, start_type: int) -> set[int]:
@@ -344,14 +349,19 @@ class QuotaReplaySampler:
                 continue
             rl_active[key] = fractions[key]
             shard_idx, local_idx = bucket
-            recent_gens = self._recent_generations_for(start_type)
-            if len(recent_gens) == len(self._rl_generations.get(start_type, [])):
-                is_recent = np.ones(shard_idx.size, dtype=bool)
+            cached = self._recent_pool_cache.get(start_type)
+            if cached is not None and cached[0].size + cached[1].size == shard_idx.size:
+                recent_pool, older_pool = cached
             else:
-                row_gens = self._bucket_generations[(SOURCE_RL, start_type)]
-                is_recent = np.isin(row_gens, np.asarray(sorted(recent_gens), dtype=np.int64))
-            recent_pool = np.flatnonzero(is_recent)
-            older_pool = np.flatnonzero(~is_recent)
+                recent_gens = self._recent_generations_for(start_type)
+                if len(recent_gens) == len(self._rl_generations.get(start_type, [])):
+                    is_recent = np.ones(shard_idx.size, dtype=bool)
+                else:
+                    row_gens = self._bucket_generations[(SOURCE_RL, start_type)]
+                    is_recent = np.isin(row_gens, np.asarray(sorted(recent_gens), dtype=np.int64))
+                recent_pool = np.flatnonzero(is_recent)
+                older_pool = np.flatnonzero(~is_recent)
+                self._recent_pool_cache[start_type] = (recent_pool, older_pool)
             split = largest_remainder_counts(
                 want, {"recent": self.recent_fraction, "older": 1.0 - self.recent_fraction}
             )

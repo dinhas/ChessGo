@@ -130,6 +130,14 @@ class TrainConfig:
     # Fractions of every training batch; validated to sum to 1. Only used
     # when the orchestrator runs in campaign mode (state.pool_epoch >= 1);
     # legacy sessions and train_sl.py never consult them.
+    # Optional torch.compile of the training model (CUDA only; verified with
+    # a warmup forward/backward at construction and silently falls back to
+    # eager on any failure). Sampling/compile fields deliberately stay out
+    # of OPTIMIZER_CONFIG_FIELDS so strict resume is unaffected.
+    compile_model: bool = False
+    # Input tensor memory format for training ("contiguous" or
+    # "channels_last"); channels_last can help NHWC tensor-core convs.
+    memory_format: str = "contiguous"
     quota_sl_general: float = 0.14
     quota_sl_targeted: float = 0.06
     quota_rl: dict[str, float] = field(
@@ -156,6 +164,10 @@ class TrainConfig:
         if self.quota_rl is None:
             self.quota_rl = {}
         self.quota_rl = {str(key): float(value) for key, value in dict(self.quota_rl).items()}
+        if self.memory_format not in ("contiguous", "channels_last"):
+            raise ValueError(
+                f"memory_format must be 'contiguous' or 'channels_last', got {self.memory_format!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -238,6 +250,16 @@ def seed_everything(seed: int) -> np.random.Generator:
     return make_rng(seed)
 
 
+def _adapt_state_dict_for_model(model: torch.nn.Module, state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean (unprefixed) state dict for ``model``, re-prefixed when
+    the model is a ``torch.compile`` OptimizedModule (whose parameters live
+    under ``_orig_mod``). Checkpoints always store clean keys."""
+    cleaned = _strip_orig_mod_prefix(state_dict)
+    if hasattr(model, "_orig_mod"):
+        return {f"_orig_mod.{key}": value for key, value in cleaned.items()}
+    return cleaned
+
+
 def _strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """Remove the ``_orig_mod.`` prefix ``torch.compile`` adds to state-dict keys.
 
@@ -260,7 +282,7 @@ class Trainer:
         seed: int | None = None,
         model: ChessNet | None = None,
         numpy_rng: np.random.Generator | None = None,
-        memory_format: str = "contiguous",
+        memory_format: str | None = None,
         cpu_bf16: bool = False,
     ) -> None:
         self.model_config = model_config or ModelConfig()
@@ -273,9 +295,16 @@ class Trainer:
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = True
-        if memory_format not in ("contiguous", "channels_last"):
-            raise ValueError(f"memory_format must be 'contiguous' or 'channels_last', got {memory_format!r}")
-        self.memory_format = memory_format
+        # Explicit constructor argument wins; otherwise the train config's
+        # memory_format (validated in TrainConfig) applies.
+        effective_memory_format = memory_format or str(
+            getattr(self.train_config, "memory_format", "contiguous") or "contiguous"
+        )
+        if effective_memory_format not in ("contiguous", "channels_last"):
+            raise ValueError(
+                f"memory_format must be 'contiguous' or 'channels_last', got {effective_memory_format!r}"
+            )
+        self.memory_format = effective_memory_format
         self.use_channels_last = memory_format == "channels_last"
         if model is not None:
             self.model = model
@@ -284,6 +313,32 @@ class Trainer:
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
+        self.compiled_model = False
+        if bool(getattr(self.train_config, "compile_model", False)) and self.device.type == "cuda":
+            # Verify compilation with a real-shape warmup forward/backward
+            # now (construction time), not mid-training: Inductor/Triton
+            # failures, when they happen, must fall back to eager before the
+            # first optimizer step. Checkpoints keep clean keys via
+            # _strip/_adapt helpers around _orig_mod.
+            try:
+                compiled = torch.compile(self.model, mode="default")
+                planes = int(getattr(self.model, "input_planes", INPUT_PLANES))
+                warmup_batch = max(1, int(self.train_config.batch_size))
+                dummy = torch.zeros(
+                    warmup_batch, planes, 8, 8, device=self.device, dtype=torch.float32
+                )
+                if self.use_channels_last:
+                    dummy = dummy.contiguous(memory_format=torch.channels_last)
+                output = compiled(dummy)
+                warmup_loss = output.base_logits.float().mean() + output.wdl_logits.float().mean()
+                warmup_loss.backward()
+                self.model.zero_grad(set_to_none=True)
+                del dummy, output, warmup_loss
+                self.model = compiled  # type: ignore[assignment]
+                self.compiled_model = True
+            except Exception as error:  # noqa: BLE001 - eager fallback is always available
+                self.model.zero_grad(set_to_none=True)
+                print(f"torch.compile unavailable ({type(error).__name__}: {error}); using eager training")
         self.numpy_rng = (
             numpy_rng if numpy_rng is not None else make_rng(0 if seed is None else int(seed))
         )
@@ -641,15 +696,33 @@ class Trainer:
                 )
         return aux
 
+    def _stacked_loss_values(
+        self, losses: dict[str, torch.Tensor]
+    ) -> tuple[list[str], list[float]]:
+        """All loss scalars in ONE stacked host transfer (raw, unclamped).
+
+        Per-tensor ``float(t.detach().cpu())`` calls (~10 per step) each
+        forced a full device synchronization and stalled the GPU pipeline.
+        """
+        keys = list(losses.keys())
+        if not keys:
+            return keys, []
+        stacked = torch.stack([losses[key].detach().float().reshape(()) for key in keys])
+        return keys, [float(v) for v in stacked.cpu().tolist()]
+
     def _finite_metrics(self, losses: dict[str, torch.Tensor]) -> dict[str, float]:
-        out: dict[str, float] = {}
-        for name, value_tensor in losses.items():
-            value = float(value_tensor.detach().cpu())
-            out[name] = value if math.isfinite(value) else 0.0
-        return out
+        keys, values = self._stacked_loss_values(losses)
+        return {
+            key: (float(value) if math.isfinite(value) else 0.0)
+            for key, value in zip(keys, values)
+        }
 
     def _register_skipped_step(
-        self, lr_used: float, losses: dict[str, torch.Tensor], reason_metrics: dict[str, float] | None = None
+        self,
+        lr_used: float,
+        losses: dict[str, torch.Tensor],
+        reason_metrics: dict[str, float] | None = None,
+        loss_metrics: dict[str, float] | None = None,
     ) -> dict[str, float]:
         """Record an AMP-overflow skip: no global_step/history advance."""
         self.amp_skipped_steps += 1
@@ -662,7 +735,7 @@ class Trainer:
             "policy_weight_used": float(self.train_config.policy_weight),
             "value_weight_used": float(self.train_config.value_weight),
         }
-        metrics.update(self._finite_metrics(losses))
+        metrics.update(loss_metrics if loss_metrics is not None else self._finite_metrics(losses))
         if reason_metrics:
             metrics.update(reason_metrics)
         metrics.update({k: v for k, v in (reason_metrics or {}).items() if math.isfinite(v)})
@@ -738,15 +811,27 @@ class Trainer:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         losses = self._forward_losses(tensors, compute_diagnostics=compute_diagnostics)
-        if not math.isfinite(float(losses["total_loss"].detach().cpu())):
+        # One stacked transfer serves both the finite check (raw values) and
+        # the recorded metrics (non-finite clamped to 0), replacing the
+        # former ~11 synchronizing copies per step.
+        keys, raw_values = self._stacked_loss_values(losses)
+        raw_by_key = dict(zip(keys, raw_values))
+        loss_metrics = {
+            key: (value if math.isfinite(value) else 0.0) for key, value in raw_by_key.items()
+        }
+        if not math.isfinite(raw_by_key.get("total_loss", float("nan"))):
             self.optimizer.zero_grad(set_to_none=True)
-            return self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+            return self._register_skipped_step(
+                lr_used, losses, self._aux_metrics(batch), loss_metrics=loss_metrics
+            )
         self.scaler.scale(losses["total_loss"]).backward()
         stepped, grad_norm = self._clip_and_step()
         if not stepped:
-            return self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+            return self._register_skipped_step(
+                lr_used, losses, self._aux_metrics(batch), loss_metrics=loss_metrics
+            )
         return self._finish_successful_step(
-            lr_used, grad_norm, self._finite_metrics(losses), self._aux_metrics(batch)
+            lr_used, grad_norm, loss_metrics, self._aux_metrics(batch)
         )
 
     @torch.no_grad()
@@ -947,7 +1032,7 @@ class Trainer:
                     "checkpoint train_config optimizer fields do not match current config: "
                     f"{mismatches} (saved, current); retune sampling fields only, or start a fresh run"
                 )
-        self.model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+        self.model.load_state_dict(_adapt_state_dict_for_model(self.model, payload["model_state"]), strict=True)
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
@@ -1041,7 +1126,7 @@ class Trainer:
                 "init checkpoint model_config does not match current config: "
                 f"saved={saved_model_config} current={self.model_config.to_dict()}"
             )
-        self.model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+        self.model.load_state_dict(_adapt_state_dict_for_model(self.model, payload["model_state"]), strict=True)
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
@@ -1107,7 +1192,7 @@ def load_model_from_checkpoint(path: str | os.PathLike[str], device: str | torch
     if config.input_planes != inferred:
         config = _dataclass_replace(config, input_planes=inferred)
     model = build_model(config)
-    model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+    model.load_state_dict(_adapt_state_dict_for_model(model, payload["model_state"]), strict=True)
     resolved = resolve_device(device)
     model.to(resolved)
     if resolved.type == "cuda":

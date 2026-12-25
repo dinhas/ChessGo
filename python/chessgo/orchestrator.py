@@ -287,6 +287,8 @@ class SessionRunner:
         self.config_hash = config_hash(config)
         self.trainer_device = resolve_device(config.trainer_device)
         self.inference_device = resolve_device(config.inference_device)
+        aux_raw = str(getattr(config, "inference_device_aux", "") or "").strip()
+        self.inference_device_aux = resolve_device(aux_raw) if aux_raw else None
 
         for subdir in ("checkpoints", "replay", "replay_bundles", "selfplay", "eval", "runs", "verify"):
             (self.work_dir / subdir).mkdir(parents=True, exist_ok=True)
@@ -298,6 +300,7 @@ class SessionRunner:
         self.trainer: Trainer | None = None
         self.replay: ReplayBuffer | None = None
         self.server: InferenceServer | None = None
+        self.server_aux: InferenceServer | None = None
         self.gpu_sampler: _GpuSampler | None = None
 
         self.latest_checkpoint_local: Path | None = None
@@ -846,9 +849,52 @@ class SessionRunner:
         from .checkpoint_mask import mask_for_checkpoint
 
         mask = mask_for_checkpoint(str(path))
-        setter = getattr(self.server, "set_zero_planes", None)
-        if callable(setter):
-            setter(int(model_id), mask)
+        for server in (self.server, self.server_aux):
+            if server is None:
+                continue
+            setter = getattr(server, "set_zero_planes", None)
+            if callable(setter):
+                setter(int(model_id), mask)
+
+    def _servers_stats_pair(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        primary = self.server.stats() if self.server is not None else {}
+        aux = self.server_aux.stats() if self.server_aux is not None else {}
+        return primary, aux
+
+    def _combined_server_delta(
+        self,
+        before: tuple[dict[str, Any], dict[str, Any]],
+        after: tuple[dict[str, Any], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Sum per-server deltas (dual-GPU self-play); per-server detail kept."""
+        primary = _server_delta(before[0], after[0])
+        aux = _server_delta(before[1], after[1]) if before[1] or after[1] else None
+        if aux is None:
+            return primary
+        combined = dict(primary)
+        for key in ("requests", "positions", "batches", "failures"):
+            combined[key] = int(primary[key]) + int(aux[key])
+        combined["inferenceSeconds"] = round(
+            float(primary["inferenceSeconds"]) + float(aux["inferenceSeconds"]), 4
+        )
+        combined["maxBatchPositions"] = max(
+            int(primary["maxBatchPositions"]), int(aux["maxBatchPositions"])
+        )
+        seconds = float(combined["inferenceSeconds"])
+        combined["positionsPerSecond"] = (
+            round(float(combined["positions"]) / seconds, 2) if seconds > 0 else 0.0
+        )
+        combined["servers"] = [primary, aux]
+        return combined
+
+    def _register_latest_on_aux(self, local: str | Path) -> None:
+        """Mirror MODEL_LATEST onto the aux inference server (self-play only)."""
+        if self.server_aux is None:
+            return
+        self.server_aux.register_checkpoint(MODEL_LATEST, str(local))
+        self._apply_server_mask(MODEL_LATEST, local)
 
     def _start_inference_server(self) -> None:
         self.server = InferenceServer(
@@ -900,6 +946,33 @@ class SessionRunner:
             self.server.device,
             self.server.use_amp,
         )
+        # Optional aux inference server (dual-GPU self-play): a second
+        # InferenceServer on inference_device_aux serving MODEL_LATEST to
+        # half the self-play workers, so both GPUs work during the dominant
+        # self-play phase (the trainer GPU otherwise idles through it).
+        # Matches/eval stay on the primary server; the aux model is resident
+        # but idle during training (few MB VRAM alongside the trainer).
+        if (
+            self.inference_device_aux is not None
+            and self.inference_device_aux != self.inference_device
+        ):
+            self.server_aux = InferenceServer(
+                host="127.0.0.1",
+                port=0,
+                device=self.inference_device_aux,
+                amp=self.config.inference_amp,
+                max_forward_batch=self.config.max_forward_batch,
+                coalesce_seconds=self.config.coalesce_ms / 1000.0,
+                use_onnx_cpu=True,
+            )
+            self._register_latest_on_aux(self.latest_checkpoint_local)
+            self.server_aux.start()
+            self.logger.info(
+                "aux inference server listening on 127.0.0.1:%d device=%s amp=%s (self-play workers split across both)",
+                self.server_aux.port,
+                self.server_aux.device,
+                self.server_aux.use_amp,
+            )
 
     # ------------------------------------------------------------------ selfplay
     def _remaining_soft_seconds(self) -> float:
@@ -1041,7 +1114,7 @@ class SessionRunner:
                 "selfplay.games_by_type includes start types > 0 but selfplay.starts_dir is not "
                 "configured (or the pool directory is missing)"
             )
-        server_before = self.server.stats()
+        server_before = self._servers_stats_pair()
         started = time.monotonic()
         summaries: list[dict[str, Any]] = []
         by_type: dict[str, Any] = {}
@@ -1078,12 +1151,18 @@ class SessionRunner:
                         explore_fraction=float(sp.explore_fraction),
                     )
                     starts_file = str(materialized)
+                # Dual-GPU self-play: odd workers talk to the aux server.
+                worker_port = (
+                    self.server_aux.port
+                    if self.server_aux is not None and worker_id % 2 == 1
+                    else self.server.port
+                )
                 specs.append(
                     SelfPlayWorkerSpec(
                         binary=self.binaries.selfplay,
                         output_dir=type_dir,
                         host="127.0.0.1",
-                        port=self.server.port,
+                        port=worker_port,
                         model_id=MODEL_LATEST,
                         worker_id=worker_id,
                         generation=generation,
@@ -1154,7 +1233,7 @@ class SessionRunner:
 
         self._trim_sampler_rl()
         wall_seconds = time.monotonic() - started
-        inference = _server_delta(server_before, self.server.stats())
+        inference = self._combined_server_delta(server_before, self._servers_stats_pair())
         total_games = sum(int(item["games"]) for item in summaries)
         adjudicated_games = sum(int(item["adjudicated"]) for item in summaries)
         game_length_stats = {
@@ -1245,12 +1324,16 @@ class SessionRunner:
             mate_discount=sp.mate_discount,
             concurrent_games=sp.concurrent_games,
         )
-        server_before = self.server.stats()
+        # Dual-GPU self-play: odd workers talk to the aux server.
+        if self.server_aux is not None:
+            for index, spec in enumerate(specs):
+                if index % 2 == 1:
+                    spec.port = self.server_aux.port
+        server_before = self._servers_stats_pair()
         started = time.monotonic()
         summaries = run_selfplay_workers(specs)
         wall_seconds = time.monotonic() - started
-        server_after = self.server.stats()
-        inference = _server_delta(server_before, server_after)
+        inference = self._combined_server_delta(server_before, self._servers_stats_pair())
 
         total_games = sum(int(item["games"]) for item in summaries)
         total_positions = sum(int(item["positions"]) for item in summaries)
@@ -1368,6 +1451,7 @@ class SessionRunner:
         self.latest_checkpoint_global_step = int(self.trainer.global_step)
         self.server.register_checkpoint(MODEL_LATEST, str(local))
         self._apply_server_mask(MODEL_LATEST, local)
+        self._register_latest_on_aux(local)
         aggregate["checkpoint"] = remote
         aggregate["checkpointRegistered"] = True
         aggregate["policyLoss"] = aggregate.get("policy_loss")
@@ -1952,6 +2036,8 @@ class SessionRunner:
         total_train_seconds = sum(float(item["elapsedSeconds"]) for item in train_entries)
         train_non_empty = [item for item in train_entries if int(item["steps"]) > 0]
         server_stats = self.server.stats() if self.server is not None else {}
+        if self.server_aux is not None:
+            server_stats = {**server_stats, "aux": self.server_aux.stats()}
 
         report: dict[str, Any] = {
             "format": REPORT_FORMAT,
@@ -2108,5 +2194,7 @@ class SessionRunner:
         finally:
             if self.gpu_sampler is not None:
                 self.gpu_sampler.stop()
+            if self.server_aux is not None:
+                self.server_aux.stop()
             if self.server is not None:
                 self.server.stop()

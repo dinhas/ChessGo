@@ -543,8 +543,14 @@ class InferenceServer:
                 values = wdl_to_value(wdl_logits)
             else:
                 values, probabilities = model.evaluate_indices(planes, indices, legal_mask)
-            values_np = values.to("cpu", dtype=torch.float32).numpy()
-            probabilities_np = probabilities.to("cpu", dtype=torch.float32).numpy()
+            # One host transfer for value+probabilities (value becomes
+            # column 0) instead of two synchronizing copies per batch.
+            packed = torch.cat(
+                [values.to(dtype=torch.float32).unsqueeze(1), probabilities.to(dtype=torch.float32)], dim=1
+            )
+            packed_np = packed.to("cpu").numpy()
+            values_np = packed_np[:, 0]
+            probabilities_np = packed_np[:, 1:]
 
         elapsed = time.perf_counter() - start
         with self._stats_lock:
@@ -561,7 +567,8 @@ class InferenceServer:
             for legal in job.request.legal_indices:
                 count = len(legal)
                 value = float(values_np[offset])
-                policy = [float(p) for p in probabilities_np[offset, :count]]
+                # Row-wise tolist() (C loop) instead of per-element float().
+                policy = probabilities_np[offset, :count].tolist() if count else []
                 job_responses.append(EvalResponse(value=value, policy=policy))
                 offset += 1
             responses_per_job.append(job_responses)

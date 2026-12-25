@@ -129,6 +129,12 @@ class SessionConfig:
     publish_only_at_end: bool = False
     trainer_device: str = "auto"
     inference_device: str = "auto"
+    # Optional second inference server for self-play workers (e.g. the
+    # trainer's GPU: cuda:0 while inference_device=cuda:1). Self-play is the
+    # dominant phase and the trainer GPU idles through it, so workers split
+    # across both servers run both GPUs hot; during training both servers
+    # idle and the trainer owns its GPU. Empty = single inference server.
+    inference_device_aux: str = ""
     inference_amp: bool = True
     max_forward_batch: int = 512
     coalesce_ms: float = 0.5

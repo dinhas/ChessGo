@@ -45,7 +45,7 @@ void MCTS::reset(const Board& board) {
 void MCTS::reset(const Board& board, const PositionHistory& history) {
     tree_.clear();
     Node root;
-    root.board = board;
+    root.board.emplace(board);
     root.history = history;
     if (root.history.size() == 0) {
         root.history.push(board);
@@ -67,7 +67,39 @@ const Board& MCTS::rootBoard() const {
     if (root_ < 0) {
         throw std::logic_error("MCTS::rootBoard() called before reset()");
     }
-    return tree_[root_].board;
+    return boardOf(root_);
+}
+
+void MCTS::ensureBoard(int index) {
+    if (tree_[index].board.has_value()) {
+        return;
+    }
+    const int parent = tree_[index].parent;
+    if (parent < 0) {
+        throw std::logic_error("MCTS node without a materialized board has no parent");
+    }
+    ensureBoard(parent);
+    Node& node = tree_[index];
+    node.board.emplace(tree_[parent].board.value());
+    node.board.value().makeMove<true>(node.move);
+    // History snapshot is pushed at materialization time (children copy the
+    // parent's ring at creation; the current position joins it here), which
+    // yields exactly the ring the eager version built at expansion.
+    node.history.push(node.board.value());
+}
+
+Board& MCTS::boardOf(int index) {
+    ensureBoard(index);
+    return tree_[index].board.value();
+}
+
+const Board& MCTS::boardOf(int index) const {
+    // Const access is only for nodes the caller has already materialized
+    // (invariant: the root and every ancestor of a visitable node).
+    if (!tree_[index].board.has_value()) {
+        throw std::logic_error("MCTS board accessed before materialization");
+    }
+    return tree_[index].board.value();
 }
 
 bool MCTS::isRootTerminal() const {
@@ -250,8 +282,8 @@ float MCTS::expand(int index) {
         // or materialise children twice.
         return static_cast<float>(node.meanValue());
     }
-    std::vector<Move> legal = legalMoves(node.board);
-    const TerminalStatus status = terminalStatus(node.board, legal);
+    std::vector<Move> legal = legalMoves(boardOf(index));
+    const TerminalStatus status = terminalStatus(boardOf(index), legal);
 
     if (status.isTerminal) {
         node.terminal = true;
@@ -262,9 +294,9 @@ float MCTS::expand(int index) {
     }
 
     EvaluationRequest request;
-    request.board = &node.board;
+    request.board = &boardOf(index);
     request.legal = &legal;
-    request.history = &node.history;
+    request.history = &tree_[index].history;
     std::vector<EvaluationRequest> requests{request};
     std::vector<Evaluation> evaluations = evaluator_->evaluateBatch(requests);
     if (evaluations.size() != 1) {
@@ -311,15 +343,17 @@ void MCTS::expandNode(int index, const Evaluation& evaluation, const std::vector
 
     node.expanded = true;
 
-    // Materialize one child per legal move. Each child owns a copy of the board
-    // (including its move history for repetition detection) and a compact
-    // position history for the legacy neural encoder.
+    // Create one child per legal move WITHOUT copying the board into it:
+    // the overwhelming majority of children are never visited, so paying a
+    // Board copy (heap-allocated repetition history) plus makeMove per child
+    // dominated self-play CPU. The board (and the matching history snapshot)
+    // is materialized lazily by ensureBoard() on first descent/leaf/root use.
+    // The parent history ring is copied now (plain array, no allocation) so
+    // the pushed snapshot sequence matches the old eager construction.
+    const PositionHistory parentHistory = tree_[index].history;
     for (std::size_t i = 0; i < moveCount; ++i) {
         Node child;
-        child.board = node.board;
-        child.board.makeMove<true>(legal[i]);
-        child.history = node.history;
-        child.history.push(child.board);
+        child.history = parentHistory;
         child.move = legal[i];
         child.parent = index;
         child.prior = priors[i];
@@ -371,8 +405,11 @@ void MCTS::simulateBatch(int batchSize) {
             leaf.terminal = true;
             leaf.terminalValue = tree_[node].terminalValue;
         } else {
-            leaf.legal = legalMoves(tree_[node].board);
-            const TerminalStatus status = terminalStatus(tree_[node].board, leaf.legal);
+            // First touch of this node's board: materialize it (copy parent
+            // board + play the move) before movegen/terminal/encoding use.
+            Board& leafBoard = boardOf(node);
+            leaf.legal = legalMoves(leafBoard);
+            const TerminalStatus status = terminalStatus(leafBoard, leaf.legal);
             if (status.isTerminal) {
                 tree_[node].terminal = true;
                 tree_[node].terminalValue = static_cast<float>(status.resultForSideToMove);
@@ -412,7 +449,7 @@ void MCTS::simulateBatch(int batchSize) {
         evaluationNodes.push_back(leaf.node);
         evaluationLegal.push_back(leaf.legal);
         EvaluationRequest request;
-        request.board = &tree_[leaf.node].board;
+        request.board = &boardOf(leaf.node);
         request.legal = &evaluationLegal.back();
         request.history = &tree_[leaf.node].history;
         requests.push_back(request);
@@ -702,6 +739,9 @@ bool MCTS::advanceRoot(Move move) {
     }
     for (const int childIndex : tree_[root_].children) {
         if (tree_[childIndex].move == move) {
+            // The new root must own a real board (its descendants materialize
+            // from it); do this before severing the parent link.
+            ensureBoard(childIndex);
             tree_[childIndex].parent = -1;
             root_ = childIndex;
             return true;

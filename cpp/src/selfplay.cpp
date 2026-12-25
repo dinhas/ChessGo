@@ -126,9 +126,14 @@ class CoalescingEvaluator final : public BatchedEvaluator {
             }
             std::vector<std::shared_ptr<Job>> jobs{first};
             std::size_t total = first->requests.size();
-            // Brief grace period for sibling game threads to submit their
-            // batches so the merged call is actually large.
-            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            // Grace period for sibling game threads to submit their batches
+            // so the merged call is actually large. Sibling threads first
+            // spend time on CPU-side selection (movegen for their leaves);
+            // a 2ms window routinely expired before they submitted, firing
+            // the merged call with only the first job (mean server batch
+            // stayed in single digits in the Kaggle smoke). 6ms costs one
+            // small latency chunk per round but lets the batch fill.
+            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
             while (total < static_cast<std::size_t>(targetBatch_) &&
                    total < static_cast<std::size_t>(maxBatch_)) {
                 std::unique_lock<std::mutex> lock(mutex_);

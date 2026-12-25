@@ -134,7 +134,14 @@ class MCTS {
 
    private:
     struct Node {
-        Board board;
+        // Lazily materialized: a node only owns a real Board after
+        // ensureBoard() runs (when the node is first descended into, becomes
+        // a leaf, or becomes the root). Expanding a node creates ~35 child
+        // nodes, almost all never visited; eagerly copying a Board (with its
+        // heap-allocated repetition history) into every child cost an
+        // allocation + deep copy per child for no benefit. Unmaterialized
+        // children carry only their move/prior/history snapshot ring.
+        std::optional<Board> board;
         PositionHistory history;
         Move move = Move(Move::NO_MOVE);  // move that led to this node from its parent
         int parent = -1;
@@ -168,6 +175,13 @@ class MCTS {
     void recomputeProven(int index);
 
     int selectChild(int parent) const;
+    // Materializes node's board (recursively materializing ancestors first)
+    // by copying the parent board and playing node's move, then pushes the
+    // resulting snapshot onto node's history ring. No-op when already done.
+    // Invariant: the root is always materialized (reset/advanceRoot).
+    void ensureBoard(int index);
+    Board& boardOf(int index);
+    const Board& boardOf(int index) const;
     // Expands `index` (or marks it terminal) and returns the position's value from
     // its side-to-move perspective.
     float expand(int index);

@@ -79,12 +79,12 @@ train:
   policy_weight: 1.0
   grad_clip: 1.0
   amp: true
-  # torch.compile training model (warmup-verified at Trainer construction,
-  # eager fallback on failure). Fixed micro-batch shape suits Inductor.
-  # channels_last measured 15.1k samples/s vs 5.6k eager-contiguous and
-  # 0.8k compiled-contiguous on 2xT4 (bench v3) — always pair the two.
-  compile_model: true
-  memory_format: channels_last
+  # Eager contiguous training: bench measured eager 5.6k samples/s @512
+  # stably, while compiled variants swung wildly between runs (15.1k and
+  # 0.66k samples/s for compiled+channels_last in successive benches).
+  # Training is minutes of the campaign either way; stability wins.
+  compile_model: false
+  memory_format: contiguous
   replay_ratio: 3.0
   min_train_steps_per_generation: 1
   recent_fraction: 0.6

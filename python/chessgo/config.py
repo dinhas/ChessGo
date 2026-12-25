@@ -136,6 +136,12 @@ class SessionConfig:
     # idle and the trainer owns its GPU. Empty = single inference server.
     inference_device_aux: str = ""
     inference_amp: bool = True
+    # Optional torch.compile for inference models (CUDA, warmup-verified at
+    # registration with eager fallback) and NHWC channels-last inference.
+    # Both default off; the campaign YAML enables whichever the benchmark
+    # proves out.
+    inference_compile: bool = False
+    inference_channels_last: bool = False
     max_forward_batch: int = 512
     coalesce_ms: float = 0.5
     # Stop by global optimizer steps instead of generations (§8.3);

@@ -33,7 +33,7 @@ inference_device: cuda:1
 inference_device_aux: cuda:0
 inference_amp: true
 max_forward_batch: 1024
-coalesce_ms: 3.0
+coalesce_ms: 1.0
 # Stop by global optimizer steps, not generations (§8.3).
 target_global_steps: 12000
 
@@ -81,8 +81,10 @@ train:
   amp: true
   # torch.compile training model (warmup-verified at Trainer construction,
   # eager fallback on failure). Fixed micro-batch shape suits Inductor.
+  # channels_last measured 15.1k samples/s vs 5.6k eager-contiguous and
+  # 0.8k compiled-contiguous on 2xT4 (bench v3) — always pair the two.
   compile_model: true
-  memory_format: contiguous
+  memory_format: channels_last
   replay_ratio: 3.0
   min_train_steps_per_generation: 1
   recent_fraction: 0.6
@@ -109,11 +111,12 @@ selfplay:
   workers: 4
   games_per_worker: 16
   # Batching for GPU saturation (smoke at 4/8/2-workers measured mean server
-  # batch 6.7 and 1.2k inf pos/s): 32 in-flight games/worker x 16 leaves/game
-  # lets the C++ coalescer hand the server full 256-position requests.
-  concurrent_games: 32
+  # batch 6.7 and 1.2k inf pos/s; bench v3 at 32x16 still only reached mean
+  # batch ~25 with GPUs ~30% busy — the pipeline is latency-bound, so the
+  # fix is more in-flight work: 64 games/worker x 32 leaves/game).
+  concurrent_games: 64
   visits: 256
-  batch_size: 16
+  batch_size: 32
   temperature_plies: 20
   temperature: 1.0
   c_puct: 1.5

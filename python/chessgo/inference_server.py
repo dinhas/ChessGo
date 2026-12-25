@@ -73,6 +73,8 @@ class InferenceServer:
         models: dict[int, ChessNet] | None = None,
         zero_planes_by_model: dict[int, tuple[int, ...]] | None = None,
         use_onnx_cpu: bool = False,
+        use_compile: bool = False,
+        channels_last: bool = False,
     ) -> None:
         if max_forward_batch <= 0:
             raise ValueError("max_forward_batch must be positive")
@@ -87,6 +89,13 @@ class InferenceServer:
         # on the dev laptop). Any failure (onnxruntime/onnx not installed,
         # export error) falls back to eager PyTorch for that model.
         self.use_onnx_cpu = bool(use_onnx_cpu and self.device.type == "cpu")
+        # Optional torch.compile'd inference model (CUDA): eager dispatch
+        # overhead dominates at the small/medium batches self-play produces
+        # (~200-op forward); compilation is warmup-verified at registration
+        # with eager fallback. channels_last converts weights+inputs to
+        # NHWC (tensor-core friendly; measured big win for the trainer).
+        self.use_compile = bool(use_compile and self.device.type == "cuda")
+        self.use_channels_last = bool(channels_last and self.device.type == "cuda")
         self._onnx_sessions: dict[int, Any] = {}
         self._onnx_promo_bias: dict[int, torch.Tensor] = {}
         self.max_forward_batch = int(max_forward_batch)
@@ -199,7 +208,27 @@ class InferenceServer:
         if not 0 <= int(model_id) <= 0xFFFFFFFF:
             raise ValueError(f"model_id out of range: {model_id}")
         model.to(self.device)
+        if self.use_channels_last:
+            model.to(memory_format=torch.channels_last)
         model.eval()
+        if self.use_compile:
+            try:
+                compiled = torch.compile(model, dynamic=True, mode="default")
+                planes = int(getattr(model, "input_planes", INPUT_PLANES))
+                with torch.inference_mode(), self._autocast():
+                    for warmup_batch in (256, 32):
+                        dummy = torch.zeros(
+                            warmup_batch, planes, 8, 8, device=self.device, dtype=torch.float32
+                        )
+                        if self.use_channels_last:
+                            dummy = dummy.contiguous(memory_format=torch.channels_last)
+                        _ = compiled(dummy)
+                model = compiled  # type: ignore[assignment]
+            except Exception as error:  # noqa: BLE001 - eager fallback always available
+                LOGGER.warning(
+                    "torch.compile unavailable (%s: %s); using eager inference",
+                    type(error).__name__, error,
+                )
         with self._models_lock:
             self._models[int(model_id)] = model
         if self.use_onnx_cpu:
@@ -470,7 +499,10 @@ class InferenceServer:
             if self._unpack_lut_device is None:
                 self._unpack_lut_device = torch.from_numpy(_UNPACK_LUT_F32).to(self.device)
             raw_t = torch.from_numpy(np.array(raw, dtype=np.uint8, copy=True)).to(self.device, non_blocking=True)
-            return self._unpack_lut_device[raw_t.long()].reshape(raw.shape[0], input_planes, 8, 8)
+            planes = self._unpack_lut_device[raw_t.long()].reshape(raw.shape[0], input_planes, 8, 8)
+            if self.use_channels_last:
+                planes = planes.contiguous(memory_format=torch.channels_last)
+            return planes
         return torch.from_numpy(unpack_planes_batch_float32(raw, input_planes))
 
     def _evaluate_jobs(self, jobs: list[_Job]) -> list[list[EvalResponse]]:

@@ -131,9 +131,11 @@ class CoalescingEvaluator final : public BatchedEvaluator {
             // spend time on CPU-side selection (movegen for their leaves);
             // a 2ms window routinely expired before they submitted, firing
             // the merged call with only the first job (mean server batch
-            // stayed in single digits in the Kaggle smoke). 6ms costs one
-            // small latency chunk per round but lets the batch fill.
-            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+            // stayed in single digits in the Kaggle smoke). 3ms balances
+            // batch filling against per-round latency now that per-game
+            // batches (32 leaves) and in-flight games (64/worker) are large:
+            // the first job alone is a respectable server batch.
+            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
             while (total < static_cast<std::size_t>(targetBatch_) &&
                    total < static_cast<std::size_t>(maxBatch_)) {
                 std::unique_lock<std::mutex> lock(mutex_);

@@ -912,6 +912,8 @@ class SessionRunner:
             # gates it to CPU, so GPU selfplay/eval is unchanged eager
             # PyTorch on CUDA). Same fp32 graph; fallback if unavailable.
             use_onnx_cpu=True,
+            use_compile=bool(getattr(self.config, "inference_compile", False)),
+            channels_last=bool(getattr(self.config, "inference_channels_last", False)),
         )
         self.server.register_checkpoint(MODEL_LATEST, str(self.latest_checkpoint_local))
         self._apply_server_mask(MODEL_LATEST, self.latest_checkpoint_local)
@@ -964,6 +966,8 @@ class SessionRunner:
                 max_forward_batch=self.config.max_forward_batch,
                 coalesce_seconds=self.config.coalesce_ms / 1000.0,
                 use_onnx_cpu=True,
+                use_compile=bool(getattr(self.config, "inference_compile", False)),
+                channels_last=bool(getattr(self.config, "inference_channels_last", False)),
             )
             self._register_latest_on_aux(self.latest_checkpoint_local)
             self.server_aux.start()

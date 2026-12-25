@@ -14,6 +14,7 @@
 #include "chessgo/evaluator.hpp"
 #include "chessgo/replay.hpp"
 #include "chessgo/selfplay.hpp"
+#include "chessgo/starts.hpp"
 #include "test_framework.hpp"
 
 namespace chessgo::test {
@@ -378,6 +379,119 @@ TEST(selfplay_concurrent_games_match_sequential_records) {
     CHECK_EQ(summary.adjudicated + summary.checkmates + summary.stalemates + summary.insufficientMaterial +
                  summary.fiftyMoveRule + summary.threefoldRepetition,
              3);
+}
+
+TEST(starts_loader_dataset_and_spec_schemas_skip_bad_lines) {
+    selfplay_detail::TempDir temp;
+    const std::filesystem::path path = temp.dir / "starts.jsonl";
+    {
+        std::ofstream out(path);
+        // Dataset schema: startpos + prefix, expected FEN validates.
+        out << "{\"start_fen\":null,\"prefix_moves\":[\"g1f3\",\"d7d5\"],"
+               "\"expected_fen\":\"rnbqkbnr/ppp1pppp/8/3p4/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 0 2\","
+               "\"type\":2,\"source\":\"dataset:prefix\"}\n";
+        // Dataset schema: RESET start from a FEN.
+        out << "{\"start_fen\":\"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\","
+               "\"prefix_moves\":[],\"type\":2,\"source\":\"dataset:fen\"}\n";
+        // Spec schema: fen is the expected result of replaying moves.
+        out << "{\"fen\":\"rnbqkbnr/ppp1pppp/8/3p4/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 0 2\","
+               "\"moves\":[\"g1f3\",\"d7d5\"],\"type\":2,\"source\":\"spec:moves\"}\n";
+        // Terminal after replay (fool's mate): skipped, counted.
+        out << "{\"start_fen\":null,\"prefix_moves\":[\"f2f3\",\"e7e5\",\"g2g4\",\"d8h4\"],"
+               "\"type\":2,\"source\":\"terminal\"}\n";
+        // Illegal prefix move: skipped, counted.
+        out << "{\"start_fen\":null,\"prefix_moves\":[\"e2e5\"],\"type\":2,\"source\":\"illegal\"}\n";
+        // Explore-flagged copy.
+        out << "{\"start_fen\":null,\"prefix_moves\":[\"d2d4\"],\"type\":2,"
+               "\"source\":\"explore\",\"explore\":true}\n";
+    }
+
+    std::vector<StartPosition> starts;
+    const StartsLoadStats stats = loadStarts(path.string(), starts);
+    CHECK_EQ(stats.lines, 6);
+    CHECK_EQ(stats.skippedTerminal, 1);
+    CHECK_EQ(stats.skippedInvalid, 1);
+    REQUIRE(starts.size() == 4);
+    CHECK_EQ(starts[0].lineIndex, 0);
+    CHECK(!starts[0].resetClock);
+    CHECK(starts[1].resetClock);
+    CHECK_EQ(starts[1].type, 2);
+    CHECK_EQ(starts[3].source, std::string("explore"));
+    CHECK(starts[3].explore);
+    CHECK_EQ(starts[0].fen, starts[2].fen);
+}
+
+TEST(selfplay_from_starts_type_byte_determinism_and_sidecars) {
+    selfplay_detail::TempDir temp;
+    const std::filesystem::path path = temp.dir / "starts.jsonl";
+    {
+        std::ofstream out(path);
+        out << "{\"start_fen\":null,\"prefix_moves\":[\"g1f3\",\"d7d5\"],\"type\":2,"
+               "\"source\":\"dataset:prefix\"}\n";
+        out << "{\"start_fen\":\"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\","
+               "\"prefix_moves\":[],\"type\":2,\"source\":\"dataset:fen\",\"explore\":true}\n";
+    }
+    const std::vector<StartPosition> starts = loadStarts(path.string());
+
+    SelfPlayConfig config;
+    config.visits = 2;
+    config.batchSize = 2;
+    config.temperaturePlies = 0;
+    config.maxPlies = 6;
+    config.seed = 31;
+    config.generation = 4;
+    config.useNoise = false;
+    config.noisePlies = 0;
+    config.startType = 2;
+    config.writeShards = false;
+    UniformEvaluator uniform;
+    SingleEvaluatorAdapter evaluator(uniform);
+
+    SelfPlayGameResult resultA;
+    const std::vector<ReplayRecord> recordsA =
+        playSelfPlayGame(evaluator, config, 9U, 777ULL, &resultA, &starts[0]);
+    REQUIRE(!recordsA.empty());
+    for (const ReplayRecord& record : recordsA) {
+        CHECK_EQ(record.reserved, static_cast<std::uint16_t>(2));
+    }
+    CHECK_EQ(resultA.startType, 2);
+    CHECK_EQ(resultA.startIndex, 0);
+    CHECK_EQ(resultA.startSource, std::string("dataset:prefix"));
+    CHECK(!resultA.resetClock);
+
+    // Same start + seed reproduces the game bit-for-bit.
+    const std::vector<ReplayRecord> recordsB = playSelfPlayGame(evaluator, config, 9U, 777ULL, nullptr, &starts[0]);
+    CHECK(selfplay_detail::sameRecords(recordsA, recordsB));
+
+    // RESET start from FEN reports resetClock through the result.
+    SelfPlayGameResult resultC;
+    (void)playSelfPlayGame(evaluator, config, 10U, 778ULL, &resultC, &starts[1]);
+    CHECK(resultC.resetClock);
+    CHECK_EQ(resultC.startIndex, 1);
+
+    // runSelfPlay requires starts.size() == games.
+    SelfPlayConfig mismatch = config;
+    mismatch.games = 2;
+    mismatch.starts = {starts[0]};
+    CHECK_THROWS_AS(runSelfPlay(evaluator, mismatch), std::invalid_argument);
+
+    // Shard + sidecar round-trip carries the start metadata.
+    SelfPlayConfig runConfig = config;
+    runConfig.games = 2;
+    runConfig.starts = starts;
+    runConfig.workerId = 5;
+    runConfig.outputDir = temp.dir.string();
+    runConfig.writeShards = true;
+    const SelfPlaySummary summary = runSelfPlay(evaluator, runConfig);
+    CHECK_EQ(summary.games, 2);
+    const std::string sidecar = selfplay_detail::readTextFile(temp.dir / "shard_4_5_0.cgr.json");
+    CHECK(selfplay_detail::contains(sidecar, "\"startType\":2"));
+    CHECK(selfplay_detail::contains(sidecar, "\"startIndex\":0"));
+    CHECK(selfplay_detail::contains(sidecar, "\"startSource\":\"dataset:prefix\""));
+    CHECK(selfplay_detail::contains(sidecar, "\"resetClock\":false"));
+    const std::vector<ReplayRecord> shardRecords = readReplayShard((temp.dir / "shard_4_5_0.cgr").string());
+    REQUIRE(!shardRecords.empty());
+    CHECK_EQ(shardRecords[0].reserved, static_cast<std::uint16_t>(2));
 }
 
 }  // namespace chessgo::test

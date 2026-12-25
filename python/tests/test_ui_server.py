@@ -242,7 +242,7 @@ def test_new_game_during_bot_search_discards_stale_move(monkeypatch) -> None:
 def test_build_engine_command_passes_featureset() -> None:
     legacy = build_engine_command("eng", model_id=3, port=5000, featureset=56)
     assert legacy[legacy.index("--featureset") + 1] == "history56"
-    assert legacy[legacy.index("--mate-discount") + 1] == "0.99"
+    assert legacy[legacy.index("--mate-discount") + 1] == "1.0"
     current = build_engine_command("eng", model_id=4, port=5000, featureset="nohistory20")
     assert current[current.index("--featureset") + 1] == "nohistory20"
     # No featureset known -> no flag (C++ defaults to nohistory20).

@@ -90,7 +90,14 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         amp=args.amp,
         max_forward_batch=64,
-        coalesce_seconds=0.0005,
+        # UI games are played one move at a time (single sequential client),
+        # so a timed coalesce wait can only add latency (~18ms/batch on
+        # Windows); already-queued requests still coalesce in the server.
+        coalesce_seconds=0.0,
+        # ONNX CPU fast path (same fp32 graph; gated to CPU inside the
+        # server, so --device cuda is unaffected and missing
+        # onnxruntime/onnx falls back to eager PyTorch).
+        use_onnx_cpu=True,
     )
     server.start()
 

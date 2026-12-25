@@ -18,15 +18,12 @@ float sanitizedValue(float value) {
     return std::clamp(value, -1.0f, 1.0f);
 }
 
-// Scales a terminal value by mateDiscount^depth-from-root. Draws (0) are
-// unaffected; only decisive terminals (checkmate) change magnitude, so the
-// search prefers the fastest forced mate and, when losing, the slowest one.
-// Invalid discounts (non-finite, <= 0, or > 1) disable shaping.
-float discountedTerminalValue(float terminalValue, float mateDiscount, int depthFromRoot) {
-    if (!std::isfinite(mateDiscount) || mateDiscount <= 0.0f || mateDiscount >= 1.0f || depthFromRoot <= 0) {
-        return terminalValue;
-    }
-    return terminalValue * std::pow(mateDiscount, static_cast<float>(depthFromRoot));
+// Terminal values back up undiscounted: the reward is pure ±1/0
+// (docs/rl-v3-design.md §3.1/§4.4). Mate ordering is lexicographic via the
+// proven-state recurrence in MCTS::recomputeProven, never via scalar shaping.
+
+std::uint16_t cappedDist(std::uint32_t dist) noexcept {
+    return dist > 0xFFFFU ? static_cast<std::uint16_t>(0xFFFFU) : static_cast<std::uint16_t>(dist);
 }
 
 }  // namespace
@@ -85,6 +82,70 @@ double MCTS::rootValue() const {
     return root_ >= 0 ? tree_[root_].meanValue() : 0.0;
 }
 
+void MCTS::markTerminalProven(int index, const TerminalStatus& status) {
+    Node& node = tree_[index];
+    if (status.reason == TerminalReason::Checkmate) {
+        node.proven = Proven::Loss;  // side to move is checkmated
+        node.provenDist = 0;
+    } else {
+        node.proven = Proven::Draw;
+        node.provenDist = 0;
+    }
+}
+
+void MCTS::recomputeProven(int index) {
+    Node& node = tree_[index];
+    if (node.terminal) {
+        return;  // proven state was fixed at terminal classification
+    }
+    if (!node.expanded || node.children.empty()) {
+        node.proven = Proven::Unknown;
+        node.provenDist = 0;
+        return;
+    }
+    bool anyLosingChild = false;  // child Loss => this move wins for us
+    std::uint32_t minLosingDist = 0xFFFFFFFFU;
+    bool allChildrenWin = true;   // every move loses for us
+    std::uint32_t maxWinDist = 0;
+    bool allWinOrDraw = true;
+    bool anyDrawChild = false;
+    for (const int childIndex : node.children) {
+        const Node& child = tree_[childIndex];
+        switch (child.proven) {
+            case Proven::Loss:
+                anyLosingChild = true;
+                minLosingDist = std::min(minLosingDist, static_cast<std::uint32_t>(child.provenDist));
+                allChildrenWin = false;
+                allWinOrDraw = false;
+                break;
+            case Proven::Win:
+                maxWinDist = std::max(maxWinDist, static_cast<std::uint32_t>(child.provenDist));
+                break;
+            case Proven::Draw:
+                anyDrawChild = true;
+                allChildrenWin = false;
+                break;
+            case Proven::Unknown:
+                allChildrenWin = false;
+                allWinOrDraw = false;
+                break;
+        }
+    }
+    if (anyLosingChild) {
+        node.proven = Proven::Win;
+        node.provenDist = cappedDist(minLosingDist + 1);
+    } else if (allChildrenWin) {
+        node.proven = Proven::Loss;
+        node.provenDist = cappedDist(maxWinDist + 1);
+    } else if (allWinOrDraw && anyDrawChild) {
+        node.proven = Proven::Draw;
+        node.provenDist = 0;
+    } else {
+        node.proven = Proven::Unknown;
+        node.provenDist = 0;
+    }
+}
+
 int MCTS::selectChild(int parent) const {
     const Node& p = tree_[parent];
     const int parentVisits = p.visits + p.virtualLoss;
@@ -95,10 +156,9 @@ int MCTS::selectChild(int parent) const {
         std::isfinite(config_.fpuReduction) && config_.fpuReduction > 0.0f ? config_.fpuReduction : 0.0;
     const double fpuValue = std::isfinite(config_.fpuValue) ? config_.fpuValue : 0.0;
 
-    int best = -1;
-    double bestScore = -std::numeric_limits<double>::infinity();
-    for (const int childIndex : p.children) {
-        const Node& c = tree_[childIndex];
+    // PUCT score as historically defined. Virtual loss participates ONLY
+    // here (among DRAW+UNKNOWN children); it never feeds recomputeProven.
+    const auto puctScore = [&](const Node& c) {
         const int childVisits = c.visits + c.virtualLoss;
         double q = 0.0;
         if (childVisits == 0) {
@@ -111,7 +171,67 @@ int MCTS::selectChild(int parent) const {
         }
         const double u = static_cast<double>(config_.cPuct) * static_cast<double>(c.prior) * sqrtN /
                          (1.0 + static_cast<double>(childVisits));
-        const double score = q + u;
+        return q + u;
+    };
+
+    // Lexicographic proven ordering (docs/rl-v3-design.md §4.1): child Loss
+    // is a WINNING move for the parent, child Win is a LOSING move.
+    bool anyWinningChild = false;
+    bool allChildrenLosing = !p.children.empty();
+    for (const int childIndex : p.children) {
+        const Proven cp = tree_[childIndex].proven;
+        if (cp == Proven::Loss) {
+            anyWinningChild = true;
+        }
+        if (cp != Proven::Win) {
+            allChildrenLosing = false;
+        }
+    }
+
+    int best = -1;
+    if (anyWinningChild) {
+        // Restrict to winning moves; shortest mate, PUCT breaks distance ties.
+        std::uint32_t bestDist = 0xFFFFFFFFU;
+        double bestScore = -std::numeric_limits<double>::infinity();
+        for (const int childIndex : p.children) {
+            const Node& c = tree_[childIndex];
+            if (c.proven != Proven::Loss) {
+                continue;
+            }
+            const std::uint32_t dist = static_cast<std::uint32_t>(c.provenDist) + 1;
+            const double score = puctScore(c);
+            if (dist < bestDist || (dist == bestDist && score > bestScore)) {
+                bestDist = dist;
+                bestScore = score;
+                best = childIndex;
+            }
+        }
+        return best;
+    }
+    if (allChildrenLosing) {
+        // Every move is mated; delay the mate longest (tie: visits, prior).
+        std::uint32_t bestDist = 0;
+        for (const int childIndex : p.children) {
+            const Node& c = tree_[childIndex];
+            const std::uint32_t dist = static_cast<std::uint32_t>(c.provenDist) + 1;
+            if (best < 0 || dist > bestDist || (dist == bestDist && (c.visits > tree_[best].visits ||
+                (c.visits == tree_[best].visits && c.prior > tree_[best].prior)))) {
+                bestDist = dist;
+                best = childIndex;
+            }
+        }
+        return best;
+    }
+
+    // PUCT over DRAW+UNKNOWN children only: proven-LOSING moves are excluded
+    // so the budget goes into discovering WINNING/DRAW proofs instead.
+    double bestScore = -std::numeric_limits<double>::infinity();
+    for (const int childIndex : p.children) {
+        const Node& c = tree_[childIndex];
+        if (c.proven == Proven::Win) {
+            continue;
+        }
+        const double score = puctScore(c);
         if (score > bestScore) {
             bestScore = score;
             best = childIndex;
@@ -137,6 +257,7 @@ float MCTS::expand(int index) {
         node.terminal = true;
         node.terminalValue = static_cast<float>(status.resultForSideToMove);
         node.expanded = false;
+        markTerminalProven(index, status);
         return node.terminalValue;
     }
 
@@ -255,6 +376,7 @@ void MCTS::simulateBatch(int batchSize) {
             if (status.isTerminal) {
                 tree_[node].terminal = true;
                 tree_[node].terminalValue = static_cast<float>(status.resultForSideToMove);
+                markTerminalProven(node, status);
                 leaf.terminal = true;
                 leaf.terminalValue = tree_[node].terminalValue;
             }
@@ -328,8 +450,7 @@ void MCTS::simulateBatch(int batchSize) {
         }
         float value = 0.0f;
         if (leaf.terminal) {
-            const int depthFromRoot = static_cast<int>(leaf.path.size()) - 1;
-            value = discountedTerminalValue(leaf.terminalValue, config_.mateDiscount, depthFromRoot);
+            value = leaf.terminalValue;  // undiscounted ±1/0 reward (§4.4)
         } else {
             const auto it = nodeToEvaluation.find(leaf.node);
             if (it == nodeToEvaluation.end()) {
@@ -349,6 +470,10 @@ void MCTS::simulateBatch(int batchSize) {
             node.visits += 1;
             node.valueSum += static_cast<double>(backedUpValue);
             backedUpValue = -backedUpValue;
+            // Bottom-up proof recomputation along the backed-up path: the
+            // walk visits the leaf first, so children are always recomputed
+            // before their parents. Pure function of completed backups.
+            recomputeProven(current);
             current = node.parent;
         }
     }
@@ -393,6 +518,26 @@ std::vector<RootChildStats> MCTS::rootStats() const {
         s.visits = child.visits;
         s.prior = static_cast<double>(child.prior);
         s.q = -child.meanValue();  // root perspective
+        // Move projection of the child node's proven state (child Loss <=>
+        // the move wins for the root mover), distance in plies from the root.
+        switch (child.proven) {
+            case Proven::Loss:
+                s.proven = Proven::Win;
+                s.provenDist = cappedDist(static_cast<std::uint32_t>(child.provenDist) + 1);
+                break;
+            case Proven::Win:
+                s.proven = Proven::Loss;
+                s.provenDist = cappedDist(static_cast<std::uint32_t>(child.provenDist) + 1);
+                break;
+            case Proven::Draw:
+                s.proven = Proven::Draw;
+                s.provenDist = 0;
+                break;
+            case Proven::Unknown:
+                s.proven = Proven::Unknown;
+                s.provenDist = 0;
+                break;
+        }
         stats.push_back(s);
     }
     return stats;
@@ -403,16 +548,50 @@ Move MCTS::bestMove() const {
         return Move(Move::NO_MOVE);
     }
     const Node& root = tree_[root_];
+    // Lexicographic proven ordering on the root-move projection (child Loss
+    // is a WINNING move, child Win a LOSING move, child Draw a DRAW move):
+    // WINNING min-dist > DRAW most-visits > UNKNOWN most-visits >
+    // LOSING max-dist. Ties: visits, then prior, then child order.
+    const auto moveClass = [](const Node& child) {
+        switch (child.proven) {
+            case Proven::Loss:
+                return 0;  // winning move
+            case Proven::Draw:
+                return 1;
+            case Proven::Unknown:
+                return 2;
+            case Proven::Win:
+                return 3;  // losing move
+        }
+        return 2;
+    };
+    const auto isBetter = [&](const Node& candidate, const Node& currentBest) {
+        const int candidateClass = moveClass(candidate);
+        const int bestClass = moveClass(currentBest);
+        if (candidateClass != bestClass) {
+            return candidateClass < bestClass;
+        }
+        if (candidateClass == 0 &&
+            candidate.provenDist != currentBest.provenDist) {
+            return candidate.provenDist < currentBest.provenDist;  // faster mate
+        }
+        if (candidateClass == 3 &&
+            candidate.provenDist != currentBest.provenDist) {
+            return candidate.provenDist > currentBest.provenDist;  // delay the mate
+        }
+        if (candidate.visits != currentBest.visits) {
+            return candidate.visits > currentBest.visits;
+        }
+        return candidate.prior > currentBest.prior;
+    };
+
     int bestChild = -1;
     for (const int childIndex : root.children) {
         if (bestChild < 0) {
             bestChild = childIndex;
             continue;
         }
-        const Node& candidate = tree_[childIndex];
-        const Node& currentBest = tree_[bestChild];
-        if (candidate.visits > currentBest.visits ||
-            (candidate.visits == currentBest.visits && candidate.prior > currentBest.prior)) {
+        if (isBetter(tree_[childIndex], tree_[bestChild])) {
             bestChild = childIndex;
         }
     }
@@ -431,31 +610,48 @@ Move MCTS::sampleMove(float temperature, std::mt19937_64& rng) const {
         return bestMove();
     }
 
+    // Proof-adjusted support (shared with the recorded policy target via
+    // adjustedWeights in encoding.cpp): sampling happens only inside the
+    // selected proven class. With visits present the weights are
+    // visits^(1/T); a visit-less class falls back to its priors/equal split.
+    const std::vector<RootChildStats> stats = rootStats();
+    std::vector<MoveVisit> moveVisits;
+    moveVisits.reserve(stats.size());
+    for (const RootChildStats& s : stats) {
+        MoveVisit mv;
+        mv.move = s.move;
+        mv.visits = s.visits;
+        mv.prior = s.prior;
+        mv.proven = s.proven;
+        mv.provenDist = s.provenDist;
+        moveVisits.push_back(mv);
+    }
+    const std::vector<double> adjusted = adjustedWeights(moveVisits);
+    double supportVisits = 0.0;
+    for (std::size_t i = 0; i < adjusted.size(); ++i) {
+        if (adjusted[i] > 0.0) {
+            supportVisits += static_cast<double>(stats[i].visits);
+        }
+    }
+
     const double inverseTemperature = 1.0 / static_cast<double>(temperature);
     std::vector<double> weights;
     weights.reserve(root.children.size());
     double total = 0.0;
-    for (const int childIndex : root.children) {
-        const Node& child = tree_[childIndex];
-        double w = std::pow(static_cast<double>(child.visits), inverseTemperature);
+    for (std::size_t i = 0; i < stats.size(); ++i) {
+        double w = 0.0;
+        if (adjusted[i] > 0.0) {
+            if (supportVisits > 0.0) {
+                w = std::pow(static_cast<double>(stats[i].visits), inverseTemperature);
+            } else {
+                w = adjusted[i];  // priors among UNKNOWN, else equal split
+            }
+        }
         if (!std::isfinite(w) || w < 0.0) {
             w = 0.0;
         }
         weights.push_back(w);
         total += w;
-    }
-
-    if (!(total > 0.0)) {
-        // No simulations yet: sample from the (normalized) priors.
-        total = 0.0;
-        for (std::size_t i = 0; i < weights.size(); ++i) {
-            double w = static_cast<double>(tree_[root.children[i]].prior);
-            if (!std::isfinite(w) || w < 0.0) {
-                w = 0.0;
-            }
-            weights[i] = w;
-            total += w;
-        }
     }
     if (!(total > 0.0)) {
         return bestMove();

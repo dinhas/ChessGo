@@ -24,19 +24,23 @@ engine:
   name: "chessgo_engine.py"         # wrapper: inference server + real chessgo-uci
   interpreter: "python"
   # interpreter_options come BEFORE the engine name, so leave empty (the
-  # wrapper hardcodes checkpoint/binary paths; override via env vars
-  # CHESSGO_CHECKPOINT / CHESSGO_UCI / CHESSGO_DEVICE if needed).
+  # wrapper defaults to models/dec23.pt, 20-plane, with input planes
+  # 17,18,19 masked exactly as in the play UI; override via env vars
+  # CHESSGO_CHECKPOINT / CHESSGO_UCI / CHESSGO_DEVICE / CHESSGO_ZERO_PLANES).
   protocol: "uci"
   ponder: false                     # our UCI ignores ponder; keep it off (less laptop CPU)
   debug: false
 
-  # No uci_options / go_commands: the engine thinks off the game clock
-  # (chessgo-uci budgets ~remaining/30 + 75% of increment per move, capped at
-  # half the remaining time), so it uses more time early in a 5-minute blitz
-  # game and tightens up as the clock runs down instead of flagging.
-  # The bot-side `move_overhead: 2000` below is the flag safety margin.
-  # (python-chess also rejects setoption for options the engine doesn't
-  # advertise in its `uci` reply — currently only Move Overhead is offered.)
+  # Mirror the play UI exactly: fixed 200 visits per move (go nodes 200),
+  # same as the UI's default slider. lichess-bot's python-chess also sends
+  # the game clock, and chessgo-uci stops at whichever limit hits first —
+  # the clock budget (remaining/30 + 75% of increment, capped at half the
+  # remaining time) only bites late in a low-clock game, where finishing
+  # 200 visits would flag anyway. `move_overhead: 2000` below remains the
+  # flag safety margin on that clock.
+  uci_options:
+    go_commands:
+      nodes: 200
 
 abort_time: 30
 move_overhead: 2000
@@ -44,8 +48,8 @@ max_takebacks_accepted: 0
 
 challenge:
   concurrency: 1                    # one game at a time (laptop CPU)
-  accept_bot: false                 # test vs your main account only
-  preference: "human"
+  accept_bot: true                  # accept incoming challenges from bots as well as humans
+  preference: "none"                # no human/bot priority — play whoever challenges
   variants:
     - standard
   time_controls:                    # blitz fits: clock-based thinking scales down as time drops
@@ -56,10 +60,25 @@ challenge:
   min_base: 300                     # seconds: reject sub-5-minute games (5-min blitz is the floor)
   max_base: 1800                    # seconds: accept normal games up to 30-min base
   modes:
-    - casual                        # NEVER rated during testing
+    - casual
+    - rated                         # accept rated challenges too (throwaway bot account only)
 
 matchmaking:
-  allow_matchmaking: false          # don't challenge strangers while testing
+  allow_matchmaking: true           # challenge other bots when idle
+  allow_during_games: false
+  challenge_variant: "random"
+  challenge_timeout: 1               # minutes idle before creating a challenge (min 1)
+  challenge_initial_time:
+    - 300                            # 5 min base
+  challenge_increment:
+    - 2                              # +2s — comfortable for laptop CPU inference
+  opponent_min_rating: 600           # 600 is the minimum rating in lichess
+  opponent_max_rating: 2000          # rated bots up to 2000 (low preference still biases weakest)
+  opponent_rating_difference:        # empty on purpose: a value here (±that around our own
+                                     # rating) would override the absolute 600-2000 cap above
+  rating_preference: "low"           # weakest suitable bots picked ~2x as often as the strongest
+  challenge_mode: "rated"            # outgoing matchmaking challenges are rated (throwaway account)
+  challenge_filter: none
 
 greeting:
   hello: "Hi! I'm {me} (Chessgo test bot). Good luck!"

@@ -11,13 +11,14 @@
 #include "chessgo/evaluator.hpp"
 #include "chessgo/match.hpp"
 #include "chessgo/neural_client.hpp"
+#include "chessgo/starts.hpp"
 
 namespace {
 
 void printUsage(std::ostream& out) {
     out << "Usage: chessgo-match [options]\n"
-           "  --games N --visits N --batch N --c-puct F --fpu-reduction F --fpu-value F --mate-discount F --max-plies N\n"
-           "  --opening-plies N --seed N --no-swap-colors --details-out FILE\n"
+           "  --games N --visits N --batch N --c-puct F --fpu-reduction F --fpu-value F --mate-discount F(1.0) --max-plies N\n"
+           "  --opening-plies N --seed N --no-swap-colors --details-out FILE --starts-file FILE\n"
            "  --candidate KIND --opponent KIND     KIND = random|uniform|material|neural\n"
            "  --candidate-visits N --opponent-visits N\n"
            "  Neural side options (prefix --candidate- or --opponent-):\n"
@@ -87,7 +88,6 @@ struct CliOptions {
     float cPuct = 1.5f;
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
-    float mateDiscount = 1.0f;
     std::string detailsOut;
 };
 
@@ -117,7 +117,12 @@ CliOptions parseArgs(int argc, char** argv) {
         } else if (flag == "--fpu-value") {
             options.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--mate-discount") {
-            options.mateDiscount = parseFloat(requireValue(argc, argv, i, flag), flag);
+            const float value = parseFloat(requireValue(argc, argv, i, flag), flag);
+            if (value != 1.0f) {
+                throw std::invalid_argument(
+                    "--mate-discount must be 1.0: scalar mate discount removed, proven-state "
+                    "ordering replaces it (docs/rl-v3-design.md §4.4)");
+            }
         } else if (flag == "--max-plies") {
             options.config.maxPlies = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--opening-plies") {
@@ -128,6 +133,8 @@ CliOptions parseArgs(int argc, char** argv) {
             options.config.swapColors = false;
         } else if (flag == "--details-out") {
             options.detailsOut = requireValue(argc, argv, i, flag);
+        } else if (flag == "--starts-file") {
+            options.config.starts = chessgo::loadStarts(requireValue(argc, argv, i, flag));
         } else if (flag == "--candidate") {
             options.candidate.kind = requireValue(argc, argv, i, flag);
         } else if (flag == "--opponent") {
@@ -205,15 +212,13 @@ struct BuiltSide {
     chessgo::MatchSideConfig config;
 };
 
-BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuReduction, float fpuValue,
-                    float mateDiscount) {
+BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuReduction, float fpuValue) {
     BuiltSide side;
     side.config.visits = cli.visits;
     side.config.batchSize = batchSize;
     side.config.cPuct = cPuct;
     side.config.fpuReduction = fpuReduction;
     side.config.fpuValue = fpuValue;
-    side.config.mateDiscount = mateDiscount;
     if (cli.kind == "random") {
         side.config.kind = chessgo::MatchPlayerKind::Random;
         side.config.evaluator = nullptr;
@@ -247,10 +252,10 @@ BuiltSide buildSide(const SideCli& cli, int batchSize, float cPuct, float fpuRed
 int main(int argc, char** argv) {
     try {
         const CliOptions options = parseArgs(argc, argv);
-        BuiltSide candidate = buildSide(options.candidate, options.batchSize, options.cPuct, options.fpuReduction,
-                                        options.fpuValue, options.mateDiscount);
-        BuiltSide opponent = buildSide(options.opponent, options.batchSize, options.cPuct, options.fpuReduction,
-                                       options.fpuValue, options.mateDiscount);
+        BuiltSide candidate =
+            buildSide(options.candidate, options.batchSize, options.cPuct, options.fpuReduction, options.fpuValue);
+        BuiltSide opponent =
+            buildSide(options.opponent, options.batchSize, options.cPuct, options.fpuReduction, options.fpuValue);
 
         std::vector<chessgo::MatchGameResult> results;
         const chessgo::MatchSummary summary =
@@ -268,7 +273,7 @@ int main(int argc, char** argv) {
                     << ",\"plies\":" << game.plies << ",\"openingPlies\":" << game.openingPlies
                     << ",\"reason\":\"" << chessgo::toString(game.reason) << "\""
                     << ",\"adjudicated\":" << (game.adjudicated ? "true" : "false")
-                    << ",\"openingSeed\":" << game.openingSeed << "}\n";
+                    << ",\"openingSeed\":" << game.openingSeed << ",\"startIndex\":" << game.startIndex << "}\n";
             }
             if (!out) {
                 throw std::runtime_error("failed while writing details file: " + options.detailsOut);

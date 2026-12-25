@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import io
 import logging
 import queue
 import socket
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +34,22 @@ from .protocol import EvalRequest, EvalResponse, ProtocolError, read_request, se
 from .trainer import load_model_from_checkpoint, resolve_device
 
 LOGGER = logging.getLogger(__name__)
+
+
+class _OnnxExportWrap(torch.nn.Module):
+    """Export shell for ONNX: ChessNet.forward -> (base_logits, wdl_logits).
+
+    The promotion bias is a plain parameter read separately by the server,
+    so the exported graph is exactly the trunk + policy/value heads.
+    """
+
+    def __init__(self, model: ChessNet) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        output = self.model(x)
+        return output.base_logits, output.wdl_logits
 
 
 @dataclass
@@ -54,12 +72,23 @@ class InferenceServer:
         coalesce_seconds: float = 0.0005,
         models: dict[int, ChessNet] | None = None,
         zero_planes_by_model: dict[int, tuple[int, ...]] | None = None,
+        use_onnx_cpu: bool = False,
     ) -> None:
         if max_forward_batch <= 0:
             raise ValueError("max_forward_batch must be positive")
         self.host = host
         self.device = resolve_device(device)
         self.use_amp = bool(amp and self.device.type == "cuda")
+        # Optional CPU fast path: export each registered ChessNet to ONNX
+        # (fp32, same weights/graph) and evaluate with ONNX Runtime's CPU
+        # kernels instead of eager PyTorch. Semantics are unchanged — same
+        # trunk/heads, same gather/softmax/WDL tail below; only the kernel
+        # implementations differ (measured ~1.9x forward speed at batch 4
+        # on the dev laptop). Any failure (onnxruntime/onnx not installed,
+        # export error) falls back to eager PyTorch for that model.
+        self.use_onnx_cpu = bool(use_onnx_cpu and self.device.type == "cpu")
+        self._onnx_sessions: dict[int, Any] = {}
+        self._onnx_promo_bias: dict[int, torch.Tensor] = {}
         self.max_forward_batch = int(max_forward_batch)
         self.coalesce_seconds = max(0.0, float(coalesce_seconds))
 
@@ -128,6 +157,44 @@ class InferenceServer:
         with self._models_lock:
             return self._zero_planes_by_model.get(int(model_id), ())
 
+    def _create_onnx_session(self, model: ChessNet) -> tuple[Any, torch.Tensor] | None:
+        """Export ``model`` to an in-memory ONNX session, or None on failure."""
+        try:
+            import onnxruntime as ort
+
+            wrapper = _OnnxExportWrap(model)
+            wrapper.eval()
+            planes = int(getattr(model, "input_planes", INPUT_PLANES))
+            dummy = torch.zeros(1, planes, 8, 8, dtype=torch.float32)
+            buffer = io.BytesIO()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                torch.onnx.export(
+                    wrapper,
+                    dummy,
+                    buffer,
+                    input_names=["x"],
+                    output_names=["base_logits", "wdl_logits"],
+                    dynamic_axes={"x": {0: "B"}, "base_logits": {0: "B"}, "wdl_logits": {0: "B"}},
+                    opset_version=17,
+                    dynamo=False,
+                )
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = max(1, int(torch.get_num_threads()))
+            options.inter_op_num_threads = 1
+            options.log_severity_level = 3
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            session = ort.InferenceSession(
+                buffer.getvalue(),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+            promo = model.promo_bias.detach().to(dtype=torch.float32).clone()
+            return session, promo
+        except Exception as error:  # noqa: BLE001 - eager fallback is always available
+            LOGGER.warning("ONNX CPU export unavailable (%s: %s); using eager PyTorch", type(error).__name__, error)
+            return None
+
     def register_model(self, model_id: int, model: ChessNet) -> None:
         if not 0 <= int(model_id) <= 0xFFFFFFFF:
             raise ValueError(f"model_id out of range: {model_id}")
@@ -135,6 +202,15 @@ class InferenceServer:
         model.eval()
         with self._models_lock:
             self._models[int(model_id)] = model
+        if self.use_onnx_cpu:
+            created = self._create_onnx_session(model)
+            if created is not None:
+                session, promo = created
+                with self._models_lock:
+                    # The model may have been replaced/removed during export.
+                    if self._models.get(int(model_id)) is model:
+                        self._onnx_sessions[int(model_id)] = session
+                        self._onnx_promo_bias[int(model_id)] = promo
 
     def register_checkpoint(self, model_id: int, path: str) -> ChessNet:
         model = load_model_from_checkpoint(path, self.device)
@@ -149,6 +225,13 @@ class InferenceServer:
         with self._models_lock:
             self._models.pop(int(model_id), None)
             self._zero_planes_by_model.pop(int(model_id), None)
+            self._onnx_sessions.pop(int(model_id), None)
+            self._onnx_promo_bias.pop(int(model_id), None)
+
+    def using_onnx_cpu(self, model_id: int) -> bool:
+        """True when ``model_id`` is served by the ONNX CPU fast path."""
+        with self._models_lock:
+            return int(model_id) in self._onnx_sessions
 
     def model_ids(self) -> list[int]:
         with self._models_lock:
@@ -444,8 +527,22 @@ class InferenceServer:
         indices = torch.from_numpy(index_np).to(self.device)
         legal_mask = torch.from_numpy(mask_np).to(self.device)
 
+        onnx_session = self._onnx_sessions.get(model_id) if self.use_onnx_cpu else None
         with torch.inference_mode(), self._autocast():
-            values, probabilities = model.evaluate_indices(planes, indices, legal_mask)
+            if onnx_session is not None:
+                # Same fp32 graph as ChessNet.forward via ONNX Runtime;
+                # the gather/softmax/WDL tail below is identical to
+                # ChessNet.evaluate_indices.
+                planes_np = np.ascontiguousarray(planes.numpy(), dtype=np.float32)
+                base_np, wdl_np = onnx_session.run(None, {"x": planes_np})
+                base_logits = torch.from_numpy(np.ascontiguousarray(base_np, dtype=np.float32))
+                wdl_logits = torch.from_numpy(np.ascontiguousarray(wdl_np, dtype=np.float32))
+                logits = gather_action_logits(base_logits, self._onnx_promo_bias[model_id], indices)
+                logits = logits.masked_fill(~legal_mask, float("-inf"))
+                probabilities = torch.nan_to_num(torch.softmax(logits, dim=-1), nan=0.0)
+                values = wdl_to_value(wdl_logits)
+            else:
+                values, probabilities = model.evaluate_indices(planes, indices, legal_mask)
             values_np = values.to("cpu", dtype=torch.float32).numpy()
             probabilities_np = probabilities.to("cpu", dtype=torch.float32).numpy()
 

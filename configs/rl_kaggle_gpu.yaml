@@ -17,9 +17,15 @@
 # the HF/local manifest is the single commit point for session state.
 #
 # Reward: self-play games are decisive only by checkmate (no resignation).
-# MCTS terminal mate values are discounted by mate_discount**plies_from_root
-# (0.99): faster mates score higher, losses are delayed. Eval matches at the
-# self-play visit budget use the same discount.
+# Terminal values back up undiscounted (pure ±1/0); mate ordering is
+# lexicographic proven-state ordering inside MCTS — shortest proven mate
+# wins, proven draws beat unproven lines, provably-losing moves are never
+# played while an alternative exists (docs/rl-v3-design.md §4). The legacy
+# mate_discount fields below must stay 1.0 (hard error otherwise).
+# v3 fine-tuning: history_unmask zeroes the untrained stem slices for
+# planes 17-19 at warm-start so RL learns them from real game history
+# (docs/rl-v3-design.md §4.3); checkpoints declare inference_zero_planes []
+# (unmasked) from generation 0.
 name: rl_kaggle_gpu
 seed: 20261219
 max_generations: 1000
@@ -82,6 +88,11 @@ train:
   # train). Decisive (checkmate) games always carry full weight.
   adjudicated_value_weight: 0.0
   init_checkpoint: ""    # set via --set train.init_checkpoint=...
+  # RL v3 (§4.3/§6.3): SL-reservoir rows (once source-tagged batches land)
+  # train policy only; the value head learns from terminal RL outcomes.
+  sl_value_weight: 0.0
+  inference_zero_planes: []
+  history_unmask: true
 
 selfplay:
   workers: 4
@@ -100,7 +111,7 @@ selfplay:
   dirichlet_epsilon: 0.25
   fpu_reduction: 0.15
   fpu_value: 0.0
-  mate_discount: 0.99
+  mate_discount: 1.0
   max_plies: 512
   timeout_seconds: 3600.0
 
@@ -114,7 +125,7 @@ eval:
   c_puct: 1.5
   fpu_reduction: 0.15
   fpu_value: 0.0
-  mate_discount: 0.99
+  mate_discount: 1.0
   max_plies: 256
   opening_plies: 4
   seed: 9001

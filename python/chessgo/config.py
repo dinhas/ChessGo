@@ -37,11 +37,24 @@ class SelfPlaySettings:
     # (0.0 preserves the historical neutral-Q behaviour).
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
-    # Terminal mate values backed up in MCTS are scaled by
-    # mate_discount**plies_from_root (1.0 = off; see MctsConfig).
-    mate_discount: float = 0.99
+    # Deprecated scalar mate discount: must be exactly 1.0. Terminal values
+    # back up undiscounted; mate ordering is lexicographic proven-state
+    # ordering in MCTS (docs/rl-v3-design.md §4.4).
+    mate_discount: float = 1.0
     max_plies: int = 512
     timeout_seconds: float = 900.0
+    # RL v3 per-type self-play (docs/rl-v3-design.md §5/§8.1/§11). Empty
+    # games_by_type = legacy uniform worker loop. Keys are start-type names
+    # (startpos/opening/sharp/worse/conversion/endgame/history/phaseb);
+    # visits_by_type overrides ``visits`` per type ({} = visits for all).
+    games_by_type: dict[str, int] = field(default_factory=dict)
+    visits_by_type: dict[str, int] = field(default_factory=dict)
+    # Directory holding starts_type_{1..7}.jsonl pool files (dataset schema,
+    # see DATASET.md). Type 0 (startpos) has no file by design.
+    starts_dir: str = ""
+    # Share of types 2-6 games flagged as temperature-exploration copies by
+    # the pool manager (§5.4); 0 disables exploration copies.
+    explore_fraction: float = 0.2
 
 
 @dataclass
@@ -68,8 +81,20 @@ class EvalSettings:
     promote_beta: float = 0.05
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
-    mate_discount: float = 0.99
+    mate_discount: float = 1.0
     timeout_seconds: float = 900.0
+    # RL v3 gates (docs/rl-v3-design.md §8.4/§10.2/§11). "legacy" preserves
+    # the SPRT vs-random/vs-champion blocks exactly; "rl_v3" runs the gate
+    # looks at look_steps (global steps) against champion + frozen anchor.
+    gates_mode: str = "legacy"
+    anchor_checkpoint: str = ""
+    look_steps: list[int] = field(default_factory=list)
+    suite_dir: str = ""
+    ece_file: str = ""
+    starts_file: str = ""
+    sf_path: str = ""
+    sf_sha256: str = ""
+    sf_nodes: int = 0
 
 
 @dataclass
@@ -80,6 +105,16 @@ class StateSettings:
     hf_repo_type: str = "dataset"
     max_replay_positions: int = 2_000_000
     verify_restore: bool = True
+    # RL v3 campaign state (docs/rl-v3-design.md §6/§11). pool_epoch 0 =
+    # legacy session (no reservoir/quarantine); >= 1 enables the quota
+    # sampler, source-tagged manifest entries and SL reservoir seeding.
+    pool_epoch: int = 0
+    sl_seed_dir: str = ""
+    sl_targeted_dir: str = ""
+    sl_seed_max_positions: int = 1_000_000
+    # Optional directory of probe generation-0 shards (rl_probe.py output)
+    # seeded once at fresh init and counted in the first generation (§6.5).
+    probe_seed_dir: str = ""
 
 
 @dataclass
@@ -97,6 +132,9 @@ class SessionConfig:
     inference_amp: bool = True
     max_forward_batch: int = 512
     coalesce_ms: float = 0.5
+    # Stop by global optimizer steps instead of generations (§8.3);
+    # 0 = legacy max_generations behaviour.
+    target_global_steps: int = 0
     state: StateSettings = field(default_factory=StateSettings)
     model: ModelConfig = field(default_factory=ModelConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
@@ -149,7 +187,7 @@ def _build_dataclass(cls: type, data: dict[str, Any], path: str) -> Any:
     return cls(**kwargs)
 
 
-def config_from_dict(data: dict[str, Any] | None) -> SessionConfig:
+def config_from_dict(data: dict[str, Any] | None, *, _validate: bool = True) -> SessionConfig:
     data = data or {}
     if not isinstance(data, dict):
         raise ValueError("config root must be a mapping")
@@ -166,7 +204,8 @@ def config_from_dict(data: dict[str, Any] | None) -> SessionConfig:
                 eval_data[canonical] = eval_data.pop(alias)
         data["eval"] = eval_data
     config = _build_dataclass(SessionConfig, data, "")
-    validate_config(config)
+    if _validate:
+        validate_config(config)
     return config
 
 
@@ -207,9 +246,14 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         if not isinstance(loaded, dict):
             raise ValueError(f"config file {path} must contain a YAML mapping")
         raw = loaded
-    config = config_from_dict(raw)
+    # Overrides must be able to rescue a base file that is only valid once
+    # they're applied (e.g. rl_v3 gates_mode needs eval.anchor_checkpoint
+    # from --set), so validate after overrides, not before.
+    config = config_from_dict(raw, _validate=False)
     if overrides:
         config = apply_overrides(config, overrides)
+    else:
+        validate_config(config)
     return config
 
 
@@ -253,10 +297,32 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("invalid selfplay Dirichlet settings")
     if not math.isfinite(sp.fpu_reduction) or sp.fpu_reduction < 0 or not math.isfinite(sp.fpu_value):
         raise ValueError("invalid selfplay FPU settings")
-    if not math.isfinite(sp.mate_discount) or not 0 < sp.mate_discount <= 1:
-        raise ValueError("selfplay.mate_discount must be in (0, 1]")
+    if not math.isfinite(sp.mate_discount) or sp.mate_discount != 1.0:
+        raise ValueError(
+            "selfplay.mate_discount must be 1.0: scalar mate discount removed, "
+            "proven-state ordering replaces it (docs/rl-v3-design.md §4.4)"
+        )
     if sp.timeout_seconds <= 0:
         raise ValueError("selfplay timeout_seconds must be > 0")
+    if config.target_global_steps < 0:
+        raise ValueError("target_global_steps must be >= 0")
+    _known_type_names = {"startpos", "opening", "sharp", "worse", "conversion", "endgame", "history", "phaseb"}
+    if not isinstance(sp.games_by_type, dict):
+        raise ValueError("selfplay.games_by_type must be a mapping")
+    for type_name, games in sp.games_by_type.items():
+        if type_name not in _known_type_names:
+            raise ValueError(f"selfplay.games_by_type key {type_name!r} is not a known start type")
+        if isinstance(games, bool) or not isinstance(games, int) or games < 0:
+            raise ValueError("selfplay.games_by_type values must be non-negative ints")
+    if not isinstance(sp.visits_by_type, dict):
+        raise ValueError("selfplay.visits_by_type must be a mapping")
+    for type_name, visits in sp.visits_by_type.items():
+        if type_name not in _known_type_names:
+            raise ValueError(f"selfplay.visits_by_type key {type_name!r} is not a known start type")
+        if isinstance(visits, bool) or not isinstance(visits, int) or visits < 1:
+            raise ValueError("selfplay.visits_by_type values must be positive ints")
+    if not (math.isfinite(sp.explore_fraction) and 0 <= sp.explore_fraction <= 1):
+        raise ValueError("selfplay.explore_fraction must be in [0, 1]")
 
     if ev.every_generations < 1:
         raise ValueError("eval.every_generations must be >= 1")
@@ -282,10 +348,28 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("eval.promote_alpha + eval.promote_beta must be < 1 for SPRT")
     if not math.isfinite(ev.fpu_reduction) or ev.fpu_reduction < 0 or not math.isfinite(ev.fpu_value):
         raise ValueError("invalid eval FPU settings")
-    if not math.isfinite(ev.mate_discount) or not 0 < ev.mate_discount <= 1:
-        raise ValueError("eval.mate_discount must be in (0, 1]")
+    if not math.isfinite(ev.mate_discount) or ev.mate_discount != 1.0:
+        raise ValueError(
+            "eval.mate_discount must be 1.0: scalar mate discount removed, "
+            "proven-state ordering replaces it (docs/rl-v3-design.md §4.4)"
+        )
     if ev.timeout_seconds <= 0:
         raise ValueError("eval.timeout_seconds must be > 0")
+    if ev.gates_mode not in ("legacy", "rl_v3"):
+        raise ValueError("eval.gates_mode must be 'legacy' or 'rl_v3'")
+    if ev.gates_mode == "rl_v3" and not ev.anchor_checkpoint:
+        raise ValueError("eval.anchor_checkpoint is required when eval.gates_mode='rl_v3'")
+    if not isinstance(ev.look_steps, (list, tuple)):
+        raise ValueError("eval.look_steps must be a list of ints")
+    previous_look = 0
+    for look in ev.look_steps:
+        if isinstance(look, bool) or not isinstance(look, int) or look <= previous_look:
+            raise ValueError("eval.look_steps must be strictly increasing positive ints")
+        if config.target_global_steps > 0 and look > config.target_global_steps:
+            raise ValueError("eval.look_steps entries must be <= target_global_steps")
+        previous_look = look
+    if ev.sf_nodes < 0:
+        raise ValueError("eval.sf_nodes must be >= 0")
 
     if tr.batch_size < 1 or tr.min_train_steps_per_generation < 1:
         raise ValueError("train.batch_size and train.min_train_steps_per_generation must be >= 1")
@@ -315,6 +399,29 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("train.adam_eps must be > 0")
     if tr.gradient_accumulation_steps < 1:
         raise ValueError("train.gradient_accumulation_steps must be >= 1")
+    if not (math.isfinite(getattr(tr, "sl_value_weight", 1.0)) and 0 <= tr.sl_value_weight <= 1):
+        raise ValueError("train.sl_value_weight must be in [0, 1]")
+    for plane in getattr(tr, "inference_zero_planes", ()) or ():
+        if not isinstance(plane, int) or isinstance(plane, bool) or not 0 <= plane < md.input_planes:
+            raise ValueError("train.inference_zero_planes entries must be ints in [0, input_planes)")
+    quota_total = float(getattr(tr, "quota_sl_general", 0.14)) + float(getattr(tr, "quota_sl_targeted", 0.06))
+    quota_rl = getattr(tr, "quota_rl", {}) or {}
+    if not isinstance(quota_rl, dict):
+        raise ValueError("train.quota_rl must be a mapping of start-type strings to fractions")
+    for type_key, fraction in quota_rl.items():
+        if str(type_key) not in {"0", "1", "2", "3", "4", "5", "6", "7"}:
+            raise ValueError(f"train.quota_rl key {type_key!r} is not a start type 0..7")
+        if isinstance(fraction, bool) or not math.isfinite(float(fraction)) or not 0 <= float(fraction) <= 1:
+            raise ValueError("train.quota_rl values must be in [0, 1]")
+        quota_total += float(fraction)
+    for quota_name, quota_value in (
+        ("quota_sl_general", getattr(tr, "quota_sl_general", 0.14)),
+        ("quota_sl_targeted", getattr(tr, "quota_sl_targeted", 0.06)),
+    ):
+        if not math.isfinite(float(quota_value)) or not 0 <= float(quota_value) <= 1:
+            raise ValueError(f"train.{quota_name} must be in [0, 1]")
+    if abs(quota_total - 1.0) > 1e-6:
+        raise ValueError("train batch quotas (sl-general + sl-targeted + rl types) must sum to 1.0")
 
     if md.channels < 1 or md.blocks < 0 or md.embedding < 1:
         raise ValueError("invalid model channels/blocks/embedding")
@@ -327,3 +434,7 @@ def validate_config(config: SessionConfig) -> None:
         raise ValueError("state.hf_repo_type must be 'dataset' or 'model'")
     if st.max_replay_positions < 0:
         raise ValueError("state.max_replay_positions must be >= 0")
+    if st.pool_epoch < 0:
+        raise ValueError("state.pool_epoch must be >= 0")
+    if st.sl_seed_max_positions < 0:
+        raise ValueError("state.sl_seed_max_positions must be >= 0")

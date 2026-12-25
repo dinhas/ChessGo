@@ -217,8 +217,12 @@ def test_replay_v3_record_crc_reserved_and_reader_validation(tmp_path) -> None:
     with pytest.raises(ReplayFormatError, match="record checksum"):
         read_replay_shard(stale)
 
-    # Reserved field must be zero even with valid shard and record CRCs.
-    reserved = rewrite_with_crcs(lambda buf: buf.__setitem__(64 + 302, 1))
+    # Reserved carries the RL start type (§5.1): 1 is valid with refreshed
+    # CRCs and round-trips; values above 7 are rejected on read.
+    typed = rewrite_with_crcs(lambda buf: buf.__setitem__(64 + 302, 1))
+    _, typed_records = read_replay_shard(typed)
+    assert int(typed_records["reserved"][0]) == 1
+    reserved = rewrite_with_crcs(lambda buf: buf.__setitem__(64 + 302, 8))
     with pytest.raises(ReplayFormatError, match="reserved"):
         read_replay_shard(reserved)
 

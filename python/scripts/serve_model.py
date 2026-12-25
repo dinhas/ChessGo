@@ -72,10 +72,19 @@ def main(argv: list[str] | None = None) -> int:
         amp=args.amp,
         max_forward_batch=args.max_forward_batch,
         coalesce_seconds=args.coalesce_ms / 1000.0,
+        # CPU-only ONNX fast path (gated inside the server; CUDA unchanged).
+        use_onnx_cpu=True,
     )
+    from chessgo.checkpoint_mask import mask_for_checkpoint
+
     for model_id, path in sorted(models.items()):
         server.register_checkpoint(model_id, path)
-        LOGGER.info("registered model_id=%d from %s", model_id, path)
+        # RL v3 (§4.3): per-checkpoint declared inference mask (legacy SL
+        # checkpoints mask 17-19; RL-fine-tuned ones declare []).
+        mask = mask_for_checkpoint(path)
+        if mask:
+            server.set_zero_planes(model_id, mask)
+        LOGGER.info("registered model_id=%d from %s (zero_planes=%s)", model_id, path, list(mask))
     server.start()
     print(json.dumps({"listening": f"{args.host}:{server.port}", "models": sorted(models)}), flush=True)
 

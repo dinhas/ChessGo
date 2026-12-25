@@ -364,7 +364,8 @@ def test_trainer_checkpoint_save_load_resume(tmp_path) -> None:
     metadata = read_checkpoint_metadata(checkpoint)
     assert metadata["generation"] == 3
     assert metadata["global_step"] == 4
-    assert metadata["extra"] == {"note": "test"}
+    # save_checkpoint merges the declared inference mask (RL v3 §4.3).
+    assert metadata["extra"] == {"note": "test", "inference_zero_planes": []}
     assert metadata["model_config"] == model_cfg.to_dict()
 
     # Eval-mode loader returns same weights.

@@ -162,4 +162,37 @@ TEST(match_edge_cases_and_invalid_configuration) {
     CHECK_THROWS_AS(playMatchGame(broken, randomSide, badConfig, 0), std::invalid_argument);
 }
 
+TEST(match_starts_file_pair_sharing_and_exhaustion) {
+    MatchSideConfig randomSide;
+    randomSide.kind = MatchPlayerKind::Random;
+
+    StartPosition start;
+    start.game = Game("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3");
+    start.lineIndex = 7;
+    start.type = 2;
+
+    MatchConfig config;
+    config.games = 2;
+    config.maxPlies = 6;
+    config.randomOpeningPlies = 0;
+    config.seed = 41;
+    config.swapColors = true;
+    config.starts = {start};
+
+    std::vector<MatchGameResult> results;
+    const MatchSummary summary = runMatch(randomSide, randomSide, config, &results);
+    CHECK_EQ(summary.games, 2);
+    REQUIRE(results.size() == 2);
+    // Colour-swapped pair shares one start; candidate colours differ.
+    CHECK_EQ(results[0].startIndex, 7);
+    CHECK_EQ(results[1].startIndex, 7);
+    CHECK(results[0].candidateIsWhite != results[1].candidateIsWhite);
+    CHECK(results[0].plies >= 1 && results[0].plies <= 6);
+
+    // Exhaustion is a hard error, never a silent reuse.
+    MatchConfig exhausted = config;
+    exhausted.games = 4;
+    CHECK_THROWS_AS(runMatch(randomSide, randomSide, exhausted), std::runtime_error);
+}
+
 }  // namespace chessgo::test

@@ -35,7 +35,7 @@ import contextlib
 import math
 import os
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,52 @@ class TrainConfig:
     # resets optimizer, AMP scaler, LR schedule and global step). Deliberately
     # excluded from OPTIMIZER_CONFIG_FIELDS so strict RL resume is unaffected.
     init_checkpoint: str = ""
+    # RL v3 reward/data path (docs/rl-v3-design.md §4.3/§6.3). All default to
+    # legacy behaviour: SL batches keep full value weight, checkpoints carry
+    # no inference-time plane mask, warm-starts keep their stem untouched.
+    # ``sl_value_weight`` multiplies the value loss of SL-source rows
+    # (source 1/2) so reservoir rows train policy only when set to 0.
+    sl_value_weight: float = 1.0
+    # Planes zeroed at inference for checkpoints trained under this config
+    # (recorded in checkpoint ``extra`` by save_checkpoint; metadata takes
+    # precedence over the legacy filename/source mask rule).
+    inference_zero_planes: tuple[int, ...] = ()
+    # When true, a weights-only warm-start additionally zeroes the stem
+    # slices for planes 17-19 (halfmove/twofold/threefold) so RL fine-tuning
+    # starts history-blind-equivalent and learns them from real game history
+    # instead of feeding never-trained inputs (applied in
+    # Trainer.load_weights_only(zero_input_planes=...) by the orchestrator).
+    history_unmask: bool = False
+    # Batch quotas for the RL v3 quota sampler (docs/rl-v3-design.md §6.2).
+    # Fractions of every training batch; validated to sum to 1. Only used
+    # when the orchestrator runs in campaign mode (state.pool_epoch >= 1);
+    # legacy sessions and train_sl.py never consult them.
+    quota_sl_general: float = 0.14
+    quota_sl_targeted: float = 0.06
+    quota_rl: dict[str, float] = field(
+        default_factory=lambda: {
+            "0": 0.24, "1": 0.16, "2": 0.12, "3": 0.08,
+            "4": 0.08, "5": 0.08, "6": 0.04, "7": 0.0,
+        }
+    )
+
+    def __post_init__(self) -> None:
+        # Configs/checkpoints may carry a JSON list; normalise to a tuple so
+        # config-hash and strict-resume comparisons are representation-stable.
+        # Strictly typed (audit bug B1): a string like "17" or a bool must be
+        # rejected here rather than silently coerced to planes (1, 7)/(1,).
+        planes = self.inference_zero_planes or ()
+        if isinstance(planes, (str, bytes)) or not isinstance(planes, (list, tuple)):
+            raise ValueError("inference_zero_planes must be a list/tuple of ints")
+        normalized: list[int] = []
+        for plane in planes:
+            if isinstance(plane, bool) or not isinstance(plane, int):
+                raise ValueError("inference_zero_planes entries must be ints")
+            normalized.append(plane)
+        self.inference_zero_planes = tuple(normalized)
+        if self.quota_rl is None:
+            self.quota_rl = {}
+        self.quota_rl = {str(key): float(value) for key, value in dict(self.quota_rl).items()}
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -357,9 +403,11 @@ class Trainer:
         legal_move_index: torch.Tensor,
         legal_move_count: torch.Tensor,
         flags: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
         policy_weight: float = 1.0,
         value_weight: float = 1.0,
         adjudicated_value_weight: float = 0.0,
+        sl_value_weight: float = 1.0,
         compute_diagnostics: bool = True,
     ) -> dict[str, torch.Tensor]:
         base_logits, promo_bias, wdl_logits = output
@@ -468,6 +516,25 @@ class Trainer:
             value_row_weights = torch.where(adjudicated, adjudicated_weight, torch.ones_like(per_row_value))
         else:
             value_row_weights = torch.ones_like(per_row_value)
+        if source is not None:
+            # RL v3 (§6.3): SL-reservoir rows (source 1=sl-general,
+            # 2=sl-targeted) train policy only when sl_value_weight=0 — the
+            # value head learns exclusively from terminal ±1/0 RL outcomes.
+            # The existing value_weight_sum normalisation (clamped >= 1e-12)
+            # keeps an all-SL batch at a finite 0.0 value loss, never NaN.
+            if not (math.isfinite(float(sl_value_weight)) and 0.0 <= float(sl_value_weight) <= 1.0):
+                raise ValueError("sl_value_weight must be in [0, 1]")
+            source_long = source.long()
+            if source_long.shape != per_row_value.shape:
+                raise ValueError("source must be (B,) matching value")
+            if bool(((source_long < 0) | (source_long > 2)).any()):
+                raise ValueError("source values must be in {0=rl, 1=sl-general, 2=sl-targeted}")
+            is_sl = source_long >= 1
+            value_row_weights = value_row_weights * torch.where(
+                is_sl,
+                torch.full_like(value_row_weights, float(sl_value_weight)),
+                torch.ones_like(value_row_weights),
+            )
         value_weight_sum = value_row_weights.sum()
         value_loss = (per_row_value * value_row_weights).sum() / value_weight_sum.clamp_min(1e-12)
         with torch.no_grad():
@@ -514,6 +581,11 @@ class Trainer:
                 if flags_arr is not None
                 else None
             ),
+            "source": (
+                torch.from_numpy(np.ascontiguousarray(batch["source"], dtype=np.int64)).to(self.device)
+                if batch.get("source") is not None
+                else None
+            ),
             "value": torch.from_numpy(np.ascontiguousarray(batch["value"], dtype=np.int64)).to(self.device),
         }
 
@@ -531,9 +603,11 @@ class Trainer:
                 legal_move_index=tensors["legal_move_index"],
                 legal_move_count=tensors["legal_move_count"],
                 flags=tensors["flags"],
+                source=tensors.get("source"),
                 policy_weight=cfg.policy_weight,
                 value_weight=cfg.value_weight,
                 adjudicated_value_weight=cfg.adjudicated_value_weight,
+                sl_value_weight=float(getattr(cfg, "sl_value_weight", 1.0)),
                 compute_diagnostics=compute_diagnostics,
             )
 
@@ -550,6 +624,21 @@ class Trainer:
                 aux["replay_generation_mean"] = float(generations.mean())
                 aux["replay_generation_min"] = float(generations.min())
                 aux["replay_generation_max"] = float(generations.max())
+        if batch.get("source") is not None:
+            sources = np.asarray(batch["source"], dtype=np.int64)
+            if sources.size:
+                aux["sl_fraction"] = float(np.mean(sources >= 1))
+        planes_arr = batch.get("planes")
+        if planes_arr is not None:
+            planes_np = np.asarray(planes_arr)
+            # Guard for the plane-17/18/19 unmasking (§4.3): the share of
+            # rows whose history planes are actually active in this batch.
+            # Only meaningful for the 20-plane featureset.
+            if planes_np.ndim == 4 and planes_np.shape[1] == 20 and planes_np.shape[0] > 0:
+                history_planes = planes_np[:, 17:20]
+                aux["history_plane_nonzero_fraction"] = float(
+                    np.mean(np.any(history_planes != 0, axis=(1, 2, 3)))
+                )
         return aux
 
     def _finite_metrics(self, losses: dict[str, torch.Tensor]) -> dict[str, float]:
@@ -767,6 +856,14 @@ class Trainer:
     ) -> dict[str, Any]:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        merged_extra = dict(extra or {})
+        # Metadata contract (§4.3): checkpoints record their inference-time
+        # plane mask so serving can prefer it over the legacy filename rule.
+        # Caller-supplied values win; legacy callers get the config default.
+        merged_extra.setdefault(
+            "inference_zero_planes",
+            [int(p) for p in getattr(self.train_config, "inference_zero_planes", ()) or ()],
+        )
         payload: dict[str, Any] = {
             "format": CHECKPOINT_FORMAT,
             "code_version": CODE_VERSION,
@@ -785,7 +882,7 @@ class Trainer:
             "numpy_rng_state": self.numpy_rng.bit_generator.state,
             "python_rng_state": random.getstate(),
             "metrics_history": self.history[-50:],
-            "extra": dict(extra or {}),
+            "extra": merged_extra,
         }
         temporary = target.with_name(target.name + ".tmp")
         try:
@@ -807,7 +904,7 @@ class Trainer:
             "model_config": self.model_config.to_dict(),
             "train_config": self.train_config.to_dict(),
             "num_parameters": self.num_parameters,
-            "extra": dict(extra or {}),
+            "extra": merged_extra,
         }
 
     def load_checkpoint(
@@ -918,11 +1015,18 @@ class Trainer:
         path: str | os.PathLike[str],
         *,
         strict_model_config: bool = True,
+        zero_input_planes: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         """Load only model weights from a checkpoint (e.g. SL -> RL warm-start).
 
         Keeps the freshly constructed optimizer, AMP scaler, RNG states,
         ``global_step = 0``, ``amp_skipped_steps = 0``, and LR schedule intact.
+
+        ``zero_input_planes`` (RL v3 §4.3) zeroes the stem-weight slices for
+        the given input planes after loading — for planes 17-19 this makes a
+        warm-started SL checkpoint start exactly as if those planes were
+        masked, then learn them from history-varying RL data. The default
+        ``()`` preserves previous behaviour everywhere else.
         """
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
         if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
@@ -941,6 +1045,22 @@ class Trainer:
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
+        if isinstance(zero_input_planes, (str, bytes)) or any(
+            isinstance(p, bool) or not isinstance(p, int) for p in (zero_input_planes or ())
+        ):
+            raise ValueError("zero_input_planes entries must be ints")
+        zeroed_planes = tuple(zero_input_planes or ())
+        if zeroed_planes:
+            stem_weight = self.model.stem.weight
+            if stem_weight.ndim != 4:
+                raise ValueError("model stem weight must be (out_ch, in_planes, kh, kw)")
+            in_planes = int(stem_weight.shape[1])
+            for plane in zeroed_planes:
+                if not 0 <= plane < in_planes:
+                    raise ValueError(f"zero_input_planes entry {plane} outside [0, {in_planes})")
+            with torch.no_grad():
+                for plane in zeroed_planes:
+                    stem_weight[:, plane].zero_()
         self.global_step = 0
         self.amp_skipped_steps = 0
         self.history = []
@@ -953,6 +1073,7 @@ class Trainer:
             "source_global_step": int(payload.get("global_step", 0)),
             "model_config": saved_model_config,
             "extra": payload.get("extra", {}),
+            "zeroed_input_planes": [int(p) for p in zeroed_planes],
         }
 
 
@@ -1006,6 +1127,11 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         featureset: str | None = featureset_for_planes(input_planes)
     except ValueError:
         featureset = None
+    extra = payload.get("extra", {}) or {}
+    # Convenience top-level mask (§4.3): present-but-empty means "explicitly
+    # unmasked"; absent (legacy checkpoints) is None so callers can fall back
+    # to the legacy filename/source rule.
+    mask_value = extra.get("inference_zero_planes") if isinstance(extra, dict) else None
     return {
         "format": payload["format"],
         "code_version": payload.get("code_version"),
@@ -1015,7 +1141,10 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         "amp_skipped_steps": int(payload.get("amp_skipped_steps", 0)),
         "model_config": payload.get("model_config", {}),
         "train_config": payload.get("train_config", {}),
-        "extra": payload.get("extra", {}),
+        "extra": extra,
         "input_planes": input_planes,
         "featureset": featureset,
+        "inference_zero_planes": (
+            [int(p) for p in mask_value] if isinstance(mask_value, (list, tuple)) else None
+        ),
     }

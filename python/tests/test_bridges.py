@@ -31,7 +31,7 @@ def test_selfplay_command_and_worker_specs(tmp_path) -> None:
         c_puct=1.4,
         dirichlet_alpha=0.3,
         dirichlet_epsilon=0.25,
-        mate_discount=0.97,
+        mate_discount=1.0,
         max_plies=120,
     )
     command = build_selfplay_command(spec)
@@ -43,7 +43,7 @@ def test_selfplay_command_and_worker_specs(tmp_path) -> None:
     assert pairs["--batch"] == "8"
     assert pairs["--temperature"] == "0.8"
     assert pairs["--c-puct"] == "1.4"
-    assert pairs["--mate-discount"] == "0.97"
+    assert pairs["--mate-discount"] == "1.0"
     assert pairs["--worker-id"] == "2"
     assert pairs["--generation"] == "4"
     assert pairs["--port"] == "5123"
@@ -116,7 +116,7 @@ def test_match_command_builder_and_score_interval(tmp_path) -> None:
         games=10,
         visits=16,
         batch_size=4,
-        mate_discount=0.98,
+        mate_discount=1.0,
         opening_plies=2,
         seed=42,
         swap_colors=False,
@@ -127,7 +127,7 @@ def test_match_command_builder_and_score_interval(tmp_path) -> None:
     assert pairs["--games"] == "10"
     assert pairs["--visits"] == "16"
     assert pairs["--batch"] == "4"
-    assert pairs["--mate-discount"] == "0.98"
+    assert pairs["--mate-discount"] == "1.0"
     assert pairs["--opening-plies"] == "2"
     assert pairs["--seed"] == "42"
     assert pairs["--candidate"] == "neural"

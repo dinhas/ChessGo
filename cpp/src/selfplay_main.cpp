@@ -11,6 +11,7 @@
 #include "chessgo/evaluator.hpp"
 #include "chessgo/neural_client.hpp"
 #include "chessgo/selfplay.hpp"
+#include "chessgo/starts.hpp"
 
 namespace {
 
@@ -28,7 +29,7 @@ void printUsage(std::ostream& out) {
            "  --dirichlet-epsilon F                 root Dirichlet epsilon (default 0.25)\n"
            "  --fpu-reduction F                     FPU reduction for unvisited children (default 0.15)\n"
            "  --fpu-value F                         absolute unvisited-child Q when reduction is 0 (default 0)\n"
-           "  --mate-discount F                     terminal mate value discount per ply from root (default 1.0 = off)\n"
+           "  --mate-discount F                     deprecated no-op: must be 1.0 (proven-state ordering replaces scalar mate discount)\n"
            "  --max-plies N                         adjudication cap (default 512)\n"
            "  --seed N                              base RNG seed\n"
            "  --worker-id N                         worker index\n"
@@ -36,6 +37,11 @@ void printUsage(std::ostream& out) {
            "  --output-dir DIR                      directory for shards/sidecars\n"
            "  --no-noise                            disable Dirichlet root noise\n"
            "  --no-shards                           do not write shards/sidecars\n"
+           "  --starts-file PATH                    JSONL start positions; one game per playable line (overrides --games)\n"
+           "  --start-type N                        start type 0..7 stored in record reserved field (default 0)\n"
+           "  --noise-plies N                       apply Dirichlet noise only while ply < N (default: all plies)\n"
+           "  --explore-temp-plies N                temperature plies for explore-flagged starts (default unused)\n"
+           "  --explore-temperature F               sampling temperature for explore-flagged starts (default 0.8)\n"
            "  --host HOST --port PORT --model-id N --timeout-ms N   neural server settings\n";
 }
 
@@ -77,6 +83,7 @@ struct CliOptions {
     chessgo::SelfPlayConfig config;
     std::string evaluator = "neural";
     chessgo::NeuralClientConfig neural;
+    std::string startsFile;
 };
 
 CliOptions parseArgs(int argc, char** argv) {
@@ -113,7 +120,12 @@ CliOptions parseArgs(int argc, char** argv) {
         } else if (flag == "--fpu-value") {
             options.config.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--mate-discount") {
-            options.config.mateDiscount = parseFloat(requireValue(argc, argv, i, flag), flag);
+            const float value = parseFloat(requireValue(argc, argv, i, flag), flag);
+            if (value != 1.0f) {
+                throw std::invalid_argument(
+                    "--mate-discount must be 1.0: scalar mate discount removed, proven-state "
+                    "ordering replaces it (docs/rl-v3-design.md §4.4)");
+            }
         } else if (flag == "--max-plies") {
             options.config.maxPlies = parseInt(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--seed") {
@@ -128,6 +140,16 @@ CliOptions parseArgs(int argc, char** argv) {
             options.config.useNoise = false;
         } else if (flag == "--no-shards") {
             options.config.writeShards = false;
+        } else if (flag == "--starts-file") {
+            options.startsFile = requireValue(argc, argv, i, flag);
+        } else if (flag == "--start-type") {
+            options.config.startType = parseInt(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--noise-plies") {
+            options.config.noisePlies = parseInt(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--explore-temp-plies") {
+            options.config.exploreTemperaturePlies = parseInt(requireValue(argc, argv, i, flag), flag);
+        } else if (flag == "--explore-temperature") {
+            options.config.exploreTemperature = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--host") {
             options.neural.host = requireValue(argc, argv, i, flag);
         } else if (flag == "--port") {
@@ -154,6 +176,18 @@ CliOptions parseArgs(int argc, char** argv) {
     }
     if (options.config.maxPlies <= 0) {
         throw std::invalid_argument("--max-plies must be positive");
+    }
+    if (options.config.startType < 0 || options.config.startType > 7) {
+        throw std::invalid_argument("--start-type must be in [0, 7]");
+    }
+    if (options.config.noisePlies < 0) {
+        throw std::invalid_argument("--noise-plies must be non-negative");
+    }
+    if (!options.startsFile.empty()) {
+        // One game per playable line in the file; the loader skips terminal
+        // or invalid lines (counted on stderr), so --games is overridden.
+        options.config.starts = chessgo::loadStarts(options.startsFile);
+        options.config.games = static_cast<int>(options.config.starts.size());
     }
     if (options.evaluator != "neural" && options.evaluator != "uniform" && options.evaluator != "material") {
         throw std::invalid_argument("--evaluator must be neural, uniform or material");

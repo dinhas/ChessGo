@@ -24,25 +24,21 @@ material are draws; hitting `max_plies` is an adjudicated draw whose value
 target is ignored by the trainer (`train.adjudicated_value_weight: 0.0` —
 policy visits from those games still train).
 
-On top of that outcome reward, MCTS applies a **mate-distance discount** to
-terminal values when backing up (`MctsConfig.mateDiscount`, default `1.0` =
-off in raw C++, `0.99` in all session/CLI layers):
+On top of that outcome reward, terminal values back up **undiscounted**
+(pure ±1/0). Mate ordering is lexicographic **proven-state** ordering inside
+MCTS (RL v3 design, `docs/rl-v3-design.md` §4 — supersedes the former scalar
+mate-discount shaping):
 
-```
-effective_terminal_value = sign * mate_discount ** plies_from_root
-```
-
-- Mate in 1 ply: 0.99 · mate in 10 plies: 0.904 · mate in 20 plies: 0.818.
-- The losing side symmetrically prefers slower mates (later mate = value
-  closer to 0), so defence that delays mate is rewarded.
-- Draw terminals stay 0; neural values are **not** discounted (no bias in
-  the learned WDL estimates). Only search preference changes.
-- Bounded by ±1, so mate-hunting can never outbid a clean win — no
-  reward-hacking incentive to sacrifice soundness for spectacle. The
-  discount only breaks ties *between forced mates* (and delays losses).
-
-Tune via `--set selfplay.mate_discount=…` (session), `--mate-discount`
-(selfplay/match/uci binaries, `play_uci.py`). Valid range (0, 1].
+- Shortest proven mate beats everything (proven beats unproven regardless of
+  scalar Q); proven draws beat unproven lines; provably-losing moves are
+  never selected while a DRAW/UNKNOWN alternative exists; when every move
+  loses provably, the longest-delaying defence is chosen.
+- Policy targets in replay records come from the same proof-adjusted support
+  (`makeAdjustedPolicyTarget`): all mass on the shortest proven mates, else
+  proven draws, else unproven visits.
+- The scalar `mate_discount` is removed: session configs require `1.0`
+  (hard error otherwise) and the C++ `--mate-discount` flags accept only
+  `1.0` as a deprecated no-op.
 
 Record format and checkpoint format are **unchanged**: records still carry
 ternary outcome values; the discount lives purely in search.
@@ -125,12 +121,13 @@ Decision rule:
   model shapes must match `rl_kaggle_gpu` — 96×8/emb32/val32×128).
 - Generations: 4 workers × 16 games, 8 concurrent games/worker, 256 visits,
   batch 4 leaves/game (GPU filled by concurrency, not intra-game width),
-  temperature 20 plies, `mate_discount 0.99`, `max_plies 512`.
+  temperature 20 plies, undiscounted terminals with proven-state ordering
+  (`mate_discount 1.0`, `max_plies 512`).
 - Training per generation: replay-ratio dynamic steps, recent/older mix
   (0.6 recent), AdamW LR 3e-4 → 3e-5 over 60k steps, bs512 FP16.
 - Promotion/eval every 5 generations: vs-random sanity (20 games) and
   vs-champion SPRT (H1 55%, α=β=0.05, ≤200 games) at 256 visits with the
-  same mate discount. **The champion gate is the anti-forgetting rollback:**
+  same proven-state ordering. **The champion gate is the anti-forgetting rollback:**
   a generation that regresses does not replace the champion checkpoint.
 - State publishing every 2 generations (HF manifest = single commit point);
   resume continues schedule from `global_step` (fresh session required once
@@ -143,7 +140,7 @@ legitimate final answer if RL does not beat it.
 ## 6. Stage S4 — deployment
 
 - GPU machine: `play_uci.py --device cuda --batch 32` (amp on by default,
-  mate discount 0.99 by default).
+  undiscounted terminals + proven-state ordering by default).
 - Laptop CPU: identical command with `--device cpu`; batch 32 measured
   ~544 nodes/5 s — play weaker opponents (1000–1800) for meaningful W/L.
 - Lichess test protocol: mixed human/bot pool 1000–1800, note time control;

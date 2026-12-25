@@ -31,14 +31,22 @@ class SelfPlayWorkerSpec:
     dirichlet_epsilon: float = 0.25
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
-    mate_discount: float = 0.99
+    mate_discount: float = 1.0
     concurrent_games: int = 1
     max_plies: int = 512
     timeout_seconds: float | None = 900.0
+    # RL v3 start typing (§5.4). Defaults preserve the legacy command line
+    # exactly: no extra flags are emitted unless a field is non-default.
+    use_noise: bool = True
+    starts_file: str = ""
+    start_type: int = 0
+    noise_plies: int | None = None
+    explore_temp_plies: int = -1
+    explore_temperature: float = 0.8
 
 
 def build_selfplay_command(spec: SelfPlayWorkerSpec) -> list[str]:
-    return [
+    command = [
         str(spec.binary),
         "--evaluator",
         "neural",
@@ -83,6 +91,22 @@ def build_selfplay_command(spec: SelfPlayWorkerSpec) -> list[str]:
         "--model-id",
         str(int(spec.model_id)),
     ]
+    if not spec.use_noise:
+        command.append("--no-noise")
+    if spec.starts_file:
+        command += ["--starts-file", str(spec.starts_file)]
+    if int(spec.start_type) != 0:
+        command += ["--start-type", str(int(spec.start_type))]
+    if spec.noise_plies is not None:
+        command += ["--noise-plies", str(int(spec.noise_plies))]
+    if int(spec.explore_temp_plies) >= 0:
+        command += [
+            "--explore-temp-plies",
+            str(int(spec.explore_temp_plies)),
+            "--explore-temperature",
+            repr(float(spec.explore_temperature)),
+        ]
+    return command
 
 
 def _parse_last_json_line(stdout: str) -> dict[str, Any]:
@@ -180,8 +204,14 @@ def make_worker_specs(
     session_salt: int = 0,
     fpu_reduction: float = 0.15,
     fpu_value: float = 0.0,
-    mate_discount: float = 0.99,
+    mate_discount: float = 1.0,
     concurrent_games: int = 1,
+    use_noise: bool = True,
+    start_type: int = 0,
+    noise_plies: int | None = None,
+    explore_temp_plies: int = -1,
+    explore_temperature: float = 0.8,
+    starts_files: list[str] | None = None,
 ) -> list[SelfPlayWorkerSpec]:
     """Build deterministic per-worker seeds (64-bit mixing)."""
     mask = 0xFFFFFFFFFFFFFFFF
@@ -223,6 +253,12 @@ def make_worker_specs(
                 concurrent_games=concurrent_games,
                 max_plies=max_plies,
                 timeout_seconds=timeout_seconds,
+                use_noise=use_noise,
+                starts_file=(starts_files[worker_id] if starts_files and worker_id < len(starts_files) else ""),
+                start_type=start_type,
+                noise_plies=noise_plies,
+                explore_temp_plies=explore_temp_plies,
+                explore_temperature=explore_temperature,
             )
         )
     return specs

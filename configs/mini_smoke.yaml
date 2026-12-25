@@ -67,6 +67,7 @@ selfplay:
   dirichlet_epsilon: 0.25
   fpu_reduction: 0.15
   fpu_value: 0.0
+  mate_discount: 1.0
   max_plies: 80
   timeout_seconds: 300.0
 
@@ -93,4 +94,5 @@ eval:
   promote_min_games: 4
   promote_alpha: 0.05
   promote_beta: 0.05
+  mate_discount: 1.0
   timeout_seconds: 300.0

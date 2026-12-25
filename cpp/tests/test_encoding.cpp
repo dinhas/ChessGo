@@ -529,4 +529,111 @@ TEST(encoding_legacy_history56_layout_and_featureset_parse) {
     CHECK_EQ(featureSetEncodedBytes(FeatureSet::NoHistory20), 160);
 }
 
+TEST(encoding_adjusted_policy_target_proven_classes) {
+    Game game;
+    const std::vector<Move> legal = game.legalMoves();
+    REQUIRE(legal.size() == 20);
+
+    const auto makeVisit = [&](std::size_t i, int visits, double prior, Proven proven, std::uint16_t dist) {
+        MoveVisit mv;
+        mv.move = legal[i];
+        mv.visits = visits;
+        mv.prior = prior;
+        mv.proven = proven;
+        mv.provenDist = dist;
+        return mv;
+    };
+
+    // Shortest proven mate takes all mass over a busier unproven move and a
+    // slower proven mate.
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 200, 0.0, Proven::Unknown, 0),
+                                         makeVisit(1, 1, 0.0, Proven::Win, 3),
+                                         makeVisit(2, 0, 0.0, Proven::Win, 1)};
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 3);
+        REQUIRE(target.size() == 3);
+        CHECK_EQ(target[0].index, policyIndex(legal[2], Color::WHITE));
+        CHECK_EQ(target[0].probability, static_cast<std::uint16_t>(65535));
+        CHECK_EQ(target[1].probability, static_cast<std::uint16_t>(0));
+        CHECK_EQ(target[2].probability, static_cast<std::uint16_t>(0));
+    }
+
+    // Equal-distance proven mates split by visits (3:1).
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 3, 0.0, Proven::Win, 1),
+                                         makeVisit(1, 1, 0.0, Proven::Win, 1),
+                                         makeVisit(2, 99, 0.0, Proven::Unknown, 0)};
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 3);
+        REQUIRE(target.size() == 3);
+        CHECK_EQ(target[0].index, policyIndex(legal[0], Color::WHITE));
+        CHECK_NEAR(static_cast<double>(target[0].probability) / 65535.0, 0.75, 0.001);
+        CHECK_NEAR(static_cast<double>(target[1].probability) / 65535.0, 0.25, 0.001);
+        CHECK_EQ(target[2].probability, static_cast<std::uint16_t>(0));
+    }
+
+    // Zero-visit proven mates split equally (no prior fallback in Win class).
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 0, 0.9, Proven::Win, 1),
+                                         makeVisit(1, 0, 0.1, Proven::Win, 1)};
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 2);
+        REQUIRE(target.size() == 2);
+        CHECK_NEAR(static_cast<double>(target[0].probability) / 65535.0, 0.5, 0.001);
+        CHECK_NEAR(static_cast<double>(target[1].probability) / 65535.0, 0.5, 0.001);
+    }
+
+    // Proven DRAW beats UNKNOWN regardless of visits.
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 200, 0.0, Proven::Unknown, 0),
+                                         makeVisit(1, 10, 0.0, Proven::Draw, 0),
+                                         makeVisit(2, 0, 0.0, Proven::Loss, 5)};
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 3);
+        REQUIRE(target.size() == 3);
+        CHECK_EQ(target[0].index, policyIndex(legal[1], Color::WHITE));
+        CHECK_EQ(target[0].probability, static_cast<std::uint16_t>(65535));
+        CHECK_EQ(target[1].probability, static_cast<std::uint16_t>(0));
+    }
+
+    // UNKNOWN with priors and no visits: priors carry the UNKNOWN class.
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 0, 3.0, Proven::Unknown, 0),
+                                         makeVisit(1, 0, 1.0, Proven::Unknown, 0),
+                                         makeVisit(2, 0, 0.0, Proven::Loss, 1)};
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 3);
+        REQUIRE(target.size() == 3);
+        CHECK_NEAR(static_cast<double>(target[0].probability) / 65535.0, 0.75, 0.001);
+        CHECK_NEAR(static_cast<double>(target[1].probability) / 65535.0, 0.25, 0.001);
+    }
+
+    // Every move provably loses: only the longest-delaying defence is kept.
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 50, 0.0, Proven::Loss, 2),
+                                         makeVisit(1, 1, 0.0, Proven::Loss, 9),
+                                         makeVisit(2, 0, 0.0, Proven::Loss, 9)};
+        const std::vector<double> weights = adjustedWeights(visits);
+        REQUIRE(weights.size() == 3);
+        CHECK_EQ(weights[0], 0.0);
+        CHECK_EQ(weights[1], 1.0);  // the one visited max-dist defence
+        CHECK_EQ(weights[2], 0.0);
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 3);
+        REQUIRE(target.size() == 3);
+        CHECK_EQ(target[0].index, policyIndex(legal[1], Color::WHITE));
+        CHECK_EQ(target[0].probability, static_cast<std::uint16_t>(65535));
+        CHECK_EQ(target[1].probability, static_cast<std::uint16_t>(0));
+    }
+
+    // Legacy behaviour is preserved when nothing is proven.
+    {
+        std::vector<MoveVisit> visits = {makeVisit(0, 5, 0.05, Proven::Unknown, 0),
+                                         makeVisit(1, 3, 0.05, Proven::Unknown, 0),
+                                         makeVisit(2, 1, 0.05, Proven::Unknown, 0)};
+        const auto legacy = makePolicyTarget(visits, Color::WHITE, 3);
+        const auto adjusted = makeAdjustedPolicyTarget(visits, Color::WHITE, 3);
+        REQUIRE(legacy.size() == adjusted.size());
+        for (std::size_t i = 0; i < legacy.size(); ++i) {
+            CHECK_EQ(legacy[i].index, adjusted[i].index);
+            CHECK_EQ(legacy[i].probability, adjusted[i].probability);
+        }
+    }
+}
+
 }  // namespace chessgo::test

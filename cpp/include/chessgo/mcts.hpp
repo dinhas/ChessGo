@@ -23,13 +23,12 @@ struct MctsConfig {
     // the parent estimate instead of neutral.
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
-    // Terminal checkmate values are discounted by plies from the root when
-    // backed up: effective = sign * mateDiscount^depth (depth 0 at the root).
-    // Values in (0, 1) prefer faster mates and delaying losses; 1.0 (the
-    // default, so library/test behaviour is unchanged) disables the reward
-    // shaping. Session/CLI layers set 0.99 for self-play, eval and UCI play.
-    // Non-finite or out-of-range values are treated as 1.0.
-    float mateDiscount = 1.0f;
+    // NOTE (docs/rl-v3-design.md §4.4): there is deliberately no scalar mate
+    // discount. Terminal values back up undiscounted (pure ±1/0 reward) and
+    // mate ordering is lexicographic via proven states (see Node/Proven):
+    // fastest proven mate wins, slowest proven loss is delayed, proven draws
+    // beat unproven lines, and provably-losing moves are never selected while
+    // any DRAW/UNKNOWN alternative exists.
     // Dirichlet root noise for self-play exploration (used by addDirichletNoise()).
     float dirichletAlpha = 0.3f;
     float dirichletEpsilon = 0.25f;
@@ -41,6 +40,15 @@ struct RootChildStats {
     int visits = 0;
     double prior = 0.0;  // normalized policy prior, including any root Dirichlet noise
     double q = 0.0;      // mean backed-up value from the ROOT side-to-move perspective (0 if unvisited)
+    // Proven outcome of this move from the ROOT mover's perspective (the move
+    // projection of the child node's proven state): Win = this move forces
+    // mate for the mover, Loss = mated against best defence, Draw = proven
+    // drawn, Unknown = unproven within the current search.
+    Proven proven = Proven::Unknown;
+    // Plies from the root to the proven mate (witness distance: the distance
+    // of the proof actually discovered, not necessarily optimal DTM in the
+    // winning case). 0 unless proven is Win/Loss.
+    std::uint16_t provenDist = 0;
 };
 
 // PUCT Monte-Carlo tree search (AlphaZero-style).
@@ -101,11 +109,15 @@ class MCTS {
     double rootValue() const;
 
     std::vector<RootChildStats> rootStats() const;
-    // Most-visited root move; ties broken by higher prior, then child order.
+    // Lexicographic proven ordering (docs/rl-v3-design.md §4.1): shortest
+    // proven-WINNING mate > proven-DRAW (most visits, tie prior) > UNKNOWN
+    // (most visits, tie prior) > longest-delaying proven-LOSING move.
     // Returns Move::NO_MOVE if the root is terminal or has no children.
     Move bestMove() const;
-    // Samples a root move with probability proportional to visits^(1/temperature).
-    // temperature <= 1e-3 plays the best move. Falls back to priors if unvisited.
+    // Samples a root move from the same proof-adjusted support as the policy
+    // target: with probability proportional to visits^(1/temperature) inside
+    // the selected proven class (prior/equal fallback when the class has no
+    // visits). temperature <= 1e-3 plays bestMove().
     // Uses the caller-provided RNG so sampling streams are independently reproducible.
     Move sampleMove(float temperature, std::mt19937_64& rng) const;
 
@@ -134,9 +146,26 @@ class MCTS {
         bool expanded = false;      // children materialized
         bool terminal = false;
         float terminalValue = 0.0f; // this node's side-to-move perspective
+        // Proven outcome from THIS node's side-to-move perspective and the
+        // witness mate distance in plies from this node (Win/Loss only).
+        // Recomputed bottom-up from children after every backup; a pure
+        // function of completed backups, never of virtual loss.
+        Proven proven = Proven::Unknown;
+        std::uint16_t provenDist = 0;
 
         double meanValue() const noexcept { return visits > 0 ? valueSum / static_cast<double>(visits) : 0.0; }
     };
+
+    // Marks a terminal node proven from its TerminalStatus: checkmate is a
+    // Loss (distance 0) for the side to move; every other terminal (priority
+    // per game.cpp: stalemate, fifty-move, insufficient material, threefold)
+    // is a proven Draw.
+    void markTerminalProven(int index, const TerminalStatus& status);
+    // Recomputes `index`'s proven state from its children's proven states
+    // (docs/rl-v3-design.md §4.1 recurrence). Unexpanded/childless nodes and
+    // nodes with any unproven child that is not covered by a winning child
+    // stay Unknown. Idempotent; only ever strengthens within one search.
+    void recomputeProven(int index);
 
     int selectChild(int parent) const;
     // Expands `index` (or marks it terminal) and returns the position's value from

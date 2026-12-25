@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), format="%(message)s")
-    overrides = _parse_overrides(args.set)
+    overrides = _parse_overrides(args.sets)
     if args.checkpoint:
         overrides.setdefault("train.init_checkpoint", args.checkpoint)
         overrides.setdefault("eval.anchor_checkpoint", args.checkpoint)

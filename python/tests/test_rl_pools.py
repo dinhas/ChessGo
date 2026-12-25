@@ -141,6 +141,11 @@ def test_probe_aggregation_and_gates():
     assert stats["repetitionBefore30Pct"] == pytest.approx(0.2)
     assert stats["medianMatingPlies"] == 40
 
+    # main() argument wiring regression: a missing config must surface as a
+    # file error from load_config, not AttributeError on argparse dest.
+    with pytest.raises(FileNotFoundError):
+        module.main(["--config", "/nonexistent/rl_v3.yaml"])
+
     per_type = {str(t): module.aggregate_type(entries) for t in range(7)}
     gates = module.evaluate_probe_gates(per_type, {"ratio": 0.5, "lo": 0.4, "hi": 0.6})
     names = {g["name"]: g["pass"] for g in gates["gates"]}

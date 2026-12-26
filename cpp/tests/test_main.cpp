@@ -6,6 +6,7 @@
 // the separate source files so each translation unit is still compiled on its own.
 
 #include "../src/game.cpp"
+#include "../src/starts.cpp"
 #include "../src/evaluator.cpp"
 #include "../src/encoding.cpp"
 #include "../src/mcts.cpp"

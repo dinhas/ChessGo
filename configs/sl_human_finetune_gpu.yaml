@@ -1,7 +1,7 @@
 # Kaggle GPU fine-tune: warm-start the Stockfish SL net on HUMAN games.
 #
 # Purpose: test/fix the distribution mismatch of the Stockfish analysis-position
-# pool (see docs/stockfish-data-migration.md risk 4). The elite human PGN is
+# pool (see DATASET.md and ADR-011 for the 20-plane provenance). The elite human PGN is
 # re-imported as replay-v3 shards (real halfmove clocks, so planes 17/19 get
 # gradient) and the SF checkpoint is adapted for 1 epoch at low LR with a fresh
 # optimizer (train.init_checkpoint = weights-only load, strict shape match).

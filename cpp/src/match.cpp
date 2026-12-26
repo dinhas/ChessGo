@@ -32,7 +32,6 @@ Move chooseMctsMove(const MatchSideConfig& side, const Game& game, const Positio
     mctsConfig.cPuct = side.cPuct;
     mctsConfig.fpuReduction = side.fpuReduction;
     mctsConfig.fpuValue = side.fpuValue;
-    mctsConfig.mateDiscount = side.mateDiscount;
     MCTS mcts(*side.evaluator, mctsConfig);
     mcts.seed(seed);
     mcts.reset(game.board(), history);
@@ -73,6 +72,17 @@ MatchGameResult playMatchGame(const MatchSideConfig& candidate, const MatchSideC
         config.seed ^ (static_cast<std::uint64_t>(gameIndex) + 1) * 0xD1B54A32D192ED03ULL;
 
     Game game;
+    if (!config.starts.empty()) {
+        const std::size_t startIdx = config.swapColors ? static_cast<std::size_t>(pairIndex)
+                                                       : static_cast<std::size_t>(gameIndex);
+        if (startIdx >= config.starts.size()) {
+            throw std::runtime_error("match starts exhausted at game " + std::to_string(gameIndex) +
+                                     ": need start " + std::to_string(startIdx) + " of " +
+                                     std::to_string(config.starts.size()));
+        }
+        game = config.starts[startIdx].game;
+        result.startIndex = config.starts[startIdx].lineIndex;
+    }
     PositionHistory history;
     history.push(game.board());
     std::mt19937_64 playerRng(gameSeed);

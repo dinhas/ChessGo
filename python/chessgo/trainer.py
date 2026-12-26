@@ -35,7 +35,7 @@ import contextlib
 import math
 import os
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,64 @@ class TrainConfig:
     # resets optimizer, AMP scaler, LR schedule and global step). Deliberately
     # excluded from OPTIMIZER_CONFIG_FIELDS so strict RL resume is unaffected.
     init_checkpoint: str = ""
+    # RL v3 reward/data path (docs/rl-v3-design.md §4.3/§6.3). All default to
+    # legacy behaviour: SL batches keep full value weight, checkpoints carry
+    # no inference-time plane mask, warm-starts keep their stem untouched.
+    # ``sl_value_weight`` multiplies the value loss of SL-source rows
+    # (source 1/2) so reservoir rows train policy only when set to 0.
+    sl_value_weight: float = 1.0
+    # Planes zeroed at inference for checkpoints trained under this config
+    # (recorded in checkpoint ``extra`` by save_checkpoint; metadata takes
+    # precedence over the legacy filename/source mask rule).
+    inference_zero_planes: tuple[int, ...] = ()
+    # When true, a weights-only warm-start additionally zeroes the stem
+    # slices for planes 17-19 (halfmove/twofold/threefold) so RL fine-tuning
+    # starts history-blind-equivalent and learns them from real game history
+    # instead of feeding never-trained inputs (applied in
+    # Trainer.load_weights_only(zero_input_planes=...) by the orchestrator).
+    history_unmask: bool = False
+    # Batch quotas for the RL v3 quota sampler (docs/rl-v3-design.md §6.2).
+    # Fractions of every training batch; validated to sum to 1. Only used
+    # when the orchestrator runs in campaign mode (state.pool_epoch >= 1);
+    # legacy sessions and train_sl.py never consult them.
+    # Optional torch.compile of the training model (CUDA only; verified with
+    # a warmup forward/backward at construction and silently falls back to
+    # eager on any failure). Sampling/compile fields deliberately stay out
+    # of OPTIMIZER_CONFIG_FIELDS so strict resume is unaffected.
+    compile_model: bool = False
+    # Input tensor memory format for training ("contiguous" or
+    # "channels_last"); channels_last can help NHWC tensor-core convs.
+    memory_format: str = "contiguous"
+    quota_sl_general: float = 0.14
+    quota_sl_targeted: float = 0.06
+    quota_rl: dict[str, float] = field(
+        default_factory=lambda: {
+            "0": 0.24, "1": 0.16, "2": 0.12, "3": 0.08,
+            "4": 0.08, "5": 0.08, "6": 0.04, "7": 0.0,
+        }
+    )
+
+    def __post_init__(self) -> None:
+        # Configs/checkpoints may carry a JSON list; normalise to a tuple so
+        # config-hash and strict-resume comparisons are representation-stable.
+        # Strictly typed (audit bug B1): a string like "17" or a bool must be
+        # rejected here rather than silently coerced to planes (1, 7)/(1,).
+        planes = self.inference_zero_planes or ()
+        if isinstance(planes, (str, bytes)) or not isinstance(planes, (list, tuple)):
+            raise ValueError("inference_zero_planes must be a list/tuple of ints")
+        normalized: list[int] = []
+        for plane in planes:
+            if isinstance(plane, bool) or not isinstance(plane, int):
+                raise ValueError("inference_zero_planes entries must be ints")
+            normalized.append(plane)
+        self.inference_zero_planes = tuple(normalized)
+        if self.quota_rl is None:
+            self.quota_rl = {}
+        self.quota_rl = {str(key): float(value) for key, value in dict(self.quota_rl).items()}
+        if self.memory_format not in ("contiguous", "channels_last"):
+            raise ValueError(
+                f"memory_format must be 'contiguous' or 'channels_last', got {self.memory_format!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -192,6 +250,16 @@ def seed_everything(seed: int) -> np.random.Generator:
     return make_rng(seed)
 
 
+def _adapt_state_dict_for_model(model: torch.nn.Module, state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean (unprefixed) state dict for ``model``, re-prefixed when
+    the model is a ``torch.compile`` OptimizedModule (whose parameters live
+    under ``_orig_mod``). Checkpoints always store clean keys."""
+    cleaned = _strip_orig_mod_prefix(state_dict)
+    if hasattr(model, "_orig_mod"):
+        return {f"_orig_mod.{key}": value for key, value in cleaned.items()}
+    return cleaned
+
+
 def _strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """Remove the ``_orig_mod.`` prefix ``torch.compile`` adds to state-dict keys.
 
@@ -214,7 +282,7 @@ class Trainer:
         seed: int | None = None,
         model: ChessNet | None = None,
         numpy_rng: np.random.Generator | None = None,
-        memory_format: str = "contiguous",
+        memory_format: str | None = None,
         cpu_bf16: bool = False,
     ) -> None:
         self.model_config = model_config or ModelConfig()
@@ -227,9 +295,16 @@ class Trainer:
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = True
-        if memory_format not in ("contiguous", "channels_last"):
-            raise ValueError(f"memory_format must be 'contiguous' or 'channels_last', got {memory_format!r}")
-        self.memory_format = memory_format
+        # Explicit constructor argument wins; otherwise the train config's
+        # memory_format (validated in TrainConfig) applies.
+        effective_memory_format = memory_format or str(
+            getattr(self.train_config, "memory_format", "contiguous") or "contiguous"
+        )
+        if effective_memory_format not in ("contiguous", "channels_last"):
+            raise ValueError(
+                f"memory_format must be 'contiguous' or 'channels_last', got {effective_memory_format!r}"
+            )
+        self.memory_format = effective_memory_format
         self.use_channels_last = memory_format == "channels_last"
         if model is not None:
             self.model = model
@@ -238,6 +313,32 @@ class Trainer:
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
+        self.compiled_model = False
+        if bool(getattr(self.train_config, "compile_model", False)) and self.device.type == "cuda":
+            # Verify compilation with a real-shape warmup forward/backward
+            # now (construction time), not mid-training: Inductor/Triton
+            # failures, when they happen, must fall back to eager before the
+            # first optimizer step. Checkpoints keep clean keys via
+            # _strip/_adapt helpers around _orig_mod.
+            try:
+                compiled = torch.compile(self.model, mode="default")
+                planes = int(getattr(self.model, "input_planes", INPUT_PLANES))
+                warmup_batch = max(1, int(self.train_config.batch_size))
+                dummy = torch.zeros(
+                    warmup_batch, planes, 8, 8, device=self.device, dtype=torch.float32
+                )
+                if self.use_channels_last:
+                    dummy = dummy.contiguous(memory_format=torch.channels_last)
+                output = compiled(dummy)
+                warmup_loss = output.base_logits.float().mean() + output.wdl_logits.float().mean()
+                warmup_loss.backward()
+                self.model.zero_grad(set_to_none=True)
+                del dummy, output, warmup_loss
+                self.model = compiled  # type: ignore[assignment]
+                self.compiled_model = True
+            except Exception as error:  # noqa: BLE001 - eager fallback is always available
+                self.model.zero_grad(set_to_none=True)
+                print(f"torch.compile unavailable ({type(error).__name__}: {error}); using eager training")
         self.numpy_rng = (
             numpy_rng if numpy_rng is not None else make_rng(0 if seed is None else int(seed))
         )
@@ -357,9 +458,11 @@ class Trainer:
         legal_move_index: torch.Tensor,
         legal_move_count: torch.Tensor,
         flags: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
         policy_weight: float = 1.0,
         value_weight: float = 1.0,
         adjudicated_value_weight: float = 0.0,
+        sl_value_weight: float = 1.0,
         compute_diagnostics: bool = True,
     ) -> dict[str, torch.Tensor]:
         base_logits, promo_bias, wdl_logits = output
@@ -468,6 +571,25 @@ class Trainer:
             value_row_weights = torch.where(adjudicated, adjudicated_weight, torch.ones_like(per_row_value))
         else:
             value_row_weights = torch.ones_like(per_row_value)
+        if source is not None:
+            # RL v3 (§6.3): SL-reservoir rows (source 1=sl-general,
+            # 2=sl-targeted) train policy only when sl_value_weight=0 — the
+            # value head learns exclusively from terminal ±1/0 RL outcomes.
+            # The existing value_weight_sum normalisation (clamped >= 1e-12)
+            # keeps an all-SL batch at a finite 0.0 value loss, never NaN.
+            if not (math.isfinite(float(sl_value_weight)) and 0.0 <= float(sl_value_weight) <= 1.0):
+                raise ValueError("sl_value_weight must be in [0, 1]")
+            source_long = source.long()
+            if source_long.shape != per_row_value.shape:
+                raise ValueError("source must be (B,) matching value")
+            if bool(((source_long < 0) | (source_long > 2)).any()):
+                raise ValueError("source values must be in {0=rl, 1=sl-general, 2=sl-targeted}")
+            is_sl = source_long >= 1
+            value_row_weights = value_row_weights * torch.where(
+                is_sl,
+                torch.full_like(value_row_weights, float(sl_value_weight)),
+                torch.ones_like(value_row_weights),
+            )
         value_weight_sum = value_row_weights.sum()
         value_loss = (per_row_value * value_row_weights).sum() / value_weight_sum.clamp_min(1e-12)
         with torch.no_grad():
@@ -514,6 +636,11 @@ class Trainer:
                 if flags_arr is not None
                 else None
             ),
+            "source": (
+                torch.from_numpy(np.ascontiguousarray(batch["source"], dtype=np.int64)).to(self.device)
+                if batch.get("source") is not None
+                else None
+            ),
             "value": torch.from_numpy(np.ascontiguousarray(batch["value"], dtype=np.int64)).to(self.device),
         }
 
@@ -531,9 +658,11 @@ class Trainer:
                 legal_move_index=tensors["legal_move_index"],
                 legal_move_count=tensors["legal_move_count"],
                 flags=tensors["flags"],
+                source=tensors.get("source"),
                 policy_weight=cfg.policy_weight,
                 value_weight=cfg.value_weight,
                 adjudicated_value_weight=cfg.adjudicated_value_weight,
+                sl_value_weight=float(getattr(cfg, "sl_value_weight", 1.0)),
                 compute_diagnostics=compute_diagnostics,
             )
 
@@ -550,17 +679,50 @@ class Trainer:
                 aux["replay_generation_mean"] = float(generations.mean())
                 aux["replay_generation_min"] = float(generations.min())
                 aux["replay_generation_max"] = float(generations.max())
+        if batch.get("source") is not None:
+            sources = np.asarray(batch["source"], dtype=np.int64)
+            if sources.size:
+                aux["sl_fraction"] = float(np.mean(sources >= 1))
+        planes_arr = batch.get("planes")
+        if planes_arr is not None:
+            planes_np = np.asarray(planes_arr)
+            # Guard for the plane-17/18/19 unmasking (§4.3): the share of
+            # rows whose history planes are actually active in this batch.
+            # Only meaningful for the 20-plane featureset.
+            if planes_np.ndim == 4 and planes_np.shape[1] == 20 and planes_np.shape[0] > 0:
+                history_planes = planes_np[:, 17:20]
+                aux["history_plane_nonzero_fraction"] = float(
+                    np.mean(np.any(history_planes != 0, axis=(1, 2, 3)))
+                )
         return aux
 
+    def _stacked_loss_values(
+        self, losses: dict[str, torch.Tensor]
+    ) -> tuple[list[str], list[float]]:
+        """All loss scalars in ONE stacked host transfer (raw, unclamped).
+
+        Per-tensor ``float(t.detach().cpu())`` calls (~10 per step) each
+        forced a full device synchronization and stalled the GPU pipeline.
+        """
+        keys = list(losses.keys())
+        if not keys:
+            return keys, []
+        stacked = torch.stack([losses[key].detach().float().reshape(()) for key in keys])
+        return keys, [float(v) for v in stacked.cpu().tolist()]
+
     def _finite_metrics(self, losses: dict[str, torch.Tensor]) -> dict[str, float]:
-        out: dict[str, float] = {}
-        for name, value_tensor in losses.items():
-            value = float(value_tensor.detach().cpu())
-            out[name] = value if math.isfinite(value) else 0.0
-        return out
+        keys, values = self._stacked_loss_values(losses)
+        return {
+            key: (float(value) if math.isfinite(value) else 0.0)
+            for key, value in zip(keys, values)
+        }
 
     def _register_skipped_step(
-        self, lr_used: float, losses: dict[str, torch.Tensor], reason_metrics: dict[str, float] | None = None
+        self,
+        lr_used: float,
+        losses: dict[str, torch.Tensor],
+        reason_metrics: dict[str, float] | None = None,
+        loss_metrics: dict[str, float] | None = None,
     ) -> dict[str, float]:
         """Record an AMP-overflow skip: no global_step/history advance."""
         self.amp_skipped_steps += 1
@@ -573,7 +735,7 @@ class Trainer:
             "policy_weight_used": float(self.train_config.policy_weight),
             "value_weight_used": float(self.train_config.value_weight),
         }
-        metrics.update(self._finite_metrics(losses))
+        metrics.update(loss_metrics if loss_metrics is not None else self._finite_metrics(losses))
         if reason_metrics:
             metrics.update(reason_metrics)
         metrics.update({k: v for k, v in (reason_metrics or {}).items() if math.isfinite(v)})
@@ -649,15 +811,27 @@ class Trainer:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         losses = self._forward_losses(tensors, compute_diagnostics=compute_diagnostics)
-        if not math.isfinite(float(losses["total_loss"].detach().cpu())):
+        # One stacked transfer serves both the finite check (raw values) and
+        # the recorded metrics (non-finite clamped to 0), replacing the
+        # former ~11 synchronizing copies per step.
+        keys, raw_values = self._stacked_loss_values(losses)
+        raw_by_key = dict(zip(keys, raw_values))
+        loss_metrics = {
+            key: (value if math.isfinite(value) else 0.0) for key, value in raw_by_key.items()
+        }
+        if not math.isfinite(raw_by_key.get("total_loss", float("nan"))):
             self.optimizer.zero_grad(set_to_none=True)
-            return self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+            return self._register_skipped_step(
+                lr_used, losses, self._aux_metrics(batch), loss_metrics=loss_metrics
+            )
         self.scaler.scale(losses["total_loss"]).backward()
         stepped, grad_norm = self._clip_and_step()
         if not stepped:
-            return self._register_skipped_step(lr_used, losses, self._aux_metrics(batch))
+            return self._register_skipped_step(
+                lr_used, losses, self._aux_metrics(batch), loss_metrics=loss_metrics
+            )
         return self._finish_successful_step(
-            lr_used, grad_norm, self._finite_metrics(losses), self._aux_metrics(batch)
+            lr_used, grad_norm, loss_metrics, self._aux_metrics(batch)
         )
 
     @torch.no_grad()
@@ -767,6 +941,14 @@ class Trainer:
     ) -> dict[str, Any]:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        merged_extra = dict(extra or {})
+        # Metadata contract (§4.3): checkpoints record their inference-time
+        # plane mask so serving can prefer it over the legacy filename rule.
+        # Caller-supplied values win; legacy callers get the config default.
+        merged_extra.setdefault(
+            "inference_zero_planes",
+            [int(p) for p in getattr(self.train_config, "inference_zero_planes", ()) or ()],
+        )
         payload: dict[str, Any] = {
             "format": CHECKPOINT_FORMAT,
             "code_version": CODE_VERSION,
@@ -785,7 +967,7 @@ class Trainer:
             "numpy_rng_state": self.numpy_rng.bit_generator.state,
             "python_rng_state": random.getstate(),
             "metrics_history": self.history[-50:],
-            "extra": dict(extra or {}),
+            "extra": merged_extra,
         }
         temporary = target.with_name(target.name + ".tmp")
         try:
@@ -807,7 +989,7 @@ class Trainer:
             "model_config": self.model_config.to_dict(),
             "train_config": self.train_config.to_dict(),
             "num_parameters": self.num_parameters,
-            "extra": dict(extra or {}),
+            "extra": merged_extra,
         }
 
     def load_checkpoint(
@@ -850,7 +1032,7 @@ class Trainer:
                     "checkpoint train_config optimizer fields do not match current config: "
                     f"{mismatches} (saved, current); retune sampling fields only, or start a fresh run"
                 )
-        self.model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+        self.model.load_state_dict(_adapt_state_dict_for_model(self.model, payload["model_state"]), strict=True)
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
@@ -918,11 +1100,18 @@ class Trainer:
         path: str | os.PathLike[str],
         *,
         strict_model_config: bool = True,
+        zero_input_planes: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         """Load only model weights from a checkpoint (e.g. SL -> RL warm-start).
 
         Keeps the freshly constructed optimizer, AMP scaler, RNG states,
         ``global_step = 0``, ``amp_skipped_steps = 0``, and LR schedule intact.
+
+        ``zero_input_planes`` (RL v3 §4.3) zeroes the stem-weight slices for
+        the given input planes after loading — for planes 17-19 this makes a
+        warm-started SL checkpoint start exactly as if those planes were
+        masked, then learn them from history-varying RL data. The default
+        ``()`` preserves previous behaviour everywhere else.
         """
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
         if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
@@ -937,10 +1126,26 @@ class Trainer:
                 "init checkpoint model_config does not match current config: "
                 f"saved={saved_model_config} current={self.model_config.to_dict()}"
             )
-        self.model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+        self.model.load_state_dict(_adapt_state_dict_for_model(self.model, payload["model_state"]), strict=True)
         self.model.to(self.device)
         if self.use_channels_last:
             self.model.to(memory_format=torch.channels_last)
+        if isinstance(zero_input_planes, (str, bytes)) or any(
+            isinstance(p, bool) or not isinstance(p, int) for p in (zero_input_planes or ())
+        ):
+            raise ValueError("zero_input_planes entries must be ints")
+        zeroed_planes = tuple(zero_input_planes or ())
+        if zeroed_planes:
+            stem_weight = self.model.stem.weight
+            if stem_weight.ndim != 4:
+                raise ValueError("model stem weight must be (out_ch, in_planes, kh, kw)")
+            in_planes = int(stem_weight.shape[1])
+            for plane in zeroed_planes:
+                if not 0 <= plane < in_planes:
+                    raise ValueError(f"zero_input_planes entry {plane} outside [0, {in_planes})")
+            with torch.no_grad():
+                for plane in zeroed_planes:
+                    stem_weight[:, plane].zero_()
         self.global_step = 0
         self.amp_skipped_steps = 0
         self.history = []
@@ -953,6 +1158,7 @@ class Trainer:
             "source_global_step": int(payload.get("global_step", 0)),
             "model_config": saved_model_config,
             "extra": payload.get("extra", {}),
+            "zeroed_input_planes": [int(p) for p in zeroed_planes],
         }
 
 
@@ -986,7 +1192,7 @@ def load_model_from_checkpoint(path: str | os.PathLike[str], device: str | torch
     if config.input_planes != inferred:
         config = _dataclass_replace(config, input_planes=inferred)
     model = build_model(config)
-    model.load_state_dict(_strip_orig_mod_prefix(payload["model_state"]), strict=True)
+    model.load_state_dict(_adapt_state_dict_for_model(model, payload["model_state"]), strict=True)
     resolved = resolve_device(device)
     model.to(resolved)
     if resolved.type == "cuda":
@@ -1006,6 +1212,11 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         featureset: str | None = featureset_for_planes(input_planes)
     except ValueError:
         featureset = None
+    extra = payload.get("extra", {}) or {}
+    # Convenience top-level mask (§4.3): present-but-empty means "explicitly
+    # unmasked"; absent (legacy checkpoints) is None so callers can fall back
+    # to the legacy filename/source rule.
+    mask_value = extra.get("inference_zero_planes") if isinstance(extra, dict) else None
     return {
         "format": payload["format"],
         "code_version": payload.get("code_version"),
@@ -1015,7 +1226,10 @@ def read_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         "amp_skipped_steps": int(payload.get("amp_skipped_steps", 0)),
         "model_config": payload.get("model_config", {}),
         "train_config": payload.get("train_config", {}),
-        "extra": payload.get("extra", {}),
+        "extra": extra,
         "input_planes": input_planes,
         "featureset": featureset,
+        "inference_zero_planes": (
+            [int(p) for p in mask_value] if isinstance(mask_value, (list, tuple)) else None
+        ),
     }

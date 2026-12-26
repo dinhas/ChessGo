@@ -242,7 +242,7 @@ def test_new_game_during_bot_search_discards_stale_move(monkeypatch) -> None:
 def test_build_engine_command_passes_featureset() -> None:
     legacy = build_engine_command("eng", model_id=3, port=5000, featureset=56)
     assert legacy[legacy.index("--featureset") + 1] == "history56"
-    assert legacy[legacy.index("--mate-discount") + 1] == "0.99"
+    assert legacy[legacy.index("--mate-discount") + 1] == "1.0"
     current = build_engine_command("eng", model_id=4, port=5000, featureset="nohistory20")
     assert current[current.index("--featureset") + 1] == "nohistory20"
     # No featureset known -> no flag (C++ defaults to nohistory20).
@@ -323,6 +323,14 @@ def test_registry_masks_stockfish_eval_checkpoints_by_source(tmp_path, monkeypat
     assert zero_planes_for_checkpoint("models/dec23.pt", 20, "some/human-games") is None
     assert zero_planes_for_checkpoint("models/dec23.pt", 56, source) is None
     assert zero_planes_for_checkpoint("models/finalstockfish.pt", 20, "") == (17, 18, 19)
+    # RL session checkpoints (gen_<n>_step_<n>.pt) trained with history planes
+    # active are exempt from the legacy SL mask.
+    assert (
+        zero_planes_for_checkpoint(
+            "state/checkpoints/gen_000012_step_034000.pt", 20, source
+        )
+        is None
+    )
 
     class FakeModel:
         input_planes = 20

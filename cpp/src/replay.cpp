@@ -54,8 +54,9 @@ bool isCanonicalPolicyIndex(std::uint16_t index) {
 }
 
 void validateRecord(const ReplayRecord& record) {
-    if (record.reserved != 0) {
-        throw std::runtime_error("non-zero reserved field in replay record");
+    // reserved carries the RL start type (0 startpos .. 7 phaseB, §5.1).
+    if (record.reserved > 7) {
+        throw std::runtime_error("replay record reserved (start type) field exceeds 7");
     }
     if (record.legalMoveCount > static_cast<std::uint16_t>(kReplayMaxLegalMoves)) {
         throw std::runtime_error("legalMoveCount exceeds replay record capacity");

@@ -2,3 +2,7 @@ torch>=2.2
 numpy>=1.26
 PyYAML>=6.0
 huggingface_hub>=0.23
+# Optional CPU inference fast path in inference_server (falls back to eager
+# PyTorch when absent): same fp32 graph, ~1.9x forward speedup at batch 4.
+onnxruntime>=1.17
+onnx>=1.16

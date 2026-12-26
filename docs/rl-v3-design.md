@@ -7,10 +7,11 @@
 > implementer who reads only this file (plus the cited source files) should
 > be able to build the system correctly without re-deriving decisions.
 >
-> **Scope:** design only. No code in this change set implements any of it
-> yet, except the already-present plane-masking work noted in §2.9.
-> Line numbers cited were verified against the working tree at time of
-> writing; they drift — trust function/class names over numbers.
+> **Scope:** frozen implementation specification. The code implementing it
+> landed 2026-12-24/25 and the RL v3 campaign completed 12,000 optimizer steps
+> across 161 generations (assets/provenance in `DATASET.md`). Line numbers
+> cited were verified at time of writing; they drift - trust function/class
+> names over numbers.
 >
 > **How to use:** §1 context → §2 current-code inventory (what exists) →
 > §3 frozen decisions → §4–§9 component specs with exact touchpoints →
@@ -634,7 +635,8 @@ zero-visit WINNING ⇒ equal split, bestMove by dist→prior→child order.
 - Update configs (`rl_kaggle_gpu.yaml`, `mini_smoke.yaml`,
   `kaggle_smoke.yaml`: set 1.0 with comment) and tests asserting 0.99
   (`test_state_config.py`, any match/selfplay CLI tests). Docs:
-  `docs/rl-gpu-plan.md` §1 reward section rewritten to point here.
+  `configs/rl_v3_kaggle.yaml` extends these to the RL v3 campaign (see
+  `docs/rl-v3-design.md`).
 
 ---
 
@@ -1336,7 +1338,8 @@ new fields default-preserving; pool epoch quarantine).
 
 **Acceptance (ship):** §10.2 final-look criteria all pass. Anything
 less is reported as exactly which gate failed — SL-only v3 remains a
-legitimate final answer if RL does not ship (per `docs/rl-gpu-plan.md`).
+legitimate final answer if RL does not ship (SL-only v3 remains a valid
+fallback).
 
 **Out of scope / deferred (explicit):** Stockfish-as-training-opponent
 in C++ (needs a UCI evaluator; §9.3); Syzygy tablebases (SF mate labels

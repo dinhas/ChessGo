@@ -5,6 +5,7 @@
 
 #include "chessgo/evaluator.hpp"
 #include "chessgo/game.hpp"
+#include "chessgo/starts.hpp"
 
 namespace chessgo {
 
@@ -21,7 +22,6 @@ struct MatchSideConfig {
     float cPuct = 1.5f;
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
-    float mateDiscount = 1.0f;
 };
 
 struct MatchConfig {
@@ -34,6 +34,10 @@ struct MatchConfig {
     // When true, even games put player A (candidate) on White and odd games on
     // Black. Game i and i+1 then share opening seed i/2.
     bool swapColors = true;
+    // When non-empty, colour-swapped pair i (games 2i, 2i+1) both start from
+    // starts[i] (or starts[gameIndex] without colour swapping). Running out
+    // of starts is a hard error, never a silent reuse (§5.3).
+    std::vector<StartPosition> starts;
 };
 
 struct MatchGameResult {
@@ -46,6 +50,7 @@ struct MatchGameResult {
     TerminalReason reason = TerminalReason::None;
     bool adjudicated = false;
     std::uint64_t openingSeed = 0;
+    int startIndex = -1;
 };
 
 struct MatchSummary {

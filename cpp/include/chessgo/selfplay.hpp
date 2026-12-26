@@ -1,11 +1,13 @@
 #pragma once
 
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "chessgo/evaluator.hpp"
 #include "chessgo/replay.hpp"
+#include "chessgo/starts.hpp"
 
 namespace chessgo {
 
@@ -25,7 +27,6 @@ struct SelfPlayConfig {
     float dirichletEpsilon = 0.25f;
     float fpuReduction = 0.15f;
     float fpuValue = 0.0f;
-    float mateDiscount = 1.0f;
     int maxPlies = kAdjudicationPlyCap;
     std::uint64_t seed = 0;
     int workerId = 0;
@@ -33,6 +34,19 @@ struct SelfPlayConfig {
     std::string outputDir;
     bool useNoise = true;
     bool writeShards = true;
+    // RL v3 start typing (docs/rl-v3-design.md §5): records carry
+    // reserved=startType (0 startpos .. 7 phaseB).
+    int startType = 0;
+    // Dirichlet root noise is applied only while ply < noisePlies
+    // (INT_MAX = every ply, the legacy behaviour).
+    int noisePlies = INT_MAX;
+    // Temperature-exploration copies (StartPosition::explore): when
+    // exploreTemperaturePlies >= 0 those games sample with these values
+    // instead of temperaturePlies/temperature.
+    int exploreTemperaturePlies = -1;
+    float exploreTemperature = 0.8f;
+    // When non-empty, game i starts from starts[i]; size must equal games.
+    std::vector<StartPosition> starts;
 };
 
 struct SelfPlayGameResult {
@@ -41,6 +55,10 @@ struct SelfPlayGameResult {
     TerminalReason reason = TerminalReason::None;
     bool adjudicated = false;
     std::uint64_t seed = 0;
+    int startType = 0;
+    int startIndex = -1;
+    std::string startSource;
+    bool resetClock = false;
 };
 
 struct SelfPlaySummary {
@@ -58,11 +76,13 @@ struct SelfPlaySummary {
     long long elapsedMs = 0;
 };
 
-// Plays one self-play game from the standard initial position and returns its
-// training records (with the game outcome already filled into every record).
+// Plays one self-play game (from ``start`` when given, otherwise the
+// standard initial position) and returns its training records (with the game
+// outcome already filled into every record).
 std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, const SelfPlayConfig& config,
                                            std::uint32_t gameId, std::uint64_t gameSeed,
-                                           SelfPlayGameResult* result = nullptr);
+                                           SelfPlayGameResult* result = nullptr,
+                                           const StartPosition* start = nullptr);
 
 // Plays config.games games and, when enabled, writes one compact shard plus a
 // JSON sidecar per game under config.outputDir.

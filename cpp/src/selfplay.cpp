@@ -22,6 +22,17 @@ namespace chessgo {
 
 namespace {
 
+std::string jsonEscape(const std::string& text) {
+    std::string out;
+    for (const char c : text) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+        }
+        out += c;
+    }
+    return out;
+}
+
 void writeSidecar(const std::string& path, const std::string& fileBase, const ReplayShardInfo& info,
                   const SelfPlayGameResult& result) {
     std::ofstream out(path, std::ios::trunc);
@@ -34,7 +45,10 @@ void writeSidecar(const std::string& path, const std::string& fileBase, const Re
         << ",\"game\":" << info.gameId << ",\"seed\":" << info.seed << ",\"result\":" << result.result
         << ",\"reason\":\"" << (result.adjudicated ? "adjudication_cap" : toString(result.reason)) << "\""
         << ",\"adjudicated\":" << (result.adjudicated ? "true" : "false")
-        << ",\"plies\":" << result.plies << "}\n";
+        << ",\"plies\":" << result.plies
+        << ",\"startType\":" << result.startType << ",\"startIndex\":" << result.startIndex
+        << ",\"startSource\":\"" << jsonEscape(result.startSource) << "\""
+        << ",\"resetClock\":" << (result.resetClock ? "true" : "false") << "}\n";
     if (!out) {
         throw std::runtime_error("failed while writing replay sidecar: " + path);
     }
@@ -112,9 +126,16 @@ class CoalescingEvaluator final : public BatchedEvaluator {
             }
             std::vector<std::shared_ptr<Job>> jobs{first};
             std::size_t total = first->requests.size();
-            // Brief grace period for sibling game threads to submit their
-            // batches so the merged call is actually large.
-            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            // Grace period for sibling game threads to submit their batches
+            // so the merged call is actually large. Sibling threads first
+            // spend time on CPU-side selection (movegen for their leaves);
+            // a 2ms window routinely expired before they submitted, firing
+            // the merged call with only the first job (mean server batch
+            // stayed in single digits in the Kaggle smoke). 3ms balances
+            // batch filling against per-round latency now that per-game
+            // batches (32 leaves) and in-flight games (64/worker) are large:
+            // the first job alone is a respectable server batch.
+            const auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
             while (total < static_cast<std::size_t>(targetBatch_) &&
                    total < static_cast<std::size_t>(maxBatch_)) {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -194,8 +215,17 @@ class CoalescingEvaluator final : public BatchedEvaluator {
 
 std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, const SelfPlayConfig& config,
                                            std::uint32_t gameId, std::uint64_t gameSeed,
-                                           SelfPlayGameResult* result) {
-    Game game;
+                                           SelfPlayGameResult* result, const StartPosition* start) {
+    if (config.startType < 0 || config.startType > 7) {
+        throw std::invalid_argument("SelfPlayConfig.startType must be in [0, 7]");
+    }
+    Game game = start != nullptr ? start->game : Game();
+
+    // Temperature-exploration copies sample from a short temperature window
+    // even on otherwise clean (temperaturePlies=0) start types (§5.4).
+    const bool explore = start != nullptr && start->explore && config.exploreTemperaturePlies >= 0;
+    const int temperaturePlies = explore ? config.exploreTemperaturePlies : config.temperaturePlies;
+    const float temperature = explore ? config.exploreTemperature : config.temperature;
 
     MctsConfig mctsConfig;
     mctsConfig.cPuct = config.cPuct;
@@ -203,7 +233,6 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
     mctsConfig.dirichletEpsilon = config.dirichletEpsilon;
     mctsConfig.fpuReduction = config.fpuReduction;
     mctsConfig.fpuValue = config.fpuValue;
-    mctsConfig.mateDiscount = config.mateDiscount;
 
     MCTS mcts(evaluator, mctsConfig);
     mcts.seed(gameSeed);
@@ -223,7 +252,7 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
             break;
         }
 
-        if (config.useNoise) {
+        if (config.useNoise && ply < config.noisePlies) {
             mcts.addDirichletNoise();
         }
         mcts.searchBatched(visits, batch);
@@ -235,12 +264,21 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         const std::vector<RootChildStats> stats = mcts.rootStats();
         moveVisits.reserve(stats.size());
         for (const RootChildStats& stat : stats) {
-            moveVisits.push_back(MoveVisit{stat.move, stat.visits, stat.prior});
+            MoveVisit mv;
+            mv.move = stat.move;
+            mv.visits = stat.visits;
+            mv.prior = stat.prior;
+            mv.proven = stat.proven;
+            mv.provenDist = stat.provenDist;
+            moveVisits.push_back(mv);
         }
 
         ReplayRecord record;
         record.planes = encodePosition(game.board()).bytes();
-        const std::vector<PolicyTargetEntry> target = makePolicyTarget(moveVisits, game.sideToMove(), kReplayTopK);
+        // Proof-aware target (§4.2): proven mates/draws take all mass; the
+        // same adjusted support drives the move sampling below.
+        const std::vector<PolicyTargetEntry> target =
+            makeAdjustedPolicyTarget(moveVisits, game.sideToMove(), kReplayTopK);
         const std::size_t targetCount = std::min<std::size_t>(target.size(), static_cast<std::size_t>(kReplayTopK));
         for (std::size_t i = 0; i < targetCount; ++i) {
             record.policyIndex[i] = target[i].index;
@@ -252,7 +290,7 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         }
         const std::vector<std::uint16_t> legalMoves = makeLegalMoveIndices(moveVisits, game.sideToMove());
         record.legalMoveCount = static_cast<std::uint16_t>(legalMoves.size());
-        record.reserved = 0;
+        record.reserved = static_cast<std::uint16_t>(config.startType);
         record.legalMoveIndex.fill(kInvalidPolicyIndex);
         for (std::size_t i = 0; i < legalMoves.size(); ++i) {
             record.legalMoveIndex[i] = legalMoves[i];
@@ -263,8 +301,7 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         record.generation = config.generation;
         records.push_back(record);
 
-        const Move move =
-            (ply < config.temperaturePlies) ? mcts.sampleMove(config.temperature, moveRng) : mcts.bestMove();
+        const Move move = (ply < temperaturePlies) ? mcts.sampleMove(temperature, moveRng) : mcts.bestMove();
         if (move == Move(Move::NO_MOVE)) {
             break;
         }
@@ -310,11 +347,19 @@ std::vector<ReplayRecord> playSelfPlayGame(const BatchedEvaluator& evaluator, co
         result->reason = reason;
         result->adjudicated = adjudicated;
         result->seed = gameSeed;
+        result->startType = config.startType;
+        result->startIndex = start != nullptr ? start->lineIndex : -1;
+        result->startSource =
+            start != nullptr ? (start->source.empty() ? std::string("startpos") : start->source) : "startpos";
+        result->resetClock = start != nullptr && start->resetClock;
     }
     return records;
 }
 
 SelfPlaySummary runSelfPlay(const BatchedEvaluator& evaluator, const SelfPlayConfig& config) {
+    if (!config.starts.empty() && config.starts.size() != static_cast<std::size_t>(std::max(0, config.games))) {
+        throw std::invalid_argument("SelfPlayConfig.starts size must equal games when starts are provided");
+    }
     if (config.writeShards && !config.outputDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(config.outputDir, ec);
@@ -334,7 +379,9 @@ SelfPlaySummary runSelfPlay(const BatchedEvaluator& evaluator, const SelfPlayCon
                                      (static_cast<std::uint32_t>(gameIndex) & 0xFFFFFFU);
 
         SelfPlayGameResult result;
-        std::vector<ReplayRecord> records = playSelfPlayGame(gameEvaluator, config, gameId, gameSeed, &result);
+        const StartPosition* start =
+            config.starts.empty() ? nullptr : &config.starts[static_cast<std::size_t>(gameIndex)];
+        std::vector<ReplayRecord> records = playSelfPlayGame(gameEvaluator, config, gameId, gameSeed, &result, start);
 
         SelfPlaySummary gameSummary;
         gameSummary.games = 1;

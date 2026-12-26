@@ -26,6 +26,7 @@ from .constants import (
     REPLAY_HEADER_SIZE,
     REPLAY_MAGIC_INT,
     REPLAY_MAX_LEGAL_MOVES,
+    REPLAY_MAX_START_TYPE,
     REPLAY_RECORD_SIZE,
     REPLAY_TOPK,
     REPLAY_VERSION,
@@ -175,8 +176,10 @@ def _normalize_legal_fields(
 
 
 def _validate_replay_records(records: np.ndarray) -> None:
-    if np.any(records["reserved"] != 0):
-        raise ReplayFormatError("non-zero reserved field in replay record")
+    # reserved carries the RL start type 0..7 (docs/rl-v3-design.md §5.1);
+    # older shards wrote 0 (startpos), which remains valid.
+    if records.size and int(np.max(records["reserved"])) > REPLAY_MAX_START_TYPE:
+        raise ReplayFormatError("replay record reserved (start type) field exceeds 7")
     _validate_legal_fields(records["legal_move_count"], records["legal_move_index"])
 
 
@@ -335,8 +338,14 @@ def write_replay_shard(
     worker_id: int = 0,
     game_id: int = 0,
     seed: int = 0,
+    reserved: int | np.ndarray | None = None,
 ) -> ShardInfo:
-    """Write a v3 shard in the same byte layout as C++ (atomic via temp + replace)."""
+    """Write a v3 shard in the same byte layout as C++ (atomic via temp + replace).
+
+    ``reserved`` is the RL start type stored per record (§5.1): a scalar
+    broadcast to all records or a per-record array; values must be in
+    0..7. Default 0 (startpos), preserving every existing caller.
+    """
     planes_arr = np.ascontiguousarray(planes, dtype=np.uint8)
     if planes_arr.ndim != 2 or planes_arr.shape[1] != ENCODED_BYTES:
         raise ValueError(f"planes must have shape (N, {ENCODED_BYTES}), got {planes_arr.shape}")
@@ -387,7 +396,20 @@ def write_replay_shard(
         )
         records["legal_move_count"] = legal_count_arr
         records["legal_move_index"] = legal_index_arr
-        records["reserved"] = 0
+        if reserved is None:
+            records["reserved"] = 0
+        elif np.ndim(reserved) == 0:
+            reserved_value = int(reserved)  # type: ignore[arg-type]
+            if not 0 <= reserved_value <= REPLAY_MAX_START_TYPE:
+                raise ValueError(f"reserved start type must be in 0..{REPLAY_MAX_START_TYPE}")
+            records["reserved"] = reserved_value
+        else:
+            reserved_arr = np.asarray(reserved, dtype=np.int64)
+            if reserved_arr.shape != (count,):
+                raise ValueError(f"reserved must have shape ({count},)")
+            if count and (int(reserved_arr.min()) < 0 or int(reserved_arr.max()) > REPLAY_MAX_START_TYPE):
+                raise ValueError(f"reserved start types must be in 0..{REPLAY_MAX_START_TYPE}")
+            records["reserved"] = reserved_arr.astype(np.uint16)
         for name, expected in (
             ("ply", count),
             ("flags", count),
@@ -929,6 +951,7 @@ def make_synthetic_shard(
     generation: int = 0,
     game_id: int = 0,
     flags: np.ndarray | None = None,
+    reserved: int | np.ndarray | None = None,
 ) -> ShardInfo:
     """Create a small deterministic random shard for tests and smoke dry-runs."""
     rng = np.random.default_rng(seed)
@@ -960,4 +983,5 @@ def make_synthetic_shard(
         generation=generation,
         game_id=game_id,
         seed=seed,
+        reserved=reserved,
     )

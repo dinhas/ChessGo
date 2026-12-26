@@ -14,7 +14,7 @@ status sections lag the code (e.g. SL tools described as "planned" exist).
 - **C++ is authoritative** for encoding, legal-move sets and policy indices.
   Python never derives legal moves or re-encodes boards; it only decodes
   C++-produced bytes. SL data enters only via `chessgo-slimport`
-  (PGN/FEN → replay-v2 shards with train/val/test splits by game).
+  (PGN/FEN → replay-v3 shards with train/val/test splits by game).
 - Neural inference: C++ (`NeuralClient`, `chessgo/neural_client.hpp`) → local
   TCP `CGN1` protocol → Python `inference_server.py` (coalescing, per-model
   batch separation; model IDs `latest=0`, `champion=2`). Specs:
@@ -26,7 +26,8 @@ status sections lag the code (e.g. SL tools described as "planned" exist).
   SL checkpoints (`best.pt`/`last.pt`) are directly usable for UCI play,
   match eval, and RL warm-start (`--set train.init_checkpoint=...`).
 - Configs in `configs/`: `sl_mini_cpu.yaml`, `sl_kaggle_cpu.yaml`,
-  `mini_smoke.yaml` (RL CPU smoke), `kaggle_smoke.yaml` (RL 2×T4).
+  `sl_kaggle_gpu.yaml`, `mini_smoke.yaml` (RL CPU smoke), `kaggle_smoke.yaml`
+  (RL 2×T4 smoke), `rl_v3_kaggle.yaml` (RL v3 campaign).
   Scripts accept `--set dotted.path=value` overrides (value JSON-parsed).
 - Python package is **not installed**: scripts insert `python/` into
   `sys.path`; pytest works from repo root via `python/tests/conftest.py`.
@@ -96,12 +97,14 @@ repo. `CHESSGO_WERROR=ON` only turns compiler warnings into errors
   `Board::makeMove<true>`, terminal priority: mate/stalemate → fifty-move →
   insufficient material → threefold).
 - Wire formats are shared constants across C++ headers,
-  `python/chessgo/constants.py`, and `docs/`: 56-plane / 448-byte encoding,
-  replay v2 records of **1108 bytes** (v1 shards are rejected, not migrated;
-  reader also validates header + per-record + whole-shard CRC32), `CGN1`
-  protocol. Changing any of these is a clean-break format change — update
-  both sides, docs, and tests together. Note: plane-55 semantics changed in
-  place, so pre-change shards carry stale zeros and should be regenerated.
+  `python/chessgo/constants.py`, and `docs/`: current 20-plane / 160-byte
+  encoding (ADR-011) and replay v3 records of **820 bytes** (v1 592-byte and
+  v2 1108-byte 56-plane shards are rejected, not migrated; reader also
+  validates header + per-record + whole-shard CRC32), plus the `CGN1`
+  protocol. Changing any of these is a clean-break format change - update
+  both sides, docs, and tests together. Legacy 56-plane / 448-byte
+  checkpoints remain playable via featureset negotiation, but new shards and
+  models are 20-plane.
 - Checkpoint resume is strict: `CODE_VERSION` (`trainer.py`) and the full
   train config must match (`chessgo-checkpoint-v1`). Model/config changes
   that alter shapes break resume by design.
@@ -123,10 +126,16 @@ repo. `CHESSGO_WERROR=ON` only turns compiler warnings into errors
 
 ## Docs pointers
 
-`PLAN.md` (design/roadmap), `docs/decisions.md` (ADR-001…009 — read the
-relevant ADR before reversing a locked decision), `docs/kaggle-runbook.md`,
-`docs/council-review-report.md`. `notebooks/` holds Kaggle session notebooks
-(SL CPU training, Lichess prep, RL smoke); `some/` is scratch — ignore it.
+`PLAN.md` (design/roadmap), `DATASET.md` (public dataset layout and
+provenance), `docs/decisions.md` (ADR-001…011 — read the relevant ADR before
+reversing a locked decision). `notebooks/` holds Kaggle session notebooks
+(SL data prep/training, RL v3 bench/campaign).
+
+Consult `docs/` only when the task actually touches that area — e.g. wire
+formats (`encoding.md`, `replay.md`, `inference-protocol.md`), locked
+decisions (`decisions.md`), the current RL campaign (`rl-v3-design.md`), or
+the web UI (`ui.md`). Otherwise don't read docs by default; executable
+sources (CMake, CI, code) stay authoritative over prose.
 
 ## User constraints (user-stated, do not violate)
 

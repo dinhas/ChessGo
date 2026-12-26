@@ -351,8 +351,9 @@ TEST(replay_v2_write_validation_rejects_invalid_records) {
     const ReplayRecord base = replay_detail::makeRecord(2);
 
     {
+        // reserved is the RL start type: 0..7 accepted, above 7 rejected (§5.1).
         ReplayRecord r = base;
-        r.reserved = 1;
+        r.reserved = 8;
         rejects(r);
     }
     {
@@ -409,10 +410,19 @@ TEST(replay_v3_read_validation_rejects_invalid_records) {
     writeValid();
     CHECK_EQ(readReplayShard(path).size(), static_cast<std::size_t>(1));
 
-    // Non-zero record reserved field with refreshed CRCs is rejected on read.
+    // reserved=startType: values 0..7 round-trip; above 7 is rejected on read.
     writeValid();
     auto bytes = replay_detail::readAllBytes(path);
-    bytes[kReplayHeaderSize + 302] = 1;
+    bytes[kReplayHeaderSize + 302] = 3;
+    replay_detail::refreshAllCrcs(path, bytes, count);
+    {
+        const std::vector<ReplayRecord> typed = readReplayShard(path);
+        REQUIRE(typed.size() == 1);
+        CHECK_EQ(typed[0].reserved, static_cast<std::uint16_t>(3));
+    }
+    writeValid();
+    bytes = replay_detail::readAllBytes(path);
+    bytes[kReplayHeaderSize + 302] = 8;
     replay_detail::refreshAllCrcs(path, bytes, count);
     CHECK_THROWS_AS(readReplayShard(path), std::runtime_error);
 

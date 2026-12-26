@@ -239,6 +239,41 @@ def test_inference_server_register_checkpoint_matches_direct_model(tmp_path) -> 
         server.stop()
 
 
+def test_inference_server_eval_cache_hits_and_weight_invalidation() -> None:
+    model = _tiny_model(7)
+    server = InferenceServer(
+        device="cpu", coalesce_seconds=0.0, models={0: model}, eval_cache_size=16
+    )
+    server.start()
+    try:
+        positions = _encoded_positions(2, seed=11)
+        legal = _legal_lists(2)
+        request = EvalRequest(model_id=0, positions=positions, legal_indices=legal)
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            first = client.evaluate(request)
+            second = client.evaluate(request)
+        assert [r.value for r in second] == [r.value for r in first]
+        assert [r.policy for r in second] == [r.policy for r in first]
+        stats = server.stats()
+        assert stats["cache_hits"] == 2
+        assert stats["batches"] == 1
+        assert stats["positions"] == 2
+
+        replacement = _tiny_model(8)
+        with torch.no_grad():
+            replacement.value_fc2.bias.copy_(torch.tensor([25.0, 0.0, 0.0]))
+        server.register_model(0, replacement)
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            third = client.evaluate(request)
+        assert third[0].value == pytest.approx(-1.0, abs=1e-4)
+        stats_after = server.stats()
+        assert stats_after["cache_hits"] == 2
+        assert stats_after["batches"] == 2
+        assert stats_after["positions"] == 4
+    finally:
+        server.stop()
+
+
 def test_inference_server_zero_planes_mask_only_registered_model() -> None:
     # Train/play alignment knob: a model registered with zero_planes must see
     # those planes as zero even when the wire position has them set, while an

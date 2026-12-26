@@ -1,0 +1,174 @@
+# RL v3 fine-tuning campaign (docs/rl-v3-design.md) — warm-start dec23.pt.
+# Layout: GPU 0 = trainer, GPU 1 = self-play/eval inference (2xT4).
+# Model MUST match dec23.pt (96ch x 8 blocks, emb32, val32x128, 20 planes).
+#
+# Warm start (fresh session only; ignored on resume):
+#   python python/scripts/run_session.py --config configs/rl_v3_kaggle.yaml \
+#       --set train.init_checkpoint=/path/to/dec23.pt \
+#       --set eval.anchor_checkpoint=/path/to/dec23.pt \
+#       --set selfplay.starts_dir=/path/to/rl_v3_pools \
+#       --set state.sl_seed_dir=/path/to/sl_general_shards \
+#       --set state.sl_targeted_dir=/path/to/sl_targeted_shards
+# State: local by default; for the resumable campaign set
+#   --set state.backend=hf --set state.hf_repo=<your-private-state-repo>
+# (confirm the private repo with the owner first, §10.5 — smoke runs stay local).
+#
+# Reward: terminal-only ±1/0, no resign; capped games train policy only
+# (adjudicated_value_weight 0). SL reservoir rows train policy only
+# (sl_value_weight 0). Mate ordering is proven-state lexicographic in MCTS;
+# mate_discount must stay 1.0 (hard error otherwise, §4.4).
+name: rl_v3_kaggle
+seed: 20261219
+max_generations: 1000
+max_minutes: 480.0
+finalize_reserve_seconds: 300.0
+publish_every_generations: 2
+publish_every_minutes: 15.0
+publish_only_at_end: false
+trainer_device: cuda:0
+inference_device: cuda:1
+# Second self-play inference server on the trainer GPU: workers split across
+# cuda:1+cuda:0 during self-play so BOTH T4s run hot in the dominant phase
+# (trainer GPU otherwise idles there); training phase unaffected.
+inference_device_aux: cuda:0
+inference_amp: true
+max_forward_batch: 1024
+coalesce_ms: 1.0
+# Stop by global optimizer steps, not generations (§8.3).
+target_global_steps: 12000
+
+state:
+  backend: local
+  local_dir: /kaggle/working/chessgo_rl_v3_state
+  hf_repo: ""            # private dataset repo for the real campaign (confirm first)
+  hf_repo_type: dataset
+  max_replay_positions: 4000000
+  verify_restore: true
+  # Campaign mode: quota sampler + SL reservoir + manifest provenance (§6).
+  pool_epoch: 1
+  sl_seed_dir: ""        # dir containing train/*.cgr SL shards (notebook sets)
+  sl_targeted_dir: ""    # dir containing train/*.cgr targeted shards (notebook sets)
+  sl_seed_max_positions: 1000000
+  probe_seed_dir: ""     # optional probe gen-0 dir from rl_probe.py
+
+model:
+  channels: 96
+  blocks: 8
+  embedding: 32
+  value_channels: 32
+  value_hidden: 128
+  groups: 8
+  use_se: false
+
+train:
+  optimizer: adamw
+  batch_size: 512
+  lr_max: 0.0003
+  lr_min: 0.00003
+  warmup_steps: 200
+  # Cosine decay over the 12000-step campaign target.
+  decay_steps: 12000
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.0001
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  gradient_accumulation_steps: 1
+  value_weight: 1.0
+  policy_weight: 1.0
+  grad_clip: 1.0
+  amp: true
+  # Eager contiguous training: bench measured eager 5.6k samples/s @512
+  # stably, while compiled variants swung wildly between runs (15.1k and
+  # 0.66k samples/s for compiled+channels_last in successive benches).
+  # Training is minutes of the campaign either way; stability wins.
+  compile_model: false
+  memory_format: contiguous
+  replay_ratio: 3.0
+  min_train_steps_per_generation: 1
+  recent_fraction: 0.6
+  recent_generations: 4
+  adjudicated_value_weight: 0.0
+  init_checkpoint: ""    # set via --set train.init_checkpoint=/path/to/dec23.pt
+  sl_value_weight: 0.0
+  inference_zero_planes: []
+  history_unmask: true
+  # Batch quotas (§6.2): SL reservoir 20% policy-only; RL 80% split by type.
+  quota_sl_general: 0.14
+  quota_sl_targeted: 0.06
+  quota_rl:
+    "0": 0.24
+    "1": 0.16
+    "2": 0.12
+    "3": 0.08
+    "4": 0.08
+    "5": 0.08
+    "6": 0.04
+    "7": 0.0
+
+selfplay:
+  # Bench v5 (steady-state, campaign-like games/worker): 2 worker processes
+  # beat 4 (14.2k vs 12.0k inf pos/s wall @256v, batches ~188 vs ~141) and
+  # 16 in-flight games/worker already saturates batch filling at batch32 —
+  # more threads only add RAM (trees) without throughput. One worker per
+  # inference GPU (primary cuda:1, aux cuda:0) keeps both T4s fed.
+  workers: 2
+  games_per_worker: 16
+  concurrent_games: 16
+  visits: 256
+  batch_size: 32
+  temperature_plies: 20
+  temperature: 1.0
+  c_puct: 1.5
+  dirichlet_alpha: 0.3
+  dirichlet_epsilon: 0.25
+  fpu_reduction: 0.15
+  fpu_value: 0.0
+  mate_discount: 1.0
+  max_plies: 512
+  timeout_seconds: 3600.0
+  # Per-type games per generation (192 total; frozen post-probe, §11).
+  games_by_type:
+    startpos: 56
+    opening: 36
+    sharp: 28
+    worse: 18
+    conversion: 18
+    endgame: 28
+    history: 8
+  visits_by_type: {}
+  starts_dir: ""         # rl_v3_pools dir with starts_type_{1..7}.jsonl (notebook sets)
+  explore_fraction: 0.2
+
+eval:
+  enabled: true
+  every_generations: 5
+  visits: 256
+  screening_visits: 64
+  batch_size: 4
+  c_puct: 1.5
+  fpu_reduction: 0.15
+  fpu_value: 0.0
+  mate_discount: 1.0
+  max_plies: 256
+  opening_plies: 4
+  seed: 9001
+  games_vs_random: 0
+  games_vs_champion: 400
+  promote_method: sprt
+  promote_score: 0.55
+  promote_min_games: 100
+  promote_alpha: 0.05
+  promote_beta: 0.05
+  timeout_seconds: 1800.0
+  # RL v3 gates at fixed global-step looks (§10.2).
+  gates_mode: rl_v3
+  anchor_checkpoint: ""  # frozen dec23.pt copy (notebook sets via --set)
+  look_steps: [2400, 4800, 7200, 9600, 12000]
+  suite_dir: ""
+  ece_file: ""
+  starts_file: ""
+  sf_path: ""
+  sf_sha256: ""
+  sf_nodes: 0

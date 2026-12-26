@@ -284,7 +284,11 @@ std::array<std::uint8_t, kEncodedBytes> EncodedPosition::bytes() const {
     return out;
 }
 
-std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& visits, Color perspective, int topK) {
+namespace {
+
+std::vector<PolicyTargetEntry> quantizePolicyTarget(const std::vector<MoveVisit>& visits,
+                                                      const std::vector<double>& weights, Color perspective,
+                                                      int topK) {
     std::vector<PolicyTargetEntry> target;
     if (topK <= 0 || visits.empty()) {
         return target;
@@ -296,26 +300,8 @@ std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& vi
     };
     std::vector<Candidate> candidates;
     candidates.reserve(visits.size());
-    double totalVisits = 0.0;
-    double totalPriors = 0.0;
-    for (const MoveVisit& visit : visits) {
-        const double v = visit.visits > 0 ? static_cast<double>(visit.visits) : 0.0;
-        const double p = std::isfinite(visit.prior) && visit.prior > 0.0 ? visit.prior : 0.0;
-        totalVisits += v;
-        totalPriors += p;
-        candidates.push_back({policyIndex(visit.move, perspective), v});
-    }
-
-    if (!(totalVisits > 0.0)) {
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            const double p = std::isfinite(visits[i].prior) && visits[i].prior > 0.0 ? visits[i].prior : 0.0;
-            candidates[i].weight = p;
-        }
-    }
-    if (!(totalVisits > 0.0) && !(totalPriors > 0.0)) {
-        for (Candidate& candidate : candidates) {
-            candidate.weight = 1.0;
-        }
+    for (std::size_t i = 0; i < visits.size(); ++i) {
+        candidates.push_back({policyIndex(visits[i].move, perspective), weights[i]});
     }
 
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
@@ -347,6 +333,130 @@ std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& vi
         target[i].probability = static_cast<std::uint16_t>(probability);
     }
     return target;
+}
+
+}  // namespace
+
+std::vector<double> adjustedWeights(const std::vector<MoveVisit>& moves) {
+    std::vector<double> weights(moves.size(), 0.0);
+    if (moves.empty()) {
+        return weights;
+    }
+    const auto visitsOf = [](const MoveVisit& m) { return m.visits > 0 ? static_cast<double>(m.visits) : 0.0; };
+    const auto priorOf = [](const MoveVisit& m) {
+        return std::isfinite(m.prior) && m.prior > 0.0 ? m.prior : 0.0;
+    };
+
+    bool anyWin = false;
+    bool anyDraw = false;
+    bool anyUnknown = false;
+    std::uint16_t minWinDist = 0;
+    std::uint16_t maxLossDist = 0;
+    for (const MoveVisit& m : moves) {
+        switch (m.proven) {
+            case Proven::Win:
+                if (!anyWin || m.provenDist < minWinDist) {
+                    minWinDist = m.provenDist;
+                }
+                anyWin = true;
+                break;
+            case Proven::Draw:
+                anyDraw = true;
+                break;
+            case Proven::Unknown:
+                anyUnknown = true;
+                break;
+            case Proven::Loss:
+                if (m.provenDist > maxLossDist) {
+                    maxLossDist = m.provenDist;
+                }
+                break;
+        }
+    }
+
+    // Fill weights for the selected support class. `visits` split when any
+    // visits exist; UNKNOWN additionally falls back to priors, then equal.
+    const auto fill = [&](const auto& selected, bool priorFallback) {
+        double totalVisits = 0.0;
+        double totalPriors = 0.0;
+        for (const std::size_t i : selected) {
+            totalVisits += visitsOf(moves[i]);
+            totalPriors += priorOf(moves[i]);
+        }
+        for (const std::size_t i : selected) {
+            if (totalVisits > 0.0) {
+                weights[i] = visitsOf(moves[i]);
+            } else if (priorFallback && totalPriors > 0.0) {
+                weights[i] = priorOf(moves[i]);
+            } else {
+                weights[i] = 1.0;
+            }
+        }
+    };
+
+    if (anyWin) {
+        std::vector<std::size_t> selected;
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            if (moves[i].proven == Proven::Win && moves[i].provenDist == minWinDist) {
+                selected.push_back(i);
+            }
+        }
+        fill(selected, false);
+    } else if (anyDraw) {
+        std::vector<std::size_t> selected;
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            if (moves[i].proven == Proven::Draw) {
+                selected.push_back(i);
+            }
+        }
+        fill(selected, false);
+    } else if (anyUnknown) {
+        std::vector<std::size_t> selected;
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            if (moves[i].proven == Proven::Unknown) {
+                selected.push_back(i);
+            }
+        }
+        fill(selected, true);
+    } else {
+        // Every move provably loses: keep only the longest-delaying defences.
+        std::vector<std::size_t> selected;
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            if (moves[i].proven == Proven::Loss && moves[i].provenDist == maxLossDist) {
+                selected.push_back(i);
+            }
+        }
+        fill(selected, false);
+    }
+    return weights;
+}
+
+std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& visits, Color perspective, int topK) {
+    if (topK <= 0 || visits.empty()) {
+        return {};
+    }
+    double totalVisits = 0.0;
+    double totalPriors = 0.0;
+    for (const MoveVisit& visit : visits) {
+        totalVisits += visit.visits > 0 ? static_cast<double>(visit.visits) : 0.0;
+        totalPriors += std::isfinite(visit.prior) && visit.prior > 0.0 ? visit.prior : 0.0;
+    }
+    std::vector<double> weights(visits.size(), 0.0);
+    for (std::size_t i = 0; i < visits.size(); ++i) {
+        if (totalVisits > 0.0) {
+            weights[i] = visits[i].visits > 0 ? static_cast<double>(visits[i].visits) : 0.0;
+        } else if (totalPriors > 0.0) {
+            weights[i] = std::isfinite(visits[i].prior) && visits[i].prior > 0.0 ? visits[i].prior : 0.0;
+        } else {
+            weights[i] = 1.0;
+        }
+    }
+    return quantizePolicyTarget(visits, weights, perspective, topK);
+}
+
+std::vector<PolicyTargetEntry> makeAdjustedPolicyTarget(const std::vector<MoveVisit>& visits, Color perspective,
+                                                        int topK) {
+    return quantizePolicyTarget(visits, adjustedWeights(visits), perspective, topK);
 }
 
 std::vector<std::uint16_t> makeLegalMoveIndices(const std::vector<MoveVisit>& visits, Color perspective) {

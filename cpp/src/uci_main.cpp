@@ -20,7 +20,7 @@ void printUsage(std::ostream& out) {
            "  --c-puct F                    PUCT exploration constant (default 1.5)\n"
            "  --fpu-reduction F             first-play urgency reduction (default 0.15)\n"
            "  --fpu-value F                 absolute unvisited Q when reduction is 0 (default 0.0)\n"
-           "  --mate-discount F           terminal mate value discount per ply from root (default 1.0 = off)\n"
+           "  --mate-discount F           deprecated no-op: must be 1.0 (proven-state ordering replaces scalar mate discount)\n"
            "  --featureset FS             neural input featureset: nohistory20 (default) or history56;\n"
            "                              must match the checkpoint registered under --model-id\n";
 }
@@ -83,7 +83,12 @@ CliOptions parseArgs(int argc, char** argv) {
         } else if (flag == "--fpu-value") {
             options.mcts.fpuValue = parseFloat(requireValue(argc, argv, i, flag), flag);
         } else if (flag == "--mate-discount") {
-            options.mcts.mateDiscount = parseFloat(requireValue(argc, argv, i, flag), flag);
+            const float value = parseFloat(requireValue(argc, argv, i, flag), flag);
+            if (value != 1.0f) {
+                throw std::invalid_argument(
+                    "--mate-discount must be 1.0: scalar mate discount removed, proven-state "
+                    "ordering replaces it (docs/rl-v3-design.md §4.4)");
+            }
         } else if (flag == "--featureset") {
             const std::string value = requireValue(argc, argv, i, flag);
             if (!chessgo::parseFeatureSet(value, options.neural.featureSet)) {

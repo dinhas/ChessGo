@@ -331,9 +331,13 @@ def build_engine_command(
     model_id: int | None,
     host: str = "127.0.0.1",
     port: int = 0,
-    batch_size: int = 4,
+    # Default 32 leaves per neural RPC (was 4): the single-game search is
+    # inference-bound, and larger batches amortize per-call overhead for a
+    # large nodes/sec win at some search-staleness cost (virtual loss keeps
+    # batch leaves diverse). Mirrors play_uci.py's --batch default.
+    batch_size: int = 32,
     featureset: int | str | None = None,
-    mate_discount: float = 0.99,
+    mate_discount: float = 1.0,
 ) -> list[str]:
     """Material placeholder when model_id is None, else neural via CGN1 (mirrors play_uci.py).
 
@@ -379,19 +383,36 @@ def zero_planes_for_checkpoint(
 ) -> tuple[int, ...] | None:
     """Planes to mask for ``path`` in the UI, or None for ordinary serving.
 
-    Applies to 20-plane checkpoints trained on the Lichess Stockfish-eval pool
-    (FEN counters fixed at ``0 1``), identified by filename
-    (``finalstockfish.pt``) or by checkpoint provenance
-    (``extra.source`` naming ``Lichess/chess-position-evaluations`` — e.g.
-    retrains downloaded as ``dec23.pt`` from the same imported shards).
+    Metadata-first (RL v3 §4.3, shared ``checkpoint_mask`` helper): when the
+    checkpoint file is readable and carries ``inference_zero_planes`` (even
+    ``[]``), that declared mask wins — e.g. an RL-fine-tuned ``best.pt`` is
+    never masked. Otherwise the legacy rule applies: 20-plane checkpoints
+    trained on the Lichess Stockfish-eval pool (FEN counters fixed at
+    ``0 1``), identified by filename (``finalstockfish.pt``) or by checkpoint
+    provenance (``extra.source`` naming
+    ``Lichess/chess-position-evaluations`` — e.g. retrains downloaded as
+    ``dec23.pt`` from the same imported shards).
     """
-    if planes != 20:
+    from .checkpoint_mask import declared_mask, is_rl_session_checkpoint, legacy_mask
+
+    try:
+        from .trainer import read_checkpoint_metadata
+
+        metadata = read_checkpoint_metadata(path)
+    except Exception:  # noqa: BLE001 - unreadable/stub paths use caller params
+        metadata = None
+    # Declared metadata wins; without a declaration the caller-supplied
+    # (planes, source) legacy rule governs (preserves this helper's pure
+    # parameter semantics for existing callers/tests). RL session
+    # checkpoints (gen_<n>_step_<n>.pt) are exempt from the legacy rule:
+    # they were fine-tuned with history planes active (history_unmask).
+    declared = declared_mask(metadata)
+    if declared is not None:
+        return declared or None
+    if is_rl_session_checkpoint(path):
         return None
-    if Path(str(path)).name.lower() == FINALSTOCKFISH_FILENAME:
-        return FINALSTOCKFISH_ZERO_PLANES
-    if "Lichess/chess-position-evaluations" in (source or ""):
-        return FINALSTOCKFISH_ZERO_PLANES
-    return None
+    legacy = legacy_mask(path, planes, source)
+    return legacy or None
 
 
 def _checkpoint_source(path: str) -> str:

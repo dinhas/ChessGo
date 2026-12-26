@@ -115,5 +115,7 @@ train:
   policy_weight: 1.0
   value_weight: 0.5
   adjudicated_value_weight: 0.0
+  # Fixed-counter Stockfish FENs: history planes untrained, declare masked (§4.3).
+  inference_zero_planes: [17, 18, 19]
   grad_clip: 1.0
   amp: false

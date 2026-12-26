@@ -22,4 +22,17 @@ inline constexpr std::string_view kStartFen = chess::constants::STARTPOS;
 // draws. Real rules still decide all outcomes before this cap.
 inline constexpr int kAdjudicationPlyCap = 512;
 
+// Proven game-theoretic outcome of a search node, from the perspective of the
+// side to move at that node (docs/rl-v3-design.md §4.1). For a root child it is
+// projected onto the mover at the root: Win = the move forces mate for the
+// mover, Loss = the move is mated against best defence, Draw = proven drawn
+// with best play from that move (e.g. every defence is met by a forced
+// repetition/stalemate). Unknown means no proof was found within the search.
+enum class Proven : std::uint8_t {
+    Unknown,
+    Win,
+    Loss,
+    Draw,
+};
+
 }  // namespace chessgo

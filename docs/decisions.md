@@ -465,7 +465,7 @@ draws.
 
 ### Context
 
-The council review (`docs/council-review-report.md`) found that a 20-game
+The council review found that a 20-game
 point-estimate promotion gate at half the self-play visit budget could not
 distinguish 55% from 50% (95% CI ≈ ±0.22), that `_last_eval_generation` was
 set before skip/failure checks so finalization never retried a failed eval,
@@ -713,9 +713,9 @@ that C++ owns legality/encoding and Python never derives legal moves
 - **Supersedes:** the 56-plane layout, 4-ply history planes and replay v2
   record size in ADR-004/ADR-007 and `docs/encoding.md`/`docs/replay.md`.
   Encoding orientation, policy indices and all other technical decisions
-  remain in force. Data-side context: `docs/stockfish-data-migration.md`
-  (Stockfish-labelled position dataset, ≥7M positions, replaces human-game
-  SL labels per ADR-009's allowance for engine-labelled data).
+  remain in force. Data-side context: the Stockfish-labelled position dataset
+  (≥7M positions, replaces human-game SL labels per ADR-009's allowance for
+  engine-labelled data; layout/provenance in `DATASET.md`).
 
 ### Context
 

@@ -38,12 +38,14 @@ from typing import Any
 import torch
 
 from .config import SessionConfig, config_hash
-from .constants import INPUT_PLANES
+from .constants import INPUT_PLANES, START_TYPE_BY_NAME, START_TYPE_NAMES
 from .inference_server import InferenceServer
 from .match_runner import MatchSettings, MatchSide, paired_candidate_scores, promotion_decision, run_match
 from .model import ModelConfig
-from .replay import ReplayBuffer, load_sidecar_entries
-from .selfplay_bridge import make_worker_specs, run_selfplay_workers
+from .quota_sampler import QuotaReplaySampler
+from .replay import ReplayBuffer, load_sidecar_entries, read_replay_header
+from .rl_pools import PoolManager
+from .selfplay_bridge import SelfPlayWorkerSpec, make_worker_specs, run_selfplay_workers
 from .state import (
     CHECKPOINT_PREFIX,
     EVAL_PREFIX,
@@ -69,6 +71,7 @@ from .trainer import (
 LOGGER = logging.getLogger("chessgo.orchestrator")
 
 MODEL_LATEST = 0
+MODEL_ANCHOR = 1
 MODEL_CHAMPION = 2
 
 REPORT_FORMAT = "chessgo-session-report-v1"
@@ -83,6 +86,22 @@ MIN_PHASE_SECONDS = 5.0
 class Binaries:
     selfplay: str
     match: str
+
+
+def _splitmix_worker_seed(base_seed: int, generation: int, worker_id: int, session_salt: int) -> int:
+    """Same mixing as selfplay_bridge.make_worker_specs (kept in sync)."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    mixed = (
+        int(base_seed)
+        + int(generation) * 0x9E3779B97F4A7C15
+        + int(worker_id) * 0xD1B54A32D192ED03
+        + int(session_salt) * 0x94D049BB133111EB
+    ) & mask
+    mixed = (mixed + 0x9E3779B97F4A7C15) & mask
+    z = mixed
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+    return (z ^ (z >> 31)) & mask
 
 
 def _make_run_id() -> str:
@@ -229,6 +248,8 @@ def _aggregate_train_metrics(
         "policy_mass_outside_target",
         "grad_norm",
         "adjudicated_fraction",
+        "sl_fraction",
+        "history_plane_nonzero_fraction",
         "replay_generation_mean",
         "replay_generation_min",
         "replay_generation_max",
@@ -266,6 +287,8 @@ class SessionRunner:
         self.config_hash = config_hash(config)
         self.trainer_device = resolve_device(config.trainer_device)
         self.inference_device = resolve_device(config.inference_device)
+        aux_raw = str(getattr(config, "inference_device_aux", "") or "").strip()
+        self.inference_device_aux = resolve_device(aux_raw) if aux_raw else None
 
         for subdir in ("checkpoints", "replay", "replay_bundles", "selfplay", "eval", "runs", "verify"):
             (self.work_dir / subdir).mkdir(parents=True, exist_ok=True)
@@ -277,6 +300,7 @@ class SessionRunner:
         self.trainer: Trainer | None = None
         self.replay: ReplayBuffer | None = None
         self.server: InferenceServer | None = None
+        self.server_aux: InferenceServer | None = None
         self.gpu_sampler: _GpuSampler | None = None
 
         self.latest_checkpoint_local: Path | None = None
@@ -289,6 +313,17 @@ class SessionRunner:
         self._uploaded: set[tuple[str, str]] = set()
         self._pending_uploads: list[tuple[Path, str]] = []
         self.run_log_path = self.work_dir / "runs" / f"{self.run_id}.jsonl"
+
+        # RL v3 campaign state (docs/rl-v3-design.md §6/§8). ``sampler`` is
+        # only built in campaign mode (pool_epoch >= 1); legacy sessions keep
+        # training straight from the ReplayBuffer.
+        self.sampler: QuotaReplaySampler | None = None
+        self.pool_manager: PoolManager | None = None
+        self._campaign = False
+        self._sl_seed_id: str | None = None
+        self._pending_probe_positions = 0
+        self._last_look_step = 0
+        self._anchor_local: Path | None = None
 
         self.generation_history: list[dict[str, Any]] = []
         self.eval_history: list[dict[str, Any]] = []
@@ -316,6 +351,167 @@ class SessionRunner:
             recent_fraction=tr.recent_fraction,
             recent_generations=tr.recent_generations,
         )
+
+    def _make_sampler(self) -> QuotaReplaySampler:
+        tr = self.config.train
+        rl_fractions = {int(k): float(v) for k, v in (getattr(tr, "quota_rl", {}) or {}).items()}
+        return QuotaReplaySampler(
+            sl_general_fraction=float(getattr(tr, "quota_sl_general", 0.14)),
+            sl_targeted_fraction=float(getattr(tr, "quota_sl_targeted", 0.06)),
+            rl_fractions=rl_fractions or None,
+            recent_fraction=tr.recent_fraction,
+            recent_generations=tr.recent_generations,
+        )
+
+    def _init_campaign_state(self, remote: dict[str, Any] | None = None) -> None:
+        manifest_epoch = int((remote or {}).get("pool_epoch", 0) or 0)
+        self._campaign = self.config.state.pool_epoch >= 1 or manifest_epoch >= 1
+        if self._campaign:
+            self.sampler = self._make_sampler()
+        starts_dir = str(self.config.selfplay.starts_dir or "").strip()
+        if starts_dir:
+            cursors = (remote or {}).get("start_cursors") or {}
+            self.pool_manager = PoolManager(starts_dir, cursors=cursors)
+        if remote is not None:
+            self._sl_seed_id = remote.get("sl_seed_id")
+            self._last_look_step = int(remote.get("last_look_step", 0) or 0)
+
+    def _sl_shard_files(self, seed_dir: str) -> list[Path]:
+        root = Path(seed_dir)
+        train_dir = root / "train"
+        if train_dir.is_dir():
+            return sorted(train_dir.glob("*.cgr"))
+        return sorted(root.glob("*.cgr"))
+
+    def _seed_sl_reservoir(self) -> None:
+        """Fresh-init only (§6.1): copy SL reservoir shards into the work dir.
+
+        Copies (never symlinks) whole ``train/`` shards per source in sorted
+        order until the per-source position cap, with source-prefixed file
+        names so general/targeted shards can never collide in bundles or
+        restore. The ``val/`` split is never touched. Seeded positions never
+        count toward step accounting (§6.5).
+        """
+        st = self.config.state
+        if self.sampler is None:
+            return
+        import hashlib
+
+        cap = int(st.sl_seed_max_positions)
+        fingerprint: list[list[Any]] = []
+        seeded_total = 0
+        for source, seed_dir, prefix, subdir in (
+            ("sl-general", str(st.sl_seed_dir or ""), "slg_", "sl_general"),
+            ("sl-targeted", str(st.sl_targeted_dir or ""), "slt_", "sl_targeted"),
+        ):
+            if not seed_dir.strip():
+                continue
+            files = self._sl_shard_files(seed_dir)
+            if not files:
+                raise FileNotFoundError(f"no .cgr shards found under SL seed dir for {source}: {seed_dir}")
+            dest_dir = self.work_dir / "replay" / subdir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            positions = 0
+            for shard_path in files:
+                info = read_replay_header(shard_path)
+                fingerprint.append([source, shard_path.name, int(shard_path.stat().st_size), int(info.crc32)])
+                if cap > 0 and positions >= cap:
+                    continue
+                dest = dest_dir / (prefix + shard_path.name)
+                if not dest.is_file():
+                    shutil.copy2(shard_path, dest)
+                sidecar_src = shard_path.with_name(shard_path.name + ".json")
+                sidecar_dest = dest.with_name(dest.name + ".json")
+                if sidecar_src.is_file() and not sidecar_dest.is_file():
+                    shutil.copy2(sidecar_src, sidecar_dest)
+                self.sampler.add_shard(dest, source=source, pool_epoch=int(st.pool_epoch))
+                self.shard_meta[dest.resolve()] = {
+                    "path": f"{REPLAY_PREFIX}/{dest.name}",
+                    "local": str(dest),
+                    "sidecar": str(sidecar_dest) if sidecar_dest.is_file() else None,
+                    "restored": False,
+                    "records": int(info.record_count),
+                    "crc32": int(info.crc32),
+                    "generation": int(info.generation),
+                    "worker_id": int(info.worker_id),
+                    "game_id": int(info.game_id),
+                    "seed": int(info.seed),
+                    "result": None,
+                    "reason": "sl_seed",
+                    "adjudicated": False,
+                    "plies": int(info.record_count),
+                    "source": source,
+                    "pool_epoch": int(st.pool_epoch),
+                }
+                positions += int(info.record_count)
+                seeded_total += int(info.record_count)
+            self.logger.info(
+                "seeded SL reservoir %s from %s: %d positions (cap %d)%s",
+                source,
+                seed_dir,
+                positions,
+                cap,
+                " [cap reached]" if cap > 0 and positions >= cap else "",
+            )
+        if fingerprint:
+            canonical = json.dumps(sorted(fingerprint), separators=(",", ":")).encode("utf-8")
+            self._sl_seed_id = hashlib.sha256(canonical).hexdigest()
+        self.logger.info("SL reservoir seeding complete: %d positions, seed_id=%s", seeded_total, self._sl_seed_id)
+
+    def _seed_probe_shards(self) -> None:
+        """Fresh-init only: register probe generation-0 shards (§6.5/§10.1).
+
+        Positions are held in ``_pending_probe_positions`` and added to the
+        first training generation's ``new_positions`` exactly once.
+        """
+        probe_dir = str(self.config.state.probe_seed_dir or "").strip()
+        if not probe_dir:
+            return
+        files = sorted(Path(probe_dir).glob("*.cgr"))
+        if not files:
+            raise FileNotFoundError(f"no probe seed shards found under {probe_dir}")
+        dest_dir = self.work_dir / "replay" / "probe0"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        total = 0
+        for shard_path in files:
+            dest = dest_dir / shard_path.name
+            if not dest.is_file():
+                shutil.copy2(shard_path, dest)
+            sidecar_src = shard_path.with_name(shard_path.name + ".json")
+            sidecar_dest = dest.with_name(dest.name + ".json")
+            if sidecar_src.is_file() and not sidecar_dest.is_file():
+                shutil.copy2(sidecar_src, sidecar_dest)
+            info = self.replay.add_shard_file(dest, verify_records=True)
+            if self.sampler is not None:
+                self.sampler.add_shard(dest, source="rl", pool_epoch=int(self.config.state.pool_epoch))
+            entry: dict[str, Any] = {}
+            if sidecar_dest.is_file():
+                try:
+                    entry = json.loads(sidecar_dest.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    entry = {}
+            self.shard_meta[dest.resolve()] = {
+                "path": f"{REPLAY_PREFIX}/{dest.name}",
+                "local": str(dest),
+                "sidecar": str(sidecar_dest) if sidecar_dest.is_file() else None,
+                "restored": False,
+                "records": int(info.record_count),
+                "crc32": int(info.crc32),
+                "generation": int(info.generation),
+                "worker_id": int(info.worker_id),
+                "game_id": int(info.game_id),
+                "seed": int(info.seed),
+                "result": entry.get("result"),
+                "reason": entry.get("reason"),
+                "adjudicated": entry.get("adjudicated"),
+                "plies": entry.get("plies", int(info.record_count)),
+                "source": "rl",
+                "pool_epoch": int(self.config.state.pool_epoch),
+                "start_type": entry.get("startType"),
+            }
+            total += int(info.record_count)
+        self._pending_probe_positions = total
+        self.logger.info("seeded %d probe generation-0 positions from %s (counted in first generation)", total, probe_dir)
 
     def _ensure_uploaded(self, local_path: str | Path, remote_path: str) -> None:
         key = (str(local_path), str(remote_path))
@@ -366,21 +562,46 @@ class SessionRunner:
             init_extra: dict[str, Any] = {"run_id": self.run_id, "kind": "initial", "session": 1}
             init_ckpt = str(getattr(self.config.train, "init_checkpoint", "") or "").strip()
             if init_ckpt:
-                src_meta = self.trainer.load_weights_only(init_ckpt, strict_model_config=True)
+                # RL v3 (§4.3): history_unmask zeroes the never-trained
+                # stem slices for planes 17-19 at warm-start so the RL
+                # candidate learns them from real game history. Fresh init
+                # only (resume strict-loads the checkpoint instead).
+                zero_planes: tuple[int, ...] = ()
+                if getattr(self.config.train, "history_unmask", False):
+                    if int(self.config.model.input_planes) != 20:
+                        raise ValueError(
+                            "train.history_unmask requires a 20-plane model "
+                            f"(configured input_planes={self.config.model.input_planes})"
+                        )
+                    zero_planes = (17, 18, 19)
+                src_meta = self.trainer.load_weights_only(
+                    init_ckpt, strict_model_config=True, zero_input_planes=zero_planes
+                )
                 init_extra.update(
                     {
                         "init_checkpoint": init_ckpt,
+                        "source": init_ckpt,
+                        "zeroed_input_planes": src_meta.get("zeroed_input_planes", []),
                         "init_source_global_step": int(src_meta["source_global_step"]),
                         "init_source_generation": int(src_meta["source_generation"]),
                         "init_source_kind": src_meta.get("extra", {}).get("kind"),
                     }
                 )
                 self.logger.info(
-                    "warm-started fresh RL weights from %s (source_step=%d, optimizer/LR/step reset to 0)",
+                    "warm-started fresh RL weights from %s (source_step=%d, optimizer/LR/step reset to 0; "
+                    "zeroed_input_planes=%s)",
                     init_ckpt,
                     src_meta["source_global_step"],
+                    src_meta.get("zeroed_input_planes", []),
+                )
+            elif getattr(self.config.train, "history_unmask", False):
+                self.logger.warning(
+                    "train.history_unmask=true but no train.init_checkpoint set: no stem zeroing applied"
                 )
             self.replay = self._make_replay_buffer()
+            self._init_campaign_state()
+            self._seed_sl_reservoir()
+            self._seed_probe_shards()
             local = self.work_dir / "checkpoints" / "gen_000000_init.pt"
             self.trainer.save_checkpoint(local, generation=0, extra=init_extra)
             self.latest_checkpoint_local = local
@@ -524,26 +745,69 @@ class SessionRunner:
                     temporary.replace(target)
 
         replay = self._make_replay_buffer()
+        self._init_campaign_state(remote)
+        manifest_epoch = int(remote.get("pool_epoch", 0) or 0)
         shard_meta: dict[Path, dict[str, Any]] = {}
+        quarantined = 0
         for entry in replay_entries:
             remote_path = str(entry["path"])
             local_shard = self.work_dir / "replay" / PurePosixPath(remote_path).name
             if not local_shard.is_file():
                 raise FileNotFoundError(f"restored replay shard missing locally: {local_shard}")
-            shard_info = replay.add_shard_file(local_shard, verify_records=False)
+            entry_source = entry.get("source")
+            entry_epoch = int(entry.get("pool_epoch", 0) or 0)
+            # Campaign classification (§6.4): SL reservoir shards feed only
+            # the quota sampler; RL shards without a pool epoch in a campaign
+            # manifest are quarantined (skipped from training, left in place,
+            # never silently relabelled as type-0). Legacy manifests (no
+            # pool_epoch anywhere) restore exactly as before.
+            in_sampler_only = self._campaign and entry_source in ("sl-general", "sl-targeted")
+            quarantine = (
+                self._campaign
+                and not in_sampler_only
+                and manifest_epoch >= 1
+                and (entry_source != "rl" or entry_epoch == 0)
+            )
+            if in_sampler_only or quarantine:
+                shard_info = read_replay_header(local_shard)
+            else:
+                shard_info = replay.add_shard_file(local_shard, verify_records=False)
+                if self.sampler is not None:
+                    self.sampler.add_shard(
+                        local_shard,
+                        source="rl",
+                        pool_epoch=entry_epoch or manifest_epoch or int(self.config.state.pool_epoch),
+                    )
             if "records" in entry and int(entry["records"]) != shard_info.record_count:
                 raise RuntimeError(f"replay shard record count mismatch for {remote_path}")
             if "crc32" in entry and int(entry["crc32"]) != shard_info.crc32:
                 raise RuntimeError(f"replay shard crc mismatch for {remote_path}")
+            if in_sampler_only and self.sampler is not None:
+                self.sampler.add_shard(
+                    local_shard,
+                    source=str(entry_source),
+                    pool_epoch=entry_epoch or manifest_epoch,
+                )
+            if quarantine:
+                quarantined += 1
             shard_meta[local_shard.resolve()] = {
                 **entry,
                 "path": remote_path,
                 "local": str(local_shard),
                 "restored": True,
                 "uploaded": True,
+                "source": entry_source if entry_source is not None else "rl",
+                "pool_epoch": entry_epoch,
+                "quarantined": bool(quarantine),
             }
         self.replay = replay
         self.shard_meta = shard_meta
+        if quarantined:
+            self.logger.warning(
+                "quarantined %d restored replay shards (RL entries without pool_epoch in a campaign "
+                "manifest); they stay in the manifest but are excluded from training pools",
+                quarantined,
+            )
 
         champion_entry = remote.get("champion") or checkpoint_entry
         if not isinstance(champion_entry, dict) or not champion_entry.get("path"):
@@ -576,6 +840,62 @@ class SessionRunner:
         )
 
     # ------------------------------------------------------------------- server
+    def _apply_server_mask(self, model_id: int, path: str | Path) -> None:
+        """Apply the checkpoint's declared inference plane mask (§4.3).
+
+        Always called (even for an empty mask) so re-registering a model_id
+        never inherits a stale mask from its previous occupant.
+        """
+        from .checkpoint_mask import mask_for_checkpoint
+
+        mask = mask_for_checkpoint(str(path))
+        for server in (self.server, self.server_aux):
+            if server is None:
+                continue
+            setter = getattr(server, "set_zero_planes", None)
+            if callable(setter):
+                setter(int(model_id), mask)
+
+    def _servers_stats_pair(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        primary = self.server.stats() if self.server is not None else {}
+        aux = self.server_aux.stats() if self.server_aux is not None else {}
+        return primary, aux
+
+    def _combined_server_delta(
+        self,
+        before: tuple[dict[str, Any], dict[str, Any]],
+        after: tuple[dict[str, Any], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Sum per-server deltas (dual-GPU self-play); per-server detail kept."""
+        primary = _server_delta(before[0], after[0])
+        aux = _server_delta(before[1], after[1]) if before[1] or after[1] else None
+        if aux is None:
+            return primary
+        combined = dict(primary)
+        for key in ("requests", "positions", "batches", "failures"):
+            combined[key] = int(primary[key]) + int(aux[key])
+        combined["inferenceSeconds"] = round(
+            float(primary["inferenceSeconds"]) + float(aux["inferenceSeconds"]), 4
+        )
+        combined["maxBatchPositions"] = max(
+            int(primary["maxBatchPositions"]), int(aux["maxBatchPositions"])
+        )
+        seconds = float(combined["inferenceSeconds"])
+        combined["positionsPerSecond"] = (
+            round(float(combined["positions"]) / seconds, 2) if seconds > 0 else 0.0
+        )
+        combined["servers"] = [primary, aux]
+        return combined
+
+    def _register_latest_on_aux(self, local: str | Path) -> None:
+        """Mirror MODEL_LATEST onto the aux inference server (self-play only)."""
+        if self.server_aux is None:
+            return
+        self.server_aux.register_checkpoint(MODEL_LATEST, str(local))
+        self._apply_server_mask(MODEL_LATEST, local)
+
     def _start_inference_server(self) -> None:
         self.server = InferenceServer(
             host="127.0.0.1",
@@ -583,15 +903,44 @@ class SessionRunner:
             device=self.inference_device,
             amp=self.config.inference_amp,
             max_forward_batch=self.config.max_forward_batch,
+            # NOTE: coalesce stays config-driven here (unlike the UI/Lichess
+            # single-client paths): parallel selfplay workers are truly
+            # concurrent, so the timed window merges their requests into
+            # larger forward batches.
             coalesce_seconds=self.config.coalesce_ms / 1000.0,
+            # ONNX fast path for CPU inference devices only (the server
+            # gates it to CPU, so GPU selfplay/eval is unchanged eager
+            # PyTorch on CUDA). Same fp32 graph; fallback if unavailable.
+            use_onnx_cpu=True,
+            use_compile=bool(getattr(self.config, "inference_compile", False)),
+            channels_last=bool(getattr(self.config, "inference_channels_last", False)),
         )
         self.server.register_checkpoint(MODEL_LATEST, str(self.latest_checkpoint_local))
+        self._apply_server_mask(MODEL_LATEST, self.latest_checkpoint_local)
         assert self.champion is not None
         champion_local = Path(self.champion["local"])
         if champion_local.resolve() == self.latest_checkpoint_local.resolve():
             self.server.register_model(MODEL_CHAMPION, self.server.get_model(MODEL_LATEST))
+            self._apply_server_mask(MODEL_CHAMPION, self.latest_checkpoint_local)
         else:
             self.server.register_checkpoint(MODEL_CHAMPION, str(champion_local))
+            self._apply_server_mask(MODEL_CHAMPION, champion_local)
+        # Frozen anchor (RL v3 §8.2): the dec23 SL checkpoint, registered
+        # under its own model id and masked per checkpoint metadata, so gate
+        # matches measure the candidate against the exact artifact that was
+        # warm-started while the candidate itself plays unmasked.
+        anchor_setting = str(self.config.eval.anchor_checkpoint or "").strip()
+        if anchor_setting:
+            anchor_src = Path(anchor_setting)
+            if not anchor_src.is_file():
+                raise FileNotFoundError(f"eval.anchor_checkpoint not found: {anchor_src}")
+            anchor_local = self.work_dir / "checkpoints" / "anchor_checkpoint.pt"
+            if anchor_src.resolve() != anchor_local.resolve():
+                if not (anchor_local.is_file() and anchor_local.stat().st_size == anchor_src.stat().st_size):
+                    shutil.copy2(anchor_src, anchor_local)
+            self._anchor_local = anchor_local
+            self.server.register_checkpoint(MODEL_ANCHOR, str(anchor_local))
+            self._apply_server_mask(MODEL_ANCHOR, anchor_local)
         self.server.start()
         self.logger.info(
             "inference server listening on 127.0.0.1:%d device=%s amp=%s",
@@ -599,6 +948,35 @@ class SessionRunner:
             self.server.device,
             self.server.use_amp,
         )
+        # Optional aux inference server (dual-GPU self-play): a second
+        # InferenceServer on inference_device_aux serving MODEL_LATEST to
+        # half the self-play workers, so both GPUs work during the dominant
+        # self-play phase (the trainer GPU otherwise idles through it).
+        # Matches/eval stay on the primary server; the aux model is resident
+        # but idle during training (few MB VRAM alongside the trainer).
+        if (
+            self.inference_device_aux is not None
+            and self.inference_device_aux != self.inference_device
+        ):
+            self.server_aux = InferenceServer(
+                host="127.0.0.1",
+                port=0,
+                device=self.inference_device_aux,
+                amp=self.config.inference_amp,
+                max_forward_batch=self.config.max_forward_batch,
+                coalesce_seconds=self.config.coalesce_ms / 1000.0,
+                use_onnx_cpu=True,
+                use_compile=bool(getattr(self.config, "inference_compile", False)),
+                channels_last=bool(getattr(self.config, "inference_channels_last", False)),
+            )
+            self._register_latest_on_aux(self.latest_checkpoint_local)
+            self.server_aux.start()
+            self.logger.info(
+                "aux inference server listening on 127.0.0.1:%d device=%s amp=%s (self-play workers split across both)",
+                self.server_aux.port,
+                self.server_aux.device,
+                self.server_aux.use_amp,
+            )
 
     # ------------------------------------------------------------------ selfplay
     def _remaining_soft_seconds(self) -> float:
@@ -617,6 +995,7 @@ class SessionRunner:
             "adjudicatedFraction": 0.0,
             "outcomeMix": {},
             "drawReasonMix": {},
+            "byType": {},
             "gameLengthPlies": {"games": 0, "mean": 0.0, "min": 0, "max": 0},
             "elapsedSeconds": 0.0,
             "positionsPerSecond": 0.0,
@@ -625,6 +1004,285 @@ class SessionRunner:
             "skipReason": reason,
             "inference": _server_delta(self.server.stats(), self.server.stats()) if self.server else {},
             "workersDetail": [],
+        }
+
+    def _ingest_selfplay_shards(
+        self, shards_dir: Path, generation: int, entries: list[dict[str, Any]]
+    ) -> tuple[int, dict[str, int], dict[str, int], list[int]]:
+        """Verify + register one batch of self-play shards (legacy or per-type)."""
+        new_positions = 0
+        outcome_mix: dict[str, int] = {}
+        draw_reason_mix: dict[str, int] = {}
+        game_lengths: list[int] = []
+        for entry in entries:
+            shard_local = (shards_dir / str(entry["file"])).resolve()
+            shard_info = self.replay.add_shard_file(shard_local, verify_records=True)
+            if int(entry.get("records", -1)) != shard_info.record_count:
+                raise RuntimeError(f"sidecar/shard record mismatch for {entry['file']}")
+            if int(entry.get("crc32", -1)) != shard_info.crc32:
+                raise RuntimeError(f"sidecar/shard crc mismatch for {entry['file']}")
+            if int(entry.get("generation", -1)) != generation:
+                raise RuntimeError(f"sidecar generation mismatch for {entry['file']}")
+            remote_path = f"{REPLAY_PREFIX}/{shard_local.name}"
+            sidecar_path = shard_local.with_name(shard_local.name + ".json")
+            self.shard_meta[shard_local] = {
+                "path": remote_path,
+                "local": str(shard_local),
+                "sidecar": str(sidecar_path) if sidecar_path.is_file() else None,
+                "restored": False,
+                "records": shard_info.record_count,
+                "crc32": shard_info.crc32,
+                "generation": shard_info.generation,
+                "worker_id": shard_info.worker_id,
+                "game_id": shard_info.game_id,
+                "seed": shard_info.seed,
+                "result": entry.get("result"),
+                "reason": entry.get("reason"),
+                "adjudicated": entry.get("adjudicated"),
+                "plies": entry.get("plies"),
+                "source": "rl",
+                "pool_epoch": int(self.config.state.pool_epoch),
+                "start_type": entry.get("startType"),
+                "start_source": entry.get("startSource"),
+                "start_index": entry.get("startIndex"),
+                "reset_clock": entry.get("resetClock"),
+            }
+            if self.sampler is not None:
+                self.sampler.add_shard(
+                    shard_local, source="rl", pool_epoch=int(self.config.state.pool_epoch)
+                )
+            new_positions += shard_info.record_count
+            reason = str(entry.get("reason") or "unknown")
+            outcome_mix[reason] = outcome_mix.get(reason, 0) + 1
+            if int(entry.get("result", 0)) == 0:
+                draw_reason_mix[reason] = draw_reason_mix.get(reason, 0) + 1
+            if entry.get("plies") is not None:
+                game_lengths.append(int(entry["plies"]))
+            elif entry.get("records") is not None:
+                game_lengths.append(int(entry["records"]))
+        return new_positions, outcome_mix, draw_reason_mix, game_lengths
+
+    def _trim_sampler_rl(self) -> None:
+        if self.sampler is None:
+            return
+        removed = self.sampler.trim_rl(self.config.state.max_replay_positions)
+        for ref in removed:
+            self.shard_meta.pop(Path(ref.path), None)
+        if removed:
+            self.logger.info("quota sampler trimmed %d oldest RL shards at the replay cap", len(removed))
+
+    def _type_selfplay_params(self, start_type: int) -> dict[str, Any]:
+        """Per-type exploration parameters (§5.4 table)."""
+        sp = self.config.selfplay
+        name = START_TYPE_NAMES[start_type]
+        visits = int((sp.visits_by_type or {}).get(name, sp.visits))
+        if start_type == 0:
+            return {
+                "visits": visits,
+                "temperature_plies": int(sp.temperature_plies),
+                "temperature": float(sp.temperature),
+                "dirichlet_epsilon": float(sp.dirichlet_epsilon),
+                "use_noise": True,
+                "noise_plies": None,
+            }
+        if start_type == 1:
+            return {
+                "visits": visits,
+                "temperature_plies": 0,
+                "temperature": 1.0,
+                "dirichlet_epsilon": 0.10,
+                "use_noise": True,
+                "noise_plies": 6,
+            }
+        return {
+            "visits": visits,
+            "temperature_plies": 0,
+            "temperature": 1.0,
+            "dirichlet_epsilon": 0.0,
+            "use_noise": False,
+            "noise_plies": 0,
+        }
+
+    def _run_selfplay_per_type(
+        self, generation: int, output_dir: Path, effective_timeout: float
+    ) -> dict[str, Any]:
+        """RL v3 per-type self-play (§8.1): one worker batch per start type."""
+        import numpy as _np
+
+        sp = self.config.selfplay
+        games_by_type = sp.games_by_type or {}
+        if self.pool_manager is None and any(
+            START_TYPE_BY_NAME[name] > 0 and count > 0 for name, count in games_by_type.items()
+        ):
+            raise RuntimeError(
+                "selfplay.games_by_type includes start types > 0 but selfplay.starts_dir is not "
+                "configured (or the pool directory is missing)"
+            )
+        server_before = self._servers_stats_pair()
+        started = time.monotonic()
+        summaries: list[dict[str, Any]] = []
+        by_type: dict[str, Any] = {}
+        total_new = 0
+        outcome_mix: dict[str, int] = {}
+        draw_reason_mix: dict[str, int] = {}
+        game_lengths: list[int] = []
+
+        ordered_types = sorted(games_by_type.items(), key=lambda item: START_TYPE_BY_NAME[item[0]])
+        for type_name, games_total in ordered_types:
+            start_type = START_TYPE_BY_NAME[type_name]
+            if int(games_total) <= 0:
+                continue
+            params = self._type_selfplay_params(start_type)
+            type_dir = output_dir / f"type_{start_type}"
+            type_dir.mkdir(parents=True, exist_ok=True)
+            base_games, remainder = divmod(int(games_total), int(sp.workers))
+            specs: list[SelfPlayWorkerSpec] = []
+            for worker_id in range(int(sp.workers)):
+                worker_games = base_games + (1 if worker_id < remainder else 0)
+                if worker_games <= 0:
+                    continue
+                starts_file = ""
+                if start_type > 0:
+                    rng = _np.random.default_rng(
+                        (int(self.config.seed) ^ (generation * 1_000_003) ^ (start_type * 10_007) ^ worker_id)
+                        & 0xFFFFFFFF
+                    )
+                    materialized = self.pool_manager.materialize(
+                        start_type,
+                        worker_games,
+                        type_dir / f"starts_w{worker_id}.jsonl",
+                        rng,
+                        explore_fraction=float(sp.explore_fraction),
+                    )
+                    starts_file = str(materialized)
+                # Dual-GPU self-play: odd workers talk to the aux server.
+                worker_port = (
+                    self.server_aux.port
+                    if self.server_aux is not None and worker_id % 2 == 1
+                    else self.server.port
+                )
+                specs.append(
+                    SelfPlayWorkerSpec(
+                        binary=self.binaries.selfplay,
+                        output_dir=type_dir,
+                        host="127.0.0.1",
+                        port=worker_port,
+                        model_id=MODEL_LATEST,
+                        worker_id=worker_id,
+                        generation=generation,
+                        seed=_splitmix_worker_seed(
+                            self.config.seed, generation, worker_id, self.session_number
+                        ),
+                        games=worker_games,
+                        visits=int(params["visits"]),
+                        batch_size=sp.batch_size,
+                        temperature_plies=int(params["temperature_plies"]),
+                        temperature=float(params["temperature"]),
+                        c_puct=sp.c_puct,
+                        dirichlet_alpha=sp.dirichlet_alpha,
+                        dirichlet_epsilon=float(params["dirichlet_epsilon"]),
+                        fpu_reduction=sp.fpu_reduction,
+                        fpu_value=sp.fpu_value,
+                        mate_discount=sp.mate_discount,
+                        concurrent_games=sp.concurrent_games,
+                        max_plies=sp.max_plies,
+                        timeout_seconds=effective_timeout,
+                        use_noise=bool(params["use_noise"]),
+                        starts_file=starts_file,
+                        start_type=start_type,
+                        noise_plies=params["noise_plies"],
+                        explore_temp_plies=8 if start_type >= 2 else -1,
+                        explore_temperature=0.8,
+                    )
+                )
+            type_summaries = run_selfplay_workers(specs)
+            summaries.extend(type_summaries)
+            expected = sum(int(item["games"]) for item in type_summaries)
+            entries = load_sidecar_entries(type_dir)
+            if len(entries) != expected:
+                raise RuntimeError(
+                    f"type {start_type}: expected {expected} replay shards, found {len(entries)} in {type_dir}"
+                )
+            new_positions, type_outcome, type_draw, type_lengths = self._ingest_selfplay_shards(
+                type_dir, generation, entries
+            )
+            for key, value in type_outcome.items():
+                outcome_mix[key] = outcome_mix.get(key, 0) + value
+            for key, value in type_draw.items():
+                draw_reason_mix[key] = draw_reason_mix.get(key, 0) + value
+            game_lengths.extend(type_lengths)
+            total_new += new_positions
+            mate_games = sum(1 for e in entries if str(e.get("reason")) == "checkmate")
+            decided = sum(1 for e in entries if int(e.get("result", 0)) != 0)
+            capped = sum(1 for e in entries if bool(e.get("adjudicated")))
+            by_type[str(start_type)] = {
+                "name": type_name,
+                "games": len(entries),
+                "positions": new_positions,
+                "matePct": round(mate_games / len(entries), 6) if entries else 0.0,
+                "decidedPct": round(decided / len(entries), 6) if entries else 0.0,
+                "capPct": round(capped / len(entries), 6) if entries else 0.0,
+                "avgPlies": round(sum(type_lengths) / len(type_lengths), 2) if type_lengths else 0.0,
+            }
+            self.logger.info(
+                "generation %d self-play type %d (%s): %d games, %d positions, mate %.1f%% cap %.1f%%",
+                generation,
+                start_type,
+                type_name,
+                len(entries),
+                new_positions,
+                100.0 * by_type[str(start_type)]["matePct"],
+                100.0 * by_type[str(start_type)]["capPct"],
+            )
+
+        self._trim_sampler_rl()
+        wall_seconds = time.monotonic() - started
+        inference = self._combined_server_delta(server_before, self._servers_stats_pair())
+        total_games = sum(int(item["games"]) for item in summaries)
+        adjudicated_games = sum(int(item["adjudicated"]) for item in summaries)
+        game_length_stats = {
+            "games": len(game_lengths),
+            "mean": round(sum(game_lengths) / len(game_lengths), 2) if game_lengths else 0.0,
+            "min": min(game_lengths) if game_lengths else 0,
+            "max": max(game_lengths) if game_lengths else 0,
+        }
+        self.logger.info(
+            "generation %d self-play (per-type): %d games, %d positions in %.2fs (%.1f pos/s, %.1f games/h), "
+            "inference %.1f pos/s in %d batches (mean %.1f), mean game %.1f plies, adjudicated %d/%d",
+            generation,
+            total_games,
+            total_new,
+            wall_seconds,
+            total_new / wall_seconds if wall_seconds > 0 else 0.0,
+            total_games * 3600.0 / wall_seconds if wall_seconds > 0 else 0.0,
+            inference["positionsPerSecond"],
+            inference["batches"],
+            inference["meanBatchPositions"],
+            game_length_stats["mean"],
+            adjudicated_games,
+            total_games,
+        )
+        return {
+            "workers": sp.workers,
+            "games": total_games,
+            "positions": total_new,
+            "whiteWins": sum(int(item["whiteWins"]) for item in summaries),
+            "blackWins": sum(int(item["blackWins"]) for item in summaries),
+            "draws": sum(int(item["draws"]) for item in summaries),
+            "adjudicated": adjudicated_games,
+            "adjudicatedFraction": round(adjudicated_games / total_games, 6) if total_games else 0.0,
+            "outcomeMix": outcome_mix,
+            "drawReasonMix": draw_reason_mix,
+            "byType": by_type,
+            "perType": True,
+            "gameLengthPlies": game_length_stats,
+            "concurrentGames": int(sp.concurrent_games),
+            "effectiveTimeoutSeconds": round(float(effective_timeout), 3),
+            "elapsedSeconds": round(wall_seconds, 4),
+            "positionsPerSecond": round(total_new / wall_seconds, 2) if wall_seconds > 0 else 0.0,
+            "gamesPerHour": round(total_games * 3600.0 / wall_seconds, 2) if wall_seconds > 0 else 0.0,
+            "inference": inference,
+            "workersDetail": summaries,
         }
 
     def _run_selfplay(self, generation: int) -> dict[str, Any]:
@@ -643,6 +1301,8 @@ class SessionRunner:
         if output_dir.exists():
             raise RuntimeError(f"self-play output directory already exists: {output_dir}")
         output_dir.mkdir(parents=True, exist_ok=True)
+        if sp.games_by_type:
+            return self._run_selfplay_per_type(generation, output_dir, effective_timeout)
         specs = make_worker_specs(
             binary=self.binaries.selfplay,
             output_dir=output_dir,
@@ -668,12 +1328,16 @@ class SessionRunner:
             mate_discount=sp.mate_discount,
             concurrent_games=sp.concurrent_games,
         )
-        server_before = self.server.stats()
+        # Dual-GPU self-play: odd workers talk to the aux server.
+        if self.server_aux is not None:
+            for index, spec in enumerate(specs):
+                if index % 2 == 1:
+                    spec.port = self.server_aux.port
+        server_before = self._servers_stats_pair()
         started = time.monotonic()
         summaries = run_selfplay_workers(specs)
         wall_seconds = time.monotonic() - started
-        server_after = self.server.stats()
-        inference = _server_delta(server_before, server_after)
+        inference = self._combined_server_delta(server_before, self._servers_stats_pair())
 
         total_games = sum(int(item["games"]) for item in summaries)
         total_positions = sum(int(item["positions"]) for item in summaries)
@@ -683,46 +1347,10 @@ class SessionRunner:
             raise RuntimeError(
                 f"expected {expected_shards} replay shards from self-play, found {len(entries)} in {output_dir}"
             )
-        new_positions = 0
-        outcome_mix: dict[str, int] = {}
-        draw_reason_mix: dict[str, int] = {}
-        game_lengths: list[int] = []
-        for entry in entries:
-            shard_local = (output_dir / str(entry["file"])).resolve()
-            shard_info = self.replay.add_shard_file(shard_local, verify_records=True)
-            if int(entry.get("records", -1)) != shard_info.record_count:
-                raise RuntimeError(f"sidecar/shard record mismatch for {entry['file']}")
-            if int(entry.get("crc32", -1)) != shard_info.crc32:
-                raise RuntimeError(f"sidecar/shard crc mismatch for {entry['file']}")
-            if int(entry.get("generation", -1)) != generation:
-                raise RuntimeError(f"sidecar generation mismatch for {entry['file']}")
-            remote_path = f"{REPLAY_PREFIX}/{shard_local.name}"
-            sidecar_path = shard_local.with_name(shard_local.name + ".json")
-            self.shard_meta[shard_local] = {
-                "path": remote_path,
-                "local": str(shard_local),
-                "sidecar": str(sidecar_path) if sidecar_path.is_file() else None,
-                "restored": False,
-                "records": shard_info.record_count,
-                "crc32": shard_info.crc32,
-                "generation": shard_info.generation,
-                "worker_id": shard_info.worker_id,
-                "game_id": shard_info.game_id,
-                "seed": shard_info.seed,
-                "result": entry.get("result"),
-                "reason": entry.get("reason"),
-                "adjudicated": entry.get("adjudicated"),
-                "plies": entry.get("plies"),
-            }
-            new_positions += shard_info.record_count
-            reason = str(entry.get("reason") or "unknown")
-            outcome_mix[reason] = outcome_mix.get(reason, 0) + 1
-            if int(entry.get("result", 0)) == 0:
-                draw_reason_mix[reason] = draw_reason_mix.get(reason, 0) + 1
-            if entry.get("plies") is not None:
-                game_lengths.append(int(entry["plies"]))
-            elif entry.get("records") is not None:
-                game_lengths.append(int(entry["records"]))
+        new_positions, outcome_mix, draw_reason_mix, game_lengths = self._ingest_selfplay_shards(
+            output_dir, generation, entries
+        )
+        self._trim_sampler_rl()
 
         adjudicated_games = sum(int(item["adjudicated"]) for item in summaries)
         game_length_stats = {
@@ -772,10 +1400,17 @@ class SessionRunner:
     def _run_training(self, generation: int, new_positions: int) -> dict[str, Any]:
         tr = self.config.train
         steps = training_steps_for_generation(new_positions, tr)
+        target_steps = int(getattr(self.config, "target_global_steps", 0) or 0)
+        if target_steps > 0:
+            remaining_steps = target_steps - int(self.trainer.global_step)
+            steps = max(0, min(steps, remaining_steps))
         skipped_before = int(self.trainer.amp_skipped_steps)
         started = time.monotonic()
+        # Campaign mode trains from the quota sampler (same sample_batch
+        # signature); the ReplayBuffer remains the RL storage/stats window.
+        replay_source = self.sampler if self.sampler is not None else self.replay
         metrics = self.trainer.train_steps(
-            self.replay,
+            replay_source,
             steps,
             batch_size=tr.batch_size,
             should_stop=lambda: time.monotonic() >= self._soft_deadline,
@@ -786,6 +1421,10 @@ class SessionRunner:
         )
         aggregate["ampSkippedSteps"] = int(self.trainer.amp_skipped_steps) - skipped_before
         aggregate["ampSkippedStepsTotal"] = int(self.trainer.amp_skipped_steps)
+        if self.sampler is not None and self.sampler.last_batch_stats:
+            aggregate["quotaBatchStats"] = self.sampler.last_batch_stats
+        if target_steps > 0:
+            aggregate["targetGlobalSteps"] = target_steps
         if int(aggregate["steps"]) == 0:
             # Zero successful steps (deadline reached before the first step,
             # no new positions, or every attempt overflowed): do not save or
@@ -815,6 +1454,8 @@ class SessionRunner:
         self.latest_checkpoint_generation = generation
         self.latest_checkpoint_global_step = int(self.trainer.global_step)
         self.server.register_checkpoint(MODEL_LATEST, str(local))
+        self._apply_server_mask(MODEL_LATEST, local)
+        self._register_latest_on_aux(local)
         aggregate["checkpoint"] = remote
         aggregate["checkpointRegistered"] = True
         aggregate["policyLoss"] = aggregate.get("policy_loss")
@@ -843,10 +1484,48 @@ class SessionRunner:
         self._eval_status[generation] = status
         self._last_eval_status = status
 
+    def _run_gates(self, generation: int) -> list[dict[str, Any]]:
+        """RL v3 gate looks (§10.2): fire (and persist) crossed looks.
+
+        Pass 1 records crossed looks only — the match/suite/ECE/Stockfish
+        harnesses land with the gates pass before the full campaign, and a
+        crossed look must never be silently skipped or re-fired on resume
+        (``_last_look_step`` persists in the manifest)."""
+        global_step = int(self.trainer.global_step) if self.trainer is not None else 0
+        crossed = [
+            int(step)
+            for step in (self.config.eval.look_steps or [])
+            if self._last_look_step < int(step) <= global_step
+        ]
+        if not crossed:
+            self._record_eval_status(generation, "completed")
+            return []
+        self._last_look_step = max(crossed)
+        self.logger.warning(
+            "rl_v3 gate look(s) crossed at generation %d (steps %s, global_step=%d): gate harnesses "
+            "deferred to the gates pass; look recorded, legacy SPRT blocks skipped in rl_v3 mode",
+            generation,
+            crossed,
+            global_step,
+        )
+        self._record_eval_status(generation, "completed")
+        return [
+            {
+                "kind": "gates_look_deferred",
+                "generation": int(generation),
+                "globalStep": global_step,
+                "lookSteps": crossed,
+                "deferred": True,
+                "gatesMode": "rl_v3",
+            }
+        ]
+
     def _run_eval(self, generation: int) -> list[dict[str, Any]]:
         ev = self.config.eval
         if not ev.enabled:
             return []
+        if str(getattr(ev, "gates_mode", "legacy")) == "rl_v3":
+            return self._run_gates(generation)
         # NOTE: _last_eval_generation is deliberately NOT set here. It is
         # set only after every requested block completes, so a skipped
         # (time budget) or failed (match error) eval is retried by
@@ -992,6 +1671,8 @@ class SessionRunner:
                 current_model = self.server.get_model(MODEL_LATEST)
                 assert current_model is not None
                 self.server.register_model(MODEL_CHAMPION, current_model)
+                # The promoted champion is the latest object: carry its mask.
+                self._apply_server_mask(MODEL_CHAMPION, self.latest_checkpoint_local)
                 self.champion = {
                     "path": self.latest_checkpoint_remote,
                     "local": str(self.latest_checkpoint_local),
@@ -1065,15 +1746,24 @@ class SessionRunner:
         staged_shards: list[tuple[dict[str, Any], str | None]] = []
 
         ordered_metas: list[dict[str, Any]] = []
-        new_metas: list[dict[str, Any]] = []
+        buffer_keys: set[Path] = set()
         for shard_path in self.replay.shard_paths:
             key = shard_path.resolve()
+            buffer_keys.add(key)
             meta = self.shard_meta.get(key)
             if meta is None:
                 raise RuntimeError(f"missing manifest metadata for replay shard {shard_path}")
             ordered_metas.append(meta)
-            if not meta.get("restored") and not meta.get("uploaded"):
-                new_metas.append(meta)
+        # Campaign extras (§6.4): SL reservoir shards live only in the quota
+        # sampler and quarantined shards stay in place — both persist in the
+        # manifest after the RL window. RL metas missing from the buffer
+        # were trimmed by the replay cap and stay excluded.
+        for key, meta in self.shard_meta.items():
+            if key in buffer_keys:
+                continue
+            if meta.get("source") in ("sl-general", "sl-targeted") or meta.get("quarantined"):
+                ordered_metas.append(meta)
+        new_metas = [meta for meta in ordered_metas if not meta.get("restored") and not meta.get("uploaded")]
 
         bundle_remote: str | None = None
         if new_metas and getattr(self.store, "bundle_replay", False):
@@ -1117,6 +1807,8 @@ class SessionRunner:
                     "reason",
                     "adjudicated",
                     "plies",
+                    "source",
+                    "pool_epoch",
                 )
                 if key_name in meta
             }
@@ -1178,6 +1870,13 @@ class SessionRunner:
             },
             "replay_shards": replay_entries,
             "replay_positions": int(self.replay.total_positions),
+            "pool_epoch": int(self.config.state.pool_epoch),
+            "rl_design": "v3" if int(self.config.state.pool_epoch) >= 1 else "legacy",
+            "sl_positions": int(self.sampler.sl_positions) if self.sampler is not None else 0,
+            "sl_seed_id": self._sl_seed_id,
+            "start_cursors": self.pool_manager.to_state() if self.pool_manager is not None else {},
+            "last_look_step": int(self._last_look_step),
+            "quarantined_shards": sum(1 for meta in ordered_metas if meta.get("quarantined")),
             "model_config": self.config.model.to_dict(),
             "train_config": self.trainer.train_config.to_dict(),
             "latest_train_metrics": last_generation.get("train") if last_generation else None,
@@ -1268,7 +1967,14 @@ class SessionRunner:
         # Self-play uses the current (pre-training) model before it is swapped.
         record["selfplay"] = self._run_selfplay(generation)
         self.generation = generation
-        record["train"] = self._run_training(generation, int(record["selfplay"]["positions"]))
+        new_positions = int(record["selfplay"]["positions"])
+        if self._pending_probe_positions:
+            # Probe gen-0 positions count exactly once, in the first
+            # training generation after seeding (§6.5).
+            record["probeSeedPositions"] = self._pending_probe_positions
+            new_positions += self._pending_probe_positions
+            self._pending_probe_positions = 0
+        record["train"] = self._run_training(generation, new_positions)
         if self.config.eval.enabled and generation % int(self.config.eval.every_generations) == 0:
             record["eval"] = self._run_eval(generation)
         else:
@@ -1280,14 +1986,21 @@ class SessionRunner:
             self._publish("periodic")
 
     def _session_loop(self) -> None:
+        target_steps = int(getattr(self.config, "target_global_steps", 0) or 0)
         done = 0
         while done < int(self.config.max_generations):
+            if target_steps > 0 and int(self.trainer.global_step) >= target_steps:
+                self.stop_reason = "target_steps"
+                break
             if self._remaining_soft_seconds() <= MIN_PHASE_SECONDS:
                 self.stop_reason = "time_budget"
                 self.logger.info("time budget reached; stopping before generation %d", self.generation + 1)
                 break
             self._run_generation(self.generation + 1)
             done += 1
+            if target_steps > 0 and int(self.trainer.global_step) >= target_steps:
+                self.stop_reason = "target_steps"
+                break
         if self.stop_reason is None:
             self.stop_reason = "max_generations"
 
@@ -1327,6 +2040,8 @@ class SessionRunner:
         total_train_seconds = sum(float(item["elapsedSeconds"]) for item in train_entries)
         train_non_empty = [item for item in train_entries if int(item["steps"]) > 0]
         server_stats = self.server.stats() if self.server is not None else {}
+        if self.server_aux is not None:
+            server_stats = {**server_stats, "aux": self.server_aux.stats()}
 
         report: dict[str, Any] = {
             "format": REPORT_FORMAT,
@@ -1483,5 +2198,7 @@ class SessionRunner:
         finally:
             if self.gpu_sampler is not None:
                 self.gpu_sampler.stop()
+            if self.server_aux is not None:
+                self.server_aux.stop()
             if self.server is not None:
                 self.server.stop()

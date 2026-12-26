@@ -153,6 +153,11 @@ struct MoveVisit {
     Move move = Move(Move::NO_MOVE);
     int visits = 0;
     double prior = 0.0;
+    // Proven outcome of playing `move`, from the mover's perspective (see
+    // Proven in types.hpp). Unknown for legacy callers (slimport, tests).
+    Proven proven = Proven::Unknown;
+    // Plies from the root to the proven mate (witness distance), Win/Loss only.
+    std::uint16_t provenDist = 0;
 };
 
 struct PolicyTargetEntry {
@@ -166,6 +171,21 @@ struct PolicyTargetEntry {
 // kInvalidPolicyIndex / 0.
 std::vector<PolicyTargetEntry> makePolicyTarget(const std::vector<MoveVisit>& visits, Color perspective,
                                                 int topK = 32);
+
+// Proof-aware target weights aligned with `moves` (docs/rl-v3-design.md §4.2):
+// any proven-WINNING move restricts all mass to the shortest proven mates;
+// else any proven-DRAW restricts mass to draws; else unproven moves carry
+// their visits (prior/equal fallbacks); else (every move provably loses) mass
+// goes only to the longest-delaying losses. Within the selected class the
+// split is proportional to visits when any exist, else equal (DRAW/UNKNOWN
+// unproven fall back to priors first). Non-selected moves get weight 0.
+std::vector<double> adjustedWeights(const std::vector<MoveVisit>& moves);
+
+// Same sparse top-k quantization as makePolicyTarget, over adjustedWeights.
+// Self-play records proof-aware targets through this; the played move is
+// selected from the same adjusted support in MCTS.
+std::vector<PolicyTargetEntry> makeAdjustedPolicyTarget(const std::vector<MoveVisit>& visits, Color perspective,
+                                                        int topK = 32);
 
 // Returns every legal root move's canonical policy index in ascending order.
 // Self-play stores this full legal list (replay v3) alongside the top-k target

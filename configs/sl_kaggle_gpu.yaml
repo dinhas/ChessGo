@@ -79,5 +79,8 @@ train:
   policy_weight: 1.0
   value_weight: 0.5
   adjudicated_value_weight: 0.0
+  # Stockfish FENs carried fixed 0/1 counters: planes 17-19 were always zero
+  # in training, so checkpoints must declare them masked at inference (§4.3).
+  inference_zero_planes: [17, 18, 19]
   grad_clip: 1.0
   amp: true

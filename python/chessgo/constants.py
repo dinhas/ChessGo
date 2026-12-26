@@ -62,6 +62,21 @@ REPLAY_HEADER_SIZE = 64
 REPLAY_RECORD_SIZE = 820
 REPLAY_TOPK = 32
 REPLAY_MAX_LEGAL_MOVES = 256
+# Record "reserved" field carries the RL start type (docs/rl-v3-design.md
+# §5.1): 0 startpos, 1 opening, 2 sharp, 3 worse, 4 conversion, 5 endgame,
+# 6 history, 7 phaseB. Values above this bound are a format error.
+REPLAY_MAX_START_TYPE = 7
+START_TYPE_NAMES = {
+    0: "startpos",
+    1: "opening",
+    2: "sharp",
+    3: "worse",
+    4: "conversion",
+    5: "endgame",
+    6: "history",
+    7: "phaseb",
+}
+START_TYPE_BY_NAME = {name: code for code, name in START_TYPE_NAMES.items()}
 
 # Neural inference protocol (docs/inference-protocol.md).
 # v2 requests carry input_planes/encoded_bytes in the header so one server can

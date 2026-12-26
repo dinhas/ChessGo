@@ -100,7 +100,7 @@ structured dtype `RECORD_DTYPE` in `python/chessgo/replay.py` and by
 | 292 | 4 | u32 | gameId | same as header |
 | 296 | 4 | u32 | generation | generation label |
 | 300 | 2 | u16 | legalMoveCount | number of entries in the full legal-move list (`0..256`) |
-| 302 | 2 | u16 | reserved | always `0` |
+| 302 | 2 | u16 | reserved | RL start type `0..7` (0 startpos, 1 opening, 2 sharp, 3 worse, 4 conversion, 5 endgame, 6 history, 7 phaseB; `docs/rl-v3-design.md` §5.1). Shards written before RL v3 carry `0`. |
 | 304 | 512 | u16[256] | legalMoveIndex | full legal-move set: first `legalMoveCount` slots are canonical policy indices (`0..20479`, unique, ascending in emitter output); remaining slots padded with `0xFFFF` |
 | 816 | 4 | u32 | crc32 | CRC32 (IEEE 802.3, same as `zlib.crc32`) of bytes `0..815` |
 
@@ -123,7 +123,7 @@ Notes:
   `train.adjudicated_value_weight` (default `0.0`, i.e. excluded).
 - Validation (both Python and C++): `legalMoveCount <= 256`, active slots are
   non-`0xFFFF` canonical indices `<= 20479`, inactive slots are `0xFFFF`,
-  active indices within a record are unique, `reserved == 0`.
+  active indices within a record are unique, `reserved <= 7` (start type).
 
 ## 4. Verification and sampling in Python
 

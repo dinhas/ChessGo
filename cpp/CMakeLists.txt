@@ -37,6 +37,7 @@ endfunction()
 # neural bridge, match runner and the UCI front end.
 add_library(chessgo_core STATIC
     src/game.cpp
+    src/starts.cpp
     src/evaluator.cpp
     src/encoding.cpp
     src/replay.cpp

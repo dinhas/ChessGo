@@ -49,13 +49,15 @@ class MatchSettings:
     c_puct: float = 1.5
     fpu_reduction: float = 0.15
     fpu_value: float = 0.0
-    mate_discount: float = 0.99
+    mate_discount: float = 1.0
     max_plies: int = 512
     opening_plies: int = 4
     seed: int = 1
     swap_colors: bool = True
     details_out: Path | None = None
     timeout_seconds: float | None = 1800.0
+    # Optional JSONL starts file (§9.2); colour-swapped pairs share a start.
+    starts_file: str = ""
 
 
 def build_match_command(
@@ -113,6 +115,8 @@ def build_match_command(
         command.extend(["--details-out", str(settings.details_out)])
     if not settings.swap_colors:
         command.append("--no-swap-colors")
+    if settings.starts_file:
+        command.extend(["--starts-file", str(settings.starts_file)])
     return command
 
 

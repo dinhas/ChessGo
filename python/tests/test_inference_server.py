@@ -237,3 +237,91 @@ def test_inference_server_register_checkpoint_matches_direct_model(tmp_path) -> 
             assert response.policy == pytest.approx(probs[row, : len(legal[row])].tolist(), abs=1e-5)
     finally:
         server.stop()
+
+
+def test_inference_server_eval_cache_hits_and_weight_invalidation() -> None:
+    model = _tiny_model(7)
+    server = InferenceServer(
+        device="cpu", coalesce_seconds=0.0, models={0: model}, eval_cache_size=16
+    )
+    server.start()
+    try:
+        positions = _encoded_positions(2, seed=11)
+        legal = _legal_lists(2)
+        request = EvalRequest(model_id=0, positions=positions, legal_indices=legal)
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            first = client.evaluate(request)
+            second = client.evaluate(request)
+        assert [r.value for r in second] == [r.value for r in first]
+        assert [r.policy for r in second] == [r.policy for r in first]
+        stats = server.stats()
+        assert stats["cache_hits"] == 2
+        assert stats["batches"] == 1
+        assert stats["positions"] == 2
+
+        replacement = _tiny_model(8)
+        with torch.no_grad():
+            replacement.value_fc2.bias.copy_(torch.tensor([25.0, 0.0, 0.0]))
+        server.register_model(0, replacement)
+        with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+            third = client.evaluate(request)
+        assert third[0].value == pytest.approx(-1.0, abs=1e-4)
+        stats_after = server.stats()
+        assert stats_after["cache_hits"] == 2
+        assert stats_after["batches"] == 2
+        assert stats_after["positions"] == 4
+    finally:
+        server.stop()
+
+
+def test_inference_server_zero_planes_mask_only_registered_model() -> None:
+    # Train/play alignment knob: a model registered with zero_planes must see
+    # those planes as zero even when the wire position has them set, while an
+    # unmasked registration of the same weights sees the original planes.
+    model = _tiny_model(11)
+    rng = np.random.default_rng(21)
+    arrays = [rng.integers(0, 2, size=(INPUT_PLANES, 8, 8)).astype(np.uint8) for _ in range(2)]
+    for array in arrays:
+        array[17:20] = 1
+    masked_arrays = []
+    for array in arrays:
+        masked = array.copy()
+        masked[17:20] = 0
+        masked_arrays.append(masked)
+    positions = [pack_planes(a) for a in arrays]
+    masked_positions = [pack_planes(a) for a in masked_arrays]
+    legal = _legal_lists(2)
+
+    server = InferenceServer(
+        device="cpu",
+        coalesce_seconds=0.0,
+        models={0: model, 2: model},
+        zero_planes_by_model={2: (17, 18, 19)},
+    )
+    server.start()
+    try:
+        assert server.get_zero_planes(2) == (17, 18, 19)
+        assert server.get_zero_planes(0) == ()
+        info = {entry["model_id"]: entry for entry in server.model_info()}
+        assert info[2]["zero_planes"] == [17, 18, 19]
+        assert info[0]["zero_planes"] == []
+
+        def evaluate(model_id: int, encoded: list[bytes]):
+            with NeuralClient("127.0.0.1", server.port, timeout=10.0) as client:
+                return client.evaluate(EvalRequest(model_id=model_id, positions=encoded, legal_indices=legal))
+
+        plain_on_original = evaluate(0, positions)
+        masked_on_original = evaluate(2, positions)
+        masked_on_masked = evaluate(2, masked_positions)
+        # Masked model: setting planes 17-19 on the wire changes nothing.
+        for got, expected in zip(masked_on_original, masked_on_masked):
+            assert got.value == pytest.approx(expected.value, abs=1e-6)
+            assert got.policy == pytest.approx(expected.policy, abs=1e-6)
+        # Unmasked model sees the original planes, so its answers differ.
+        assert any(
+            abs(a.value - b.value) > 1e-4
+            or max((abs(x - y) for x, y in zip(a.policy, b.policy)), default=0.0) > 1e-4
+            for a, b in zip(plain_on_original, masked_on_original)
+        )
+    finally:
+        server.stop()

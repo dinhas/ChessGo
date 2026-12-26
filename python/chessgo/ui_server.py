@@ -331,9 +331,13 @@ def build_engine_command(
     model_id: int | None,
     host: str = "127.0.0.1",
     port: int = 0,
-    batch_size: int = 4,
+    # Default 32 leaves per neural RPC (was 4): the single-game search is
+    # inference-bound, and larger batches amortize per-call overhead for a
+    # large nodes/sec win at some search-staleness cost (virtual loss keeps
+    # batch leaves diverse). Mirrors play_uci.py's --batch default.
+    batch_size: int = 32,
     featureset: int | str | None = None,
-    mate_discount: float = 0.99,
+    mate_discount: float = 1.0,
 ) -> list[str]:
     """Material placeholder when model_id is None, else neural via CGN1 (mirrors play_uci.py).
 
@@ -362,6 +366,67 @@ def build_engine_command(
     return command
 
 
+# Train/play feature alignment for one specific checkpoint: finalstockfish.pt
+# was trained on Lichess-evaluation FENs exported with counters "0 1" and no
+# move history, so planes 17 (halfmove>=50), 18 (twofold) and 19 (halfmove
+# thermometer + threefold bit) were always zero in training. In real games
+# those planes activate — inputs the network never saw. When this exact
+# checkpoint is served through the UI, force those planes back to zero so
+# play-time inputs match training-time inputs. Filename-scoped on purpose:
+# no other checkpoint (and no training/self-play path) is affected.
+FINALSTOCKFISH_FILENAME = "finalstockfish.pt"
+FINALSTOCKFISH_ZERO_PLANES: tuple[int, ...] = (17, 18, 19)
+
+
+def zero_planes_for_checkpoint(
+    path: str, planes: int | None, source: str = ""
+) -> tuple[int, ...] | None:
+    """Planes to mask for ``path`` in the UI, or None for ordinary serving.
+
+    Metadata-first (RL v3 §4.3, shared ``checkpoint_mask`` helper): when the
+    checkpoint file is readable and carries ``inference_zero_planes`` (even
+    ``[]``), that declared mask wins — e.g. an RL-fine-tuned ``best.pt`` is
+    never masked. Otherwise the legacy rule applies: 20-plane checkpoints
+    trained on the Lichess Stockfish-eval pool (FEN counters fixed at
+    ``0 1``), identified by filename (``finalstockfish.pt``) or by checkpoint
+    provenance (``extra.source`` naming
+    ``Lichess/chess-position-evaluations`` — e.g. retrains downloaded as
+    ``dec23.pt`` from the same imported shards).
+    """
+    from .checkpoint_mask import declared_mask, is_rl_session_checkpoint, legacy_mask
+
+    try:
+        from .trainer import read_checkpoint_metadata
+
+        metadata = read_checkpoint_metadata(path)
+    except Exception:  # noqa: BLE001 - unreadable/stub paths use caller params
+        metadata = None
+    # Declared metadata wins; without a declaration the caller-supplied
+    # (planes, source) legacy rule governs (preserves this helper's pure
+    # parameter semantics for existing callers/tests). RL session
+    # checkpoints (gen_<n>_step_<n>.pt) are exempt from the legacy rule:
+    # they were fine-tuned with history planes active (history_unmask).
+    declared = declared_mask(metadata)
+    if declared is not None:
+        return declared or None
+    if is_rl_session_checkpoint(path):
+        return None
+    legacy = legacy_mask(path, planes, source)
+    return legacy or None
+
+
+def _checkpoint_source(path: str) -> str:
+    """``extra.source`` from checkpoint metadata, or "" when unreadable."""
+    try:
+        from .trainer import read_checkpoint_metadata
+
+        metadata = read_checkpoint_metadata(path)
+    except Exception:  # noqa: BLE001 - mask decision falls back to filename only
+        return ""
+    extra = metadata.get("extra") or {}
+    return str(extra.get("source") or "") if isinstance(extra, dict) else ""
+
+
 class ModelRegistry:
     """Checkpoint path -> inference model_id, backed by one InferenceServer.
 
@@ -376,6 +441,7 @@ class ModelRegistry:
         self._by_path: dict[str, int] = {}
         self._labels: dict[int, str] = {}
         self._featuresets: dict[int, int] = {}
+        self._zero_planes: dict[int, tuple[int, ...]] = {}
         self._next_id = 0
         self._lock = threading.Lock()
 
@@ -392,6 +458,21 @@ class ModelRegistry:
                     planes = None
         return int(planes) if planes is not None else None
 
+    def _apply_checkpoint_mask(self, model_id: int, path: str, planes: int | None) -> None:
+        """Apply the Stockfish-pool train/play plane alignment, if any."""
+        source = (
+            ""
+            if Path(str(path)).name.lower() == FINALSTOCKFISH_FILENAME
+            else _checkpoint_source(path)
+        )
+        mask = zero_planes_for_checkpoint(path, planes, source)
+        if mask is None:
+            return
+        self._zero_planes[int(model_id)] = mask
+        setter = getattr(self.server, "set_zero_planes", None) if self.server is not None else None
+        if callable(setter):
+            setter(int(model_id), mask)
+
     def note_model(self, model_id: int, path: str, model: Any | None = None) -> None:
         """Record an already-registered model (startup --model-a/--model-b)."""
         resolved = str(Path(str(path)).expanduser())
@@ -401,6 +482,7 @@ class ModelRegistry:
             planes = self._server_planes(int(model_id), model)
             if planes is not None:
                 self._featuresets[int(model_id)] = planes
+            self._apply_checkpoint_mask(int(model_id), resolved, planes)
             self._next_id = max(self._next_id, int(model_id) + 1)
 
     def featureset_for_id(self, model_id: int | None) -> int | None:
@@ -459,6 +541,7 @@ class ModelRegistry:
             planes = self._server_planes(model_id, model)
             if planes is not None:
                 self._featuresets[model_id] = planes
+            self._apply_checkpoint_mask(model_id, resolved, planes)
             return model_id
 
     def label(self, path: str | None) -> str:
@@ -480,7 +563,13 @@ class ModelRegistry:
                     except ValueError:
                         featureset = None
                 entries.append(
-                    {"model_id": mid, "label": label, "input_planes": planes, "featureset": featureset}
+                    {
+                        "model_id": mid,
+                        "label": label,
+                        "input_planes": planes,
+                        "featureset": featureset,
+                        "zero_planes": list(self._zero_planes.get(mid, ())),
+                    }
                 )
             return entries
 
@@ -517,6 +606,7 @@ def scan_checkpoints(limit: int = 100) -> list[dict[str, Any]]:
         input_planes: int | None = None
         featureset: str | None = None
         code_version: str | None = None
+        source = ""
         try:
             from .trainer import read_checkpoint_metadata
 
@@ -527,6 +617,9 @@ def scan_checkpoints(limit: int = 100) -> list[dict[str, Any]]:
             featureset = str(raw_featureset) if raw_featureset else None
             raw_version = metadata.get("code_version")
             code_version = str(raw_version) if raw_version else None
+            extra = metadata.get("extra") or {}
+            if isinstance(extra, dict):
+                source = str(extra.get("source") or "")
         except Exception:  # noqa: BLE001 - listing must not fail on one bad file
             pass
         entries.append(
@@ -538,6 +631,7 @@ def scan_checkpoints(limit: int = 100) -> list[dict[str, Any]]:
                 "input_planes": input_planes,
                 "featureset": featureset,
                 "code_version": code_version,
+                "zero_planes": list(zero_planes_for_checkpoint(str(path), input_planes, source) or ()),
             }
         )
     return entries

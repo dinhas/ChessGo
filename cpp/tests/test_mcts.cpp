@@ -32,6 +32,28 @@ class ScriptedEvaluator final : public Evaluator {
     std::vector<float> policy_;
 };
 
+// Stub evaluator that spots mate-in-1: value +0.5 for the side to move when
+// a mating move exists, and a policy that strongly favours the mating move.
+// The moderate value keeps PUCT revisiting "mated threat" children (instead
+// of starving them after one visit), so the mate proof is actually reached.
+// Deterministic guidance lets tests prove lines without huge visit counts.
+class MateInOneEvaluator final : public Evaluator {
+   public:
+    Evaluation evaluate(const Board& board, const std::vector<Move>& legal) const override {
+        Evaluation result;
+        result.policy.assign(legal.size(), 1.0f);
+        for (std::size_t i = 0; i < legal.size(); ++i) {
+            Board child = board;
+            child.makeMove<true>(legal[i]);
+            if (legalMoves(child).empty() && child.inCheck()) {
+                result.policy[i] = 100.0f;
+                result.value = 0.5f;
+            }
+        }
+        return result;
+    }
+};
+
 double sumVisits(const std::vector<RootChildStats>& stats) {
     double total = 0.0;
     for (const RootChildStats& s : stats) {
@@ -147,18 +169,16 @@ TEST(mcts_mate_in_one_found_by_uniform_search) {
     CHECK_EQ(mcts.rootVisits(), mateVisits);
 }
 
-TEST(mcts_mate_discount_scales_terminal_value) {
+TEST(mcts_proven_mate_in_one_undiscounted_and_beats_stub_value) {
     // Mate-in-one position from mcts_mate_in_one_found_by_uniform_search.
-    // With mateDiscount=0.5 the mating child's backed-up Q (root perspective)
-    // must be ~0.5 (terminal -1 at depth 1, discounted once), not 1.0. The
-    // first visit to the child expands it with the uniform evaluator's 0
-    // value, so Q lands just below the pure 0.5.
+    // The reward is pure ±1/0 (no mate discount, §4.4): the mating child's
+    // backed-up Q (root perspective) is ~+1, the child is proven WINNING at
+    // distance 1, and a proven mate beats every unproven line even when the
+    // stub evaluator claims +0.999 for non-terminal positions.
     UniformEvaluator evaluator;
     const std::string fen = "6k1/5ppp/8/8/8/8/8/R6K w - - 0 1";
     {
-        MctsConfig config;
-        config.mateDiscount = 0.5f;
-        MCTS mcts(evaluator, config);
+        MCTS mcts(evaluator);
         mcts.seed(1234);
         mcts.reset(fen);
         const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
@@ -168,25 +188,171 @@ TEST(mcts_mate_discount_scales_terminal_value) {
         const auto stats = mcts.rootStats();
         const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
         REQUIRE(mateStat != nullptr);
-        CHECK_NEAR(mateStat->q, 0.5, 0.02);
-    }
-    // Invalid discounts (>1, non-finite handled by the same guard) disable
-    // shaping and restore the plain +-1 terminal value.
-    {
-        MctsConfig config;
-        config.mateDiscount = 2.0f;
-        MCTS mcts(evaluator, config);
-        mcts.seed(1234);
-        mcts.reset(fen);
-        const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
-        REQUIRE(mate != Move(Move::NO_MOVE));
-        mcts.search(300);
-        CHECK(mcts.bestMove() == mate);
-        const auto stats = mcts.rootStats();
-        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
-        REQUIRE(mateStat != nullptr);
+        CHECK(mateStat->proven == Proven::Win);
+        CHECK_EQ(mateStat->provenDist, static_cast<std::uint16_t>(1));
         CHECK(mateStat->q > 0.9);
     }
+    {
+        // Every non-terminal leaf claims +0.999 for the side to move there,
+        // which would outbid a discounted mate; lexicographic proven ordering
+        // must still pick (and target) the mate move exclusively.
+        mcts_detail::ScriptedEvaluator optimistic(0.999f, {});
+        MCTS mcts(optimistic);
+        mcts.seed(7);
+        mcts.reset(fen);
+        const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
+        REQUIRE(mate != Move(Move::NO_MOVE));
+        mcts.searchBatched(300, 4);
+        CHECK(mcts.bestMove() == mate);
+        const auto stats = mcts.rootStats();
+        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
+        REQUIRE(mateStat != nullptr);
+        CHECK(mateStat->proven == Proven::Win);
+        std::vector<MoveVisit> visits;
+        for (const RootChildStats& s : stats) {
+            MoveVisit mv;
+            mv.move = s.move;
+            mv.visits = s.visits;
+            mv.prior = s.prior;
+            mv.proven = s.proven;
+            mv.provenDist = s.provenDist;
+            visits.push_back(mv);
+        }
+        const auto target = makeAdjustedPolicyTarget(visits, Color::WHITE, 4);
+        REQUIRE(target.size() == 4);
+        CHECK_EQ(target[0].index, policyIndex(mate, Color::WHITE));
+        CHECK_EQ(target[0].probability, static_cast<std::uint16_t>(65535));
+        for (std::size_t i = 1; i < target.size(); ++i) {
+            CHECK_EQ(target[i].probability, static_cast<std::uint16_t>(0));
+        }
+        std::mt19937_64 rng(3);
+        for (int i = 0; i < 50; ++i) {
+            CHECK(mcts.sampleMove(1.0f, rng) == mate);
+        }
+    }
+}
+
+TEST(mcts_proven_unknown_beats_proven_losing) {
+    // Scholar's-mate threat: Black to move must defend f7 (e.g. ...Qe7);
+    // every undefended move is provably mated by Qxf7#. With a mate-spotting
+    // stub evaluator as Black's opponent model, search proves several root
+    // children LOSING. The root must never choose/target/sample them while
+    // unproven defences exist — however they were visited.
+    mcts_detail::MateInOneEvaluator evaluator;
+    MCTS mcts(evaluator);
+    mcts.seed(42);
+    mcts.reset("r1bqkb1r/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3");
+    const Move defence = Game::uciToMove(mcts.rootBoard(), "d8e7");
+    REQUIRE(defence != Move(Move::NO_MOVE));
+
+    mcts.search(600);
+    const auto stats = mcts.rootStats();
+    int provenLosing = 0;
+    std::set<uint16_t> losingMoves;
+    for (const RootChildStats& s : stats) {
+        if (s.proven == Proven::Loss) {
+            ++provenLosing;
+            losingMoves.insert(s.move.move());
+        }
+    }
+    CHECK(provenLosing >= 1);
+    const RootChildStats* defenceStat = mcts_detail::findStat(stats, defence);
+    REQUIRE(defenceStat != nullptr);
+    CHECK(defenceStat->proven != Proven::Loss);
+    CHECK(losingMoves.count(mcts.bestMove().move()) == 0);
+
+    std::vector<MoveVisit> visits;
+    for (const RootChildStats& s : stats) {
+        MoveVisit mv;
+        mv.move = s.move;
+        mv.visits = s.visits;
+        mv.prior = s.prior;
+        mv.proven = s.proven;
+        mv.provenDist = s.provenDist;
+        visits.push_back(mv);
+    }
+    const std::vector<double> weights = adjustedWeights(visits);
+    for (std::size_t i = 0; i < stats.size(); ++i) {
+        if (stats[i].proven == Proven::Loss) {
+            CHECK_EQ(weights[i], 0.0);
+        }
+    }
+    std::mt19937_64 rng(9);
+    for (int i = 0; i < 200; ++i) {
+        CHECK(losingMoves.count(mcts.sampleMove(1.0f, rng).move()) == 0);
+    }
+}
+
+TEST(mcts_proven_history_precondition_and_clock_priority) {
+    UniformEvaluator evaluator;
+    MCTS mcts(evaluator);
+    mcts.seed(5);
+
+    // Knight-shuffle cycle twice: the third occurrence of the start position
+    // is a threefold terminal. A board copied out of the Game (and into the
+    // search root) must retain its repetition history (§4.1 precondition).
+    Game game;
+    for (const char* uci : {"g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8"}) {
+        REQUIRE(game.playUci(uci));
+    }
+    CHECK(game.terminalStatus().reason == TerminalReason::ThreefoldRepetition);
+    mcts.reset(game.board());
+    CHECK(mcts.isRootTerminal());
+
+    // One cycle (twofold only) is not terminal, and tree reuse along a move
+    // in that history-carrying root stays consistent.
+    Game twofold;
+    for (const char* uci : {"g1f3", "g8f6", "f3g1", "f6g8"}) {
+        REQUIRE(twofold.playUci(uci));
+    }
+    mcts.reset(twofold.board());
+    CHECK(!mcts.isRootTerminal());
+    mcts.search(30);
+    const Move next = mcts.bestMove();
+    REQUIRE(next != Move(Move::NO_MOVE));
+    REQUIRE(mcts.advanceRoot(next));
+    REQUIRE(twofold.play(next));
+    CHECK_EQ(mcts.rootBoard().getFen(), twofold.fen());
+
+    // Clock priority: a mate delivered on the 100th halfmove is a win, not a
+    // fifty-move draw; a root already at halfmove 100 is a terminal draw.
+    mcts.reset("6k1/5ppp/8/8/8/8/8/R6K w - - 99 1");
+    const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
+    REQUIRE(mate != Move(Move::NO_MOVE));
+    mcts.search(150);
+    const auto stats = mcts.rootStats();
+    const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
+    REQUIRE(mateStat != nullptr);
+    CHECK(mateStat->proven == Proven::Win);
+    CHECK_EQ(mateStat->provenDist, static_cast<std::uint16_t>(1));
+
+    mcts.reset("6k1/5ppp/8/8/8/8/8/R6K w - - 100 1");
+    CHECK(mcts.isRootTerminal());
+    CHECK(mcts.bestMove() == Move(Move::NO_MOVE));
+}
+
+TEST(mcts_proven_batched_search_is_monotonic) {
+    // Once the root child is proven WINNING inside one search it never
+    // reverts while the root history is fixed (§4.1.9).
+    UniformEvaluator evaluator;
+    MCTS mcts(evaluator);
+    mcts.seed(11);
+    mcts.reset("6k1/5ppp/8/8/8/8/8/R6K w - - 0 1");
+    const Move mate = Game::uciToMove(mcts.rootBoard(), "a1a8");
+    REQUIRE(mate != Move(Move::NO_MOVE));
+    bool proven = false;
+    for (int chunk = 0; chunk < 12; ++chunk) {
+        mcts.searchBatched(25, 4);
+        const auto stats = mcts.rootStats();
+        const RootChildStats* mateStat = mcts_detail::findStat(stats, mate);
+        REQUIRE(mateStat != nullptr);
+        if (mateStat->proven == Proven::Win) {
+            proven = true;
+        }
+        CHECK(!proven || mateStat->proven == Proven::Win);
+    }
+    CHECK(proven);
+    CHECK(mcts.bestMove() == mate);
 }
 
 TEST(mcts_terminal_roots_are_noops) {
@@ -487,6 +653,42 @@ TEST(mcts_advance_root_preserves_subtree_and_rejects_non_children) {
     reusedStats = mcts.rootStats();
     CHECK_EQ(mcts_detail::sumVisits(reusedStats), static_cast<double>(expectedVisits + 100 - 1));
     CHECK_NEAR(mcts_detail::sumPriors(reusedStats), 1.0, 1e-5);
+}
+
+TEST(mcts_tree_compaction_preserves_state_across_long_game) {
+    // Regression: advanceRoot compacts the tree once it exceeds 200k nodes
+    // (dead branches from earlier plies). Drive a long game with big searches
+    // so compaction triggers repeatedly, checking after every re-root that
+    // the preserved subtree still describes the played position exactly and
+    // that search continues to work from the compacted tree.
+    UniformEvaluator evaluator;
+    MCTS mcts(evaluator);
+    mcts.seed(424242);
+    Game game;
+    mcts.reset(game.board());
+    int pliesPlayed = 0;
+    for (int ply = 0; ply < 40; ++ply) {
+        if (game.terminalStatus().isTerminal) {
+            break;
+        }
+        mcts.searchBatched(800, 8);
+        CHECK_EQ(mcts.rootBoard().hash(), game.board().hash());
+        const Move move = mcts.bestMove();
+        REQUIRE(move != Move(Move::NO_MOVE));
+        Board expected = game.board();
+        expected.makeMove<true>(move);
+        REQUIRE(mcts.advanceRoot(move));
+        CHECK_EQ(mcts.rootBoard().hash(), expected.hash());
+        CHECK_EQ(mcts.rootBoard().getFen(), expected.getFen());
+        REQUIRE(game.play(move));
+        ++pliesPlayed;
+    }
+    CHECK(pliesPlayed >= 30);  // game really went long enough to compact
+    if (!game.terminalStatus().isTerminal) {
+        mcts.searchBatched(200, 8);
+        CHECK(mcts.rootVisits() >= 200);
+        CHECK_EQ(mcts.rootBoard().hash(), game.board().hash());
+    }
 }
 
 TEST(mcts_seeded_search_with_noise_is_reproducible) {

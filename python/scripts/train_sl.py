@@ -375,13 +375,20 @@ def _ddp_entry(
     local = int(rank if local_rank is None else local_rank)
     base_device = resolve_device(cfg.get("device"))
     if base_device.type == "cuda":
-        if local >= torch.cuda.device_count():
-            raise SystemExit(
-                f"distributed SL rank {rank}: local rank {local} but only "
-                f"{torch.cuda.device_count()} CUDA device(s) visible"
+        device_count = torch.cuda.device_count()
+        if device_count <= 0:
+            raise SystemExit("distributed SL requested but no CUDA device(s) visible")
+        # World may exceed device count (explicit oversubscription A/B: two
+        # ranks share one GPU). Global batch/steps are unchanged either way;
+        # this only helps if the loop is host-latency-bound, not SM-bound.
+        device_index = local % device_count
+        if local >= device_count:
+            LOGGER.warning(
+                "rank %d oversubscribed onto cuda:%d (%d ranks on %d device(s))",
+                rank, device_index, int(world_size), device_count,
             )
-        torch.cuda.set_device(local)
-        device_override = f"cuda:{local}"
+        torch.cuda.set_device(device_index)
+        device_override = f"cuda:{device_index}"
         backend = "nccl"
     else:
         device_override = "cpu"
@@ -1128,13 +1135,18 @@ def main(argv: list[str] | None = None) -> int:
             base_device = resolve_device(cfg.get("device"))
         except Exception:  # noqa: BLE001 - _run_training raises the proper error
             base_device = torch.device("cpu")
-        if base_device.type == "cuda" and torch.cuda.device_count() < desired:
+        _fallback_single = False
+        if base_device.type == "cuda" and torch.cuda.device_count() <= 0:
+            LOGGER.warning("gpus=%d requested but no CUDA device visible; falling back to single GPU", desired)
+            _fallback_single = True
+        elif base_device.type == "cuda" and torch.cuda.device_count() < desired:
             LOGGER.warning(
-                "gpus=%d requested but only %d CUDA device(s) visible; falling back to single GPU",
+                "gpus=%d on %d CUDA device(s): oversubscribing ranks onto shared GPUs "
+                "(only helps if host-latency-bound; global batch/steps unchanged)",
                 desired,
                 torch.cuda.device_count(),
             )
-        else:
+        if not _fallback_single:
             # Plain invocation: spawn the workers ourselves (same effect as
             # torchrun --nproc_per_node=<gpus>). Global batch/steps/LR are
             # unchanged; only the per-rank shard shrinks (see _ddp_train_step).

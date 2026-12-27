@@ -394,6 +394,9 @@ def _ddp_entry(
         device_override = "cpu"
         backend = "gloo"
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    if backend == "nccl" and int(world_size) > torch.cuda.device_count():
+        # Multiple ranks sharing one GPU requires this NCCL opt-in.
+        os.environ.setdefault("NCCL_MULTI_RANK_GPU_ENABLE", "1")
     if backend == "nccl":
         _threads = int(cfg.get("threads", 0) or 0)
         if _threads > 0:

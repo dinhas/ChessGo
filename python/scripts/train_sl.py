@@ -519,20 +519,12 @@ def _run_training(
             memory_format=str(cfg.get("memory_format", "channels_last")),
             cpu_bf16=bool(cfg.get("cpu_bf16", False)),
         )
-        if device.type == "cuda" and str(train_cfg.optimizer).lower() == "adamw":
-            # Same AdamW math, single fused kernel launch (foreach stays the
-            # fallback on any construction failure). Swapped before any
-            # checkpoint load, so optimizer state handling is unchanged.
-            try:
-                trainer.optimizer = torch.optim.AdamW(
-                    trainer.optimizer.param_groups,
-                    lr=float(trainer.current_lr()),
-                    fused=True,
-                )
-                if is_main:
-                    LOGGER.info("using fused AdamW on CUDA")
-            except Exception as exc:  # noqa: BLE001 - foreach AdamW is the fallback
-                LOGGER.warning("fused AdamW unavailable (%s: %s); keeping foreach AdamW", type(exc).__name__, exc)
+        # NOTE: no fused-AdamW swap here. A fused AdamW constructed over the
+        # Trainer's existing param groups reports fused=True in its defaults
+        # while the groups stay foreach, which makes GradScaler pass
+        # grad_scale/found_inf into the multi-tensor path, which asserts they
+        # are None (observed on Kaggle torch). The Trainer's foreach AdamW is
+        # the proven AMP-compatible configuration; keep it untouched.
 
         start_epoch = 0
         start_cursor = 0

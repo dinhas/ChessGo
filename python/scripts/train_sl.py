@@ -390,6 +390,11 @@ def _ddp_entry(
         torch.cuda.set_device(device_index)
         device_override = f"cuda:{device_index}"
         backend = "nccl"
+        print(
+            f"[sl-ddp] rank={rank}/{world_size} local={local} device={device_override} "
+            f"current={torch.cuda.current_device()} count={device_count}",
+            flush=True,
+        )
     else:
         device_override = "cpu"
         backend = "gloo"
@@ -590,7 +595,7 @@ def _run_training(
                 device_ids=[device.index] if device.type == "cuda" else None,
             )
 
-        is_main and LOGGER.info(
+        LOGGER.info(
             "SL training: device=%s threads=%d memory_format=%s cpu_bf16=%s "
             "preload=%s mmap=%s prefetch=%d optimizer=%s batch=%dx%d "
             "train_pos=%d val_pos=%d epochs=%d auto_decay_steps=%d params=%d",

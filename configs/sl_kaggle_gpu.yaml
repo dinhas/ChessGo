@@ -1,7 +1,15 @@
 # Kaggle GPU (free T4) supervised-learning configuration — Stockfish 7M pool.
 #
-# Target machine: Kaggle free GPU kernel, 1x NVIDIA T4 (16 GB, FP16 tensor
+# Target machine: Kaggle free GPU kernel, 2x NVIDIA T4 (16 GB each, FP16 tensor
 # cores; no BF16 on T4), ~31 GiB RAM, ~20 GB /kaggle/working.
+# Training uses BOTH GPUs via DDP (gpus: 2 below): plain invocation auto-spawns
+# one worker per GPU (or use torchrun --nproc_per_node=2). This changes ONLY
+# throughput, never learning: train.batch_size stays the GLOBAL batch (512 =
+# 256/GPU), so optimizer-step count, samples/step, and the LR value at every
+# step are identical to the 1-GPU run; per-rank losses are scaled so the
+# averaged gradient equals the single-GPU global-batch gradient exactly.
+# (GroupNorm/no-dropout model: samples are independent across ranks.) On a
+# 1-GPU session it falls back to single-GPU with a warning.
 #
 # UPGRADED RUN (after the successful 64ch x6 / 6.6k-step baseline):
 #   * model 96ch x 8 blocks (1,619,623 params, up from 724,455) — enough
@@ -12,7 +20,11 @@
 #     in the baseline). The old run stopped with val loss still improving;
 #     this simply gives the bigger net enough updates to converge.
 #   * batch 512 / lr 1.5e-3 (sqrt-scaled from CPU bs128/7e-4) to 0,
-#     warmup 100, value_weight 0.5, fp16 AMP, channels_last, prefetch 4.
+#     warmup 200 (~0.5% of ~40k steps), weight_decay 0.005 (peak lr x wd =
+#     7.5e-6/step, in the 1e-5..2e-5 pro bracket — see
+#     docs/hyperparams-100m-sources.md), value_weight 0.5, fp16 AMP,
+#     channels_last, prefetch 4. Defaults updated 2026-12-27 per that doc;
+#     fresh runs only (strict resume rejects changed optimizer fields).
 #
 # IMPORTANT: do NOT resume the old 64ch x6 checkpoint (shape mismatch,
 # strict resume by design). Use a fresh work dir, e.g.
@@ -24,6 +36,7 @@
 name: sl_kaggle_gpu
 seed: 20261219
 device: cuda
+gpus: 2
 threads: 4
 interop_threads: 1
 memory_format: channels_last
@@ -33,7 +46,7 @@ compile: false
 # Data loading
 mmap: true
 preload: false
-prefetch: 4
+prefetch: 8
 verify_records: false
 drop_last: false
 
@@ -68,9 +81,9 @@ train:
   gradient_accumulation_steps: 1
   lr_max: 0.0015
   lr_min: 0.0
-  warmup_steps: 100
+  warmup_steps: 200
   decay_steps: 0   # 0 = auto full run (epochs * steps_per_epoch = 3 epochs)
-  weight_decay: 0.0001
+  weight_decay: 0.005
   momentum: 0.9
   nesterov: true
   adam_beta1: 0.9

@@ -719,6 +719,20 @@ class ReplayBuffer:
         }
 
 
+def _rank_span(length: int, rank: int, world_size: int) -> tuple[int, int]:
+    """Balanced ``[start, end)`` slice of one global batch owned by ``rank``.
+
+    Shard sizes differ by at most one sample; a rank can own an empty slice
+    only when the global batch is smaller than the world size.
+    """
+    length = max(0, int(length))
+    world_size = max(1, int(world_size))
+    base, remainder = divmod(length, world_size)
+    start = int(rank) * base + min(int(rank), remainder)
+    size = base + (1 if int(rank) < remainder else 0)
+    return start, start + size
+
+
 def load_dataset_manifest(dataset_dir: str | os.PathLike[str]) -> dict[str, Any] | None:
     """Load optional ``dataset_manifest.json`` written by ``chessgo-slimport``."""
     root = Path(dataset_dir)
@@ -872,15 +886,28 @@ class SLDataset:
         perm_seed: int = 0,
         start_cursor: int = 0,
         prefetch: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> Iterator[tuple[int, dict[str, np.ndarray]]]:
         """Yield ``(next_cursor, batch)`` for one epoch.
 
         ``next_cursor`` is the exact sample offset after the batch so training
         can save and deterministically resume mid-epoch.
+
+        With ``world_size > 1`` each rank yields only its balanced slice of
+        every *global* batch (``batch_size`` is the global batch), while
+        ``next_cursor`` stays the global sample offset — so the sequence of
+        global batches, and therefore resume semantics, is identical to the
+        single-process run. A rank whose slice is empty (global batch smaller
+        than the world size) still yields an empty batch so steps stay aligned.
         """
         batch_size = int(batch_size)
+        rank = int(rank)
+        world_size = int(world_size)
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        if world_size <= 0 or not 0 <= rank < world_size:
+            raise ValueError(f"invalid rank/world_size for sharding: rank={rank} world_size={world_size}")
         n = self.total_positions
         if n <= 0 or start_cursor >= n:
             return
@@ -893,7 +920,8 @@ class SLDataset:
             if end > n and drop_last:
                 break
             end = min(end, n)
-            slices.append((end, order[cursor:end]))
+            lo, hi = _rank_span(end - cursor, rank, world_size)
+            slices.append((end, order[cursor + lo : cursor + hi]))
             cursor = end
 
         if prefetch <= 0 or len(slices) <= 1:

@@ -1,16 +1,15 @@
 # Chessgo — agent instructions
 
-Neural chess engine: C++20 rules/search/self-play core (`cpp/`) + PyTorch
-training/orchestration (`python/`). v1 is **supervised-learning-first**
-(ADR-009); the self-play RL loop is reused for optional fine-tuning.
-Trust executable sources (CMake, CI, code) over prose — `README.md`/`PLAN.md`
-status sections lag the code (e.g. SL tools described as "planned" exist).
+Neural chess engine: C++20 rules/search core (`cpp/`) + PyTorch
+training/inference (`python/`). v2 is **supervised-learning only**
+(ADR-009); the self-play RL loop was removed. Trust executable sources
+(CMake, CI, code) over prose — `PLAN.md` status sections lag the code.
 
 ## Architecture (non-obvious wiring)
 
 - `cpp/CMakeLists.txt` builds static lib `chessgo_core` and 4 binaries:
-  `chessgo-uci`, `chessgo-selfplay`, `chessgo-match`, `chessgo-slimport`, plus
-  unity test binary `chessgo-tests`.
+  `chessgo-uci`, `chessgo-match`, `chessgo-slimport`, `chessgo-sim` (the
+  alpha-beta SL labeler), plus unity test binary `chessgo-tests`.
 - **C++ is authoritative** for encoding, legal-move sets and policy indices.
   Python never derives legal moves or re-encodes boards; it only decodes
   C++-produced bytes. SL data enters only via `chessgo-slimport`
@@ -20,14 +19,13 @@ status sections lag the code (e.g. SL tools described as "planned" exist).
   batch separation; model IDs `latest=0`, `champion=2`). Specs:
   `docs/encoding.md`, `docs/replay.md`, `docs/inference-protocol.md`.
 - Entry points: `python/scripts/train_sl.py` (SL epochs; `--data-dir` must
-  contain `train/` and optionally `val/`), `run_session.py` (stateless RL
-  loop: restore → self-play → train → eval → publish), `serve_model.py`,
+  contain `train/` and optionally `val/`), `serve_model.py`,
   `play_uci.py` (neural UCI; all logs to stderr, stdout is pure UCI).
-  SL checkpoints (`best.pt`/`last.pt`) are directly usable for UCI play,
-  match eval, and RL warm-start (`--set train.init_checkpoint=...`).
+  SL checkpoints (`best.pt`/`last.pt`) are directly usable for UCI play
+  and match eval. The v2 models in-repo are `models/dec23.pt` (20-plane,
+  the main model) and `models/best.pt` (older 56-plane).
 - Configs in `configs/`: `sl_mini_cpu.yaml`, `sl_kaggle_cpu.yaml`,
-  `sl_kaggle_gpu.yaml`, `mini_smoke.yaml` (RL CPU smoke), `kaggle_smoke.yaml`
-  (RL 2×T4 smoke), `rl_v3_kaggle.yaml` (RL v3 campaign).
+  `sl_kaggle_gpu.yaml`, `sl_100m_kaggle_gpu.yaml`, `sl_human_finetune_gpu.yaml`.
   Scripts accept `--set dotted.path=value` overrides (value JSON-parsed).
 - Python package is **not installed**: scripts insert `python/` into
   `sys.path`; pytest works from repo root via `python/tests/conftest.py`.
@@ -41,8 +39,7 @@ Python (deps: `python -m pip install -r python/requirements-dev.txt`):
 python -m pytest python/tests -q                      # full suite (see skips below)
 python -m pytest python/tests/test_sl_training.py -q  # single file; ::test_name for one test
 python python/scripts/train_sl.py --config configs/sl_mini_cpu.yaml --data-dir data/sl_v1
-python python/scripts/run_session.py --config configs/mini_smoke.yaml   # needs C++ binaries
-python python/scripts/play_uci.py --checkpoint runs/sl_mini_cpu/best.pt
+python python/scripts/play_uci.py --checkpoint models/dec23.pt
 ```
 
 C++ (requires CMake ≥ 3.20 + C++20 compiler; **this laptop has neither** —
@@ -70,12 +67,9 @@ repo. `CHESSGO_WERROR=ON` only turns compiler warnings into errors
 
 ## Testing quirks
 
-- Without built binaries, real-binary tests **skip silently** (2 skips:
-  `test_e2e_smoke`, `test_parallel_selfplay_smoke`) — a green local pytest
-  run does not prove binary integration. Point them at binaries via
-  `CHESSGO_SELFPLAY`, `CHESSGO_MATCH`, `CHESSGO_UCI` env vars (CI's
-  `python-cpu` job sets the first two). Verified baseline here:
-  `53 passed, 2 skipped` with `--ignore=python/tests/test_uci_smoke.py`.
+- The RL end-to-end smokes are gone with the RL loop. `test_uci_smoke.py`
+  is a stdlib script, not a pytest test (see below); run the pytest suite
+  with `--ignore=python/tests/test_uci_smoke.py` locally.
 - `test_uci_smoke.py` and `test_neural_protocol_smoke.py` are stdlib-only
   scripts driven directly (also registered as CTest tests), not pytest tests.
 - C++ tests are a **unity build**: `cpp/tests/test_main.cpp` `#include`s every
@@ -86,7 +80,7 @@ repo. `CHESSGO_WERROR=ON` only turns compiler warnings into errors
   bundles.
 - Authoritative verification is GitHub Actions (`.github/workflows/ci.yml`):
   Linux GCC Release full + CTest, Linux ASan+UBSan quick, Windows MSVC full,
-  Python 3.12 CPU full pytest incl. real-binary smokes.
+  Python 3.12 CPU full pytest.
 
 ## Hard invariants — do not break casually
 
@@ -119,23 +113,20 @@ repo. `CHESSGO_WERROR=ON` only turns compiler warnings into errors
   live outside the repo (`engines/`, `third_party/bin/` are gitignored).
 - Secrets/state never enter git or logs: HF token only via env
   (`HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`/`CHESSGO_HF_TOKEN`) or Kaggle
-  Secrets; `state/`, `runs/`, `*.pt` etc. are gitignored. Session state is
-  stateless/resumable — the HF/local manifest is the single commit point
-  (compare-and-swap in `python/chessgo/state.py`); don't add side-channel
-  state files that bypass it.
+  Secrets; `state/`, `runs/`, `*.pt` etc. are gitignored, except the two
+  shipped v2 models `models/best.pt` and `models/dec23.pt`. `state.py`
+  remains for `train_sl.py --publish-state` uploads.
 
 ## Docs pointers
 
-`PLAN.md` (design/roadmap), `DATASET.md` (public dataset layout and
-provenance), `docs/decisions.md` (ADR-001…011 — read the relevant ADR before
-reversing a locked decision). `notebooks/` holds Kaggle session notebooks
-(SL data prep/training, RL v3 bench/campaign).
+`PLAN.md` (old v1 plan, history only), `docs/decisions.md`
+(ADR-001…011 — read the relevant ADR before reversing a locked decision).
 
 Consult `docs/` only when the task actually touches that area — e.g. wire
 formats (`encoding.md`, `replay.md`, `inference-protocol.md`), locked
-decisions (`decisions.md`), the current RL campaign (`rl-v3-design.md`), or
-the web UI (`ui.md`). Otherwise don't read docs by default; executable
-sources (CMake, CI, code) stay authoritative over prose.
+decisions (`decisions.md`), or the web UI (`ui.md`). Otherwise don't read
+docs by default; executable sources (CMake, CI, code) stay authoritative
+over prose.
 
 ## User constraints (user-stated, do not violate)
 

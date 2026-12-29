@@ -36,6 +36,8 @@ runs/
 replay/
 checkpoints/
 *.pt
+!models/best.pt
+!models/dec23.pt
 *.pth
 *.ckpt
 *.onnx

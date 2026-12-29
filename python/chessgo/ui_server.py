@@ -8,10 +8,11 @@ moves / FEN / game status come back from C++ via the ``legalmoves`` /
 legality and terminal classification, exactly as everywhere else in Chessgo.
 
 Modes:
-- ``human``: you play one colour, the bot (a registered checkpoint or the
-  material placeholder) plays the other.
+- ``human``: you play one colour, the bot (a registered checkpoint or
+  MCTS-only material evaluation) plays the other.
 - ``bot-vs-bot``: two engines (optionally two different checkpoints through
-  one inference server) play a live, watchable game.
+  one inference server, or an ``"mcts_only"`` side with no neural net) play
+  a live, watchable game.
 - Batch matches run headless through ``chessgo-match`` (see match_runner)
   and report the aggregate score/CI/Elo summary.
 
@@ -46,6 +47,17 @@ TERMINAL_STATUSES = {
 }
 
 LOGGER = logging.getLogger("chessgo.ui_server")
+
+# Per-side model selectors that mean "no neural net": chessgo-uci runs its
+# built-in MaterialEvaluator under plain MCTS — the Play UI's "MCTS only"
+# mode. "material" is the legacy spelling; None (JSON null) means the same,
+# and batch matches map it to a `material` MatchSide (chessgo-match).
+MCTS_ONLY = "mcts_only"
+_NO_MODEL_VALUES = frozenset({"", "material", MCTS_ONLY})
+
+
+def _is_no_model(path: str | None) -> bool:
+    return path is None or str(path).strip().lower() in _NO_MODEL_VALUES
 
 try:  # pydantic ships with fastapi; models must live at module level for FastAPI
     from pydantic import BaseModel
@@ -331,11 +343,8 @@ def build_engine_command(
     model_id: int | None,
     host: str = "127.0.0.1",
     port: int = 0,
-    # Default 32 leaves per neural RPC (was 4): the single-game search is
-    # inference-bound, and larger batches amortize per-call overhead for a
-    # large nodes/sec win at some search-staleness cost (virtual loss keeps
-    # batch leaves diverse). Mirrors play_uci.py's --batch default.
-    batch_size: int = 32,
+    # Default 4 leaves per neural RPC. Mirrors play_uci.py's --batch default.
+    batch_size: int = 4,
     featureset: int | str | None = None,
     mate_discount: float = 1.0,
 ) -> list[str]:
@@ -493,7 +502,7 @@ class ModelRegistry:
 
     def featureset_for_path(self, path: str | None) -> int | None:
         """Registered planes for a path, else read from the checkpoint file."""
-        if path is None or str(path).strip().lower() in ("", "material"):
+        if _is_no_model(path):
             return None
         resolved = str(Path(str(path)).expanduser())
         with self._lock:
@@ -515,8 +524,8 @@ class ModelRegistry:
         return int(planes) if planes is not None else None
 
     def register(self, path: str | None) -> int | None:
-        """Return the model_id for a checkpoint path (None = material placeholder)."""
-        if path is None or str(path).strip() == "" or str(path).strip().lower() == "material":
+        """Return the model_id for a checkpoint path (None = MCTS only, no net)."""
+        if _is_no_model(path):
             return None
         resolved = str(Path(str(path)).expanduser())
         with self._lock:
@@ -545,8 +554,8 @@ class ModelRegistry:
             return model_id
 
     def label(self, path: str | None) -> str:
-        if path is None or str(path).strip().lower() in ("", "material"):
-            return "material placeholder"
+        if _is_no_model(path):
+            return "MCTS only (material evaluator)"
         return Path(str(path)).name
 
     def registered(self) -> list[dict[str, Any]]:
@@ -641,7 +650,7 @@ def scan_checkpoints(limit: int = 100) -> list[dict[str, Any]]:
 class GameConfig:
     mode: str = "human"  # human | bot-vs-bot
     human_color: str = "white"
-    white_model: str | None = None  # checkpoint path | "material" | None
+    white_model: str | None = None  # checkpoint path | "mcts_only"/"material" | None
     black_model: str | None = None
     visits_white: int = 200
     visits_black: int = 200

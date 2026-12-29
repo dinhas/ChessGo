@@ -1,0 +1,194 @@
+# Kaggle GPU (free T4) supervised-learning configuration — 100M pool.
+# Evidence: docs/hyperparams-100m-sources.md (Braun 2026 arXiv:2609.37447,
+# AlphaZero arXiv:1712.01815, Maia arXiv:2006.01855, Muennighoff
+# arXiv:2305.16264, Chinchilla arXiv:2203.15556). Verified by an independent
+# subagent audit, round 1 (REQUEST_CHANGES) -> round 2 (below).
+#
+# Successor to configs/sl_kaggle_gpu.yaml (v2: 96ch x8, 1,619,623 params,
+# 3 epochs over the 7M pool ~= 20.8M presentations / ~40k steps @bs512). That
+# run ended still improving on val loss, i.e. capacity/step-bound, so this
+# config takes the step that file already queued ("128ch x10 is the next step
+# only if this run still underfits") and scales the schedule to the 100M pool:
+#
+#   * model 128ch x 10 blocks, emb32, val32x128 (MAIN preset, 3,252,583
+#     params, ~2.2x the v2 trunk MACs/position). At 100M unique positions the
+#     96ch x8 net is the ceiling, not the data; going to 160ch x12 (~5.8M,
+#     ~4x MACs) is rejected: one epoch alone would take ~2x the wall-clock
+#     below and quadruple every later MCTS/RL inference, for capacity that
+#     200M presentations cannot fully anneal within the free quota.
+#   * 2 epochs over the ~100M pool (~200M presentations, ~195k steps @bs1024)
+#     with ONE cosine (decay_steps: 0 => auto = epochs * steps_per_epoch).
+#     Epoch 2 repeats labels, but with 100M unique positions vs 3.25M params
+#     memorisation headroom is small, so the second pass mostly buys teacher
+#     fit (the v2 run showed 3 passes over 7M still helping; Muennighoff
+#     et al. find up to ~4 epochs on repeated data loses little vs fresh
+#     data at fixed compute). *** QUOTA GATE (binding): 200M presentations
+#     fit a 20 h quota week only at >= ~2,800 pos/s (18.5 h @3000 pos/s,
+#     25.3 h @2200, 37 h @1500). Measure pos/s FIRST (benchmark below). If
+#     the kernel sustains < ~2,800 pos/s, EITHER set epochs: 1 in this file
+#     BEFORE the first checkpoint, OR explicitly plan a two-week span
+#     (>= 3 sessions of max_minutes: 600 resuming last.pt). Do not discover
+#     this mid-cosine. ***
+#   * batch 1024 / lr 2.0e-3: sqrt-scaling of the proven bs512/1.5e-3 v2
+#     recipe (the notebook's bs1024 challenger; Maia's SL recipe also used
+#     bs1024). ~98k steps/epoch is still >> v2's 13.5k/epoch. bs1024/lr2e-3
+#     has never run in this repo (v2 ran bs512), so it is gated by the A/B
+#     below, not by the 50-step throughput benchmark alone.
+#   * warmup 1000 steps: Braun's exact step count (0->0.1 over 1,000 steps
+#     at bs2048 = 2.05M samples; ours at bs1024 = 1.02M samples, i.e.
+#     step-exact but sample-halved — the honest framing). ~0.5% of the
+#     195k-step run (Muennighoff et al. use 1% of the run = ~1950 steps;
+#     1000 vs 1950 is immaterial at this scale).
+#   * weight_decay 0.005 (round-1 audit fix, was 0.001): on the common
+#     currency of peak lr x wd per step, Braun = 0.1 x 1e-4 = 1e-5 and
+#     Muennighoff (Adam, coupled) = 2e-4 x 0.1 = 2e-5; 0.001 gave only
+#     2e-6 (5-10x below both). 0.005 at lr2e-3 gives exactly Braun's 1e-5
+#     per step (7.5e-6 under the bs512 fallback — still in bracket),
+#     cumulative cosine exponent ~0.98, yet 20x below Muennighoff's 0.1:
+#     appropriate for a GroupNorm net with no dropout. Caveat: the products
+#     are not strictly comparable across optimizer families (Braun coupled
+#     L2 + momentum vs our decoupled shrink) — this is a bracket, not an
+#     equality claim.
+#   * lr_min 0, value_weight 0.5, grad_clip 1.0, FP16 AMP, channels_last,
+#     prefetch 4: carried from the proven v2 recipe (clip 1.0 is also
+#     Braun's and Muennighoff's). lr_min=0 diverges from the pro ~10%-floor
+#     (Braun linear->0.01 never reached, checkpoint taken at 0.0266;
+#     Chinchilla App. B: 10x-decay "slightly more performant" than ->0) —
+#     deliberate: this trainer selects best.pt by val loss, so a fully
+#     annealed tail only helps, and a mid-cosine quota stop degrades
+#     gracefully to best.pt. Optional floor 0.0002 (10%) noted in docs.
+#
+# *** BINDING PRE-FLIGHT A/B GATE (multistep method: Braun 2026 S4.3.5 —
+# frozen-replay tests chose warm-up/LR settings before committing) ***
+# bs1024/lr2e-3 and the AdamW choice have never run at this scale in-repo.
+# Before the FIRST main-run checkpoint, on a frozen ~5M-position subset of
+# the real 100M pool with a fixed val set, run ~5k-step short cosines:
+#   (a) AdamW bs1024 lr2e-3 wd0.005 warmup250   (the proposal)
+#   (b) SGD+Nesterov bs1024 lr0.05 wd1e-4 momentum0.9 warmup100-250
+#       (linear-scaled from Braun 0.1@bs2048; warmup scaled to the 5k-step
+#        test — Braun's 1000 = 20% of the test would distort it)
+# Compare val policy loss + top1 (+ value acc). PRE-REGISTERED RULE: default
+# stays AdamW (Maia SL lineage + in-repo v2 evidence); switch this YAML's
+# train block to the SGD arm ONLY if SGD beats AdamW val policy loss by
+# >= 1% relative (threshold offsets the short-horizon bias toward AdamW).
+# Cost at bs1024: 5k steps = 5.12M samples/arm; ~39 min/arm @2200 pos/s
+# (~29 min @3000), ~1.3 h total ~= 6.5% of the weekly quota — worth it,
+# this 200M-presentation run is not. The A/B cannot measure weight-decay
+# (memorization) effects; wd above stays a literature+arithmetic call.
+# The 50-step --benchmark-steps runs measure pos/s ONLY (throughput for
+# the quota gate); they do NOT validate lr2e-3.
+#
+# LOCK-IN (corrected): batch_size is NOT in OPTIMIZER_CONFIG_FIELDS
+# (trainer.py:65-79) — it may change on resume — but decay_steps IS locked
+# and step-based (trainer.py:209), so resuming with a different batch
+# SILENTLY changes samples-per-cosine (halving batch at fixed steps halves
+# the samples the cosine spans). lr_max/lr_min/warmup/weight_decay/
+# optimizer ARE resume-locked. Therefore: whichever batch/lr the A/B and
+# benchmark pick, EDIT THEM INTO THIS YAML before the first checkpoint;
+# never carry them as per-invocation --batch-size/--lr-max flags into main
+# or resume commands (a forgotten flag halves the cosine with no error).
+# To extend training later, use a weights-only warm restart at lower LR
+# (train.init_checkpoint), not a resume with edited hyperparameters. This
+# config is also shape-incompatible with dec23.pt/finalstockfish.pt
+# (96ch x8): fresh init, fresh work dir. WARNING: decay_steps: 0 is safe
+# ONLY via train_sl.py (it rewrites it to auto before Trainer construction
+# and restores it on resume, train_sl.py:352-358); constructing Trainer
+# directly from this raw dict yields lr_min for the whole run.
+#
+# DATA ASSUMPTIONS (verify against your 100M import before launching):
+#   * Same Stockfish FEN-label provenance as the 7M pool (fixed 0/1 counters,
+#     soft top-k policy targets, cp-threshold WDL): planes 17-19 stay masked
+#     via inference_zero_planes. If the 100M rows carry REAL halfmove/history,
+#     set inference_zero_planes: [] instead.
+#   * Shards are FEN-deduplicated and split by game/FEN-hash. Use a SMALL val
+#     split (~0.2%, ~200k positions): train_sl.py evaluates the FULL val dir
+#     at every val_every_steps, so the old 1% split would make each validation
+#     ~1M positions. val_every_steps=10000 (~10M samples between vals).
+#     NOTE: verify_records: false skips per-record CRC on a one-off import —
+#     deliberate (importer already validates on write); flip to true if your
+#     staging pipeline is not byte-trusted.
+#   * Storage is the gating constraint: 100M positions * 820 B ~= 82 GB of
+#     shards, far beyond the ~20 GB /kaggle/working budget. The data dir must
+#     be readable via mmap from a mounted dataset (e.g. /kaggle/input/...);
+#     if only /kaggle/working is available, stage the corpus in ~20M chunks
+#     and chain weights-only warm restarts per chunk instead of this config.
+#
+# BENCHMARK FIRST (on the real shards/kernel; throughput/quota gate only):
+#   python python/scripts/train_sl.py --config configs/sl_100m_kaggle_gpu.yaml \
+#       --data-dir <data-dir> --work-dir runs/bench_100m --benchmark-steps 50
+#   python python/scripts/train_sl.py --config configs/sl_100m_kaggle_gpu.yaml \
+#       --data-dir <data-dir> --work-dir runs/bench_100m512 \
+#       --batch-size 512 --lr-max 0.0015 --benchmark-steps 50
+# (The second command is benchmark-only: if bs512 wins throughput, edit
+# batch_size/lr_max INTO this YAML and re-run the A/B at bs512 — do not
+# carry the flags forward; see LOCK-IN above.)
+#
+# Run (after A/B + quota gates pass):
+#   python python/scripts/train_sl.py --config configs/sl_100m_kaggle_gpu.yaml \
+#       --data-dir <data-dir> --work-dir runs/sl_100m_kaggle_gpu_v3
+name: sl_100m_kaggle_gpu
+seed: 20261219
+device: cuda
+gpus: 2   # DDP both T4s; batch_size stays GLOBAL (1024 = 512/GPU), steps/LR unchanged
+threads: 4
+interop_threads: 1
+memory_format: channels_last
+cpu_bf16: false
+compile: false
+
+# Data loading
+mmap: true
+preload: false
+prefetch: 4
+verify_records: false
+drop_last: false
+
+# Training schedule: 2 full shuffled passes over the ~100M pool (~200M
+# position-presentations; see QUOTA GATE above — epochs: 1 if pos/s < 2800).
+# One cosine across both epochs because decay_steps=0 -> auto_decay_steps =
+# epochs * steps_per_epoch in train_sl.py (~195k steps @bs1024). Sessions
+# stop at max_minutes and resume from last.pt.
+epochs: 2
+val_every_steps: 10000
+log_every_steps: 50
+save_every_minutes: 10.0
+max_minutes: 600.0   # per-session budget; resume next session (--resume last.pt)
+publish_state: false
+
+state:
+  backend: local
+  local_dir: state/sl_100m_kaggle_gpu
+  hf_repo: ""
+  hf_repo_type: dataset
+
+model:
+  channels: 128
+  blocks: 10
+  embedding: 32
+  value_channels: 32
+  value_hidden: 128
+  groups: 8
+  use_se: false
+
+train:
+  optimizer: adamw
+  batch_size: 1024
+  gradient_accumulation_steps: 1
+  lr_max: 0.002
+  lr_min: 0.0
+  warmup_steps: 1000
+  decay_steps: 0   # 0 = auto full run (epochs * steps_per_epoch = 2 epochs)
+  weight_decay: 0.005
+  momentum: 0.9
+  nesterov: true
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  policy_weight: 1.0
+  value_weight: 0.5
+  adjudicated_value_weight: 0.0
+  # Fixed-counter Stockfish FENs: planes 17-19 always zero (see header; drop
+  # this mask only if the 100M source carries real counters/history).
+  inference_zero_planes: [17, 18, 19]
+  grad_clip: 1.0
+  amp: true

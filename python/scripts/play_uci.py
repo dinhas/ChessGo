@@ -139,13 +139,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch",
         type=int,
-        default=32,
+        default=4,
         help=(
-            "MCTS leaves collected per neural RPC (default 32; was 4). Larger "
-            "batches amortize the per-call inference/RPC overhead - the "
-            "single-game search is inference-bound, so this is the main "
-            "nodes/sec lever (virtual loss keeps the leaves in a batch "
-            "diverse, at some search-staleness cost vs batch 4)."
+            "MCTS leaves collected per neural RPC (default 4). "
+            "Override with a larger value only if you deliberately want "
+            "fewer, larger inference calls at some search-staleness cost."
         ),
     )
     parser.add_argument(

@@ -1,6 +1,5 @@
-"""Python side of Chessgo: replay format, Mini network, trainer, inference server
-and session orchestration. Everything here consumes data produced by our own
-C++ self-play; no external chess code, weights or games are used.
+"""Python side of Chessgo: replay format, network, trainer and inference server.
+Encoding and legal moves come from the C++ side; no external chess code is used.
 """
 
 from .constants import (

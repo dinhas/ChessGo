@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Serve one or more checkpoints over the Chessgo neural inference protocol.
 
-Most users will not need this: ``run_session.py`` starts an in-process
-inference server for self-play and evaluation. This standalone entry point is
-useful for manual diagnostics and for driving ``chessgo-selfplay`` or
-``chessgo-match`` by hand.
+Most users will not need this: ``play_uci.py`` and the UI start an in-process
+inference server for play and evaluation. This standalone entry point is
+useful for manual diagnostics and for driving ``chessgo-match`` by hand.
 
 Example:
     python python/scripts/serve_model.py --model 0=state/checkpoints/gen_000001_step_000050.pt \

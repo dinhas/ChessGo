@@ -29,7 +29,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   python-cpu:
-    name: Python 3.12 + CPU PyTorch tests and end-to-end smoke
+    name: Python 3.12 + CPU PyTorch tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,14 +50,13 @@ jobs:
       - name: Build C++ binaries
         run: cmake --build build --parallel
 
-      - name: Python unit tests and real C++/Python end-to-end + parallel self-play smoke
+      - name: Python unit tests
         env:
-          CHESSGO_SELFPLAY: build/chessgo-selfplay
           CHESSGO_MATCH: build/chessgo-match
         run: python -m pytest python/tests -q
 
       - name: Stdlib neural protocol smoke (normally also covered by CTest)
-        run: python python/tests/test_neural_protocol_smoke.py --selfplay build/chessgo-selfplay --match build/chessgo-match
+        run: python python/tests/test_neural_protocol_smoke.py --match build/chessgo-match
 
   linux-sanitizers:
     name: Linux GCC (Debug, ASan+UBSan, quick tests)
@@ -111,7 +110,6 @@ jobs:
           path: |
             build/Release/chessgo-uci.exe
             build/Release/chessgo-match.exe
-            build/Release/chessgo-selfplay.exe
             build/Release/chessgo-slimport.exe
           if-no-files-found: error
           retention-days: 30
@@ -123,4 +121,4 @@ jobs:
         run: python python/tests/test_uci_smoke.py build/Release/chessgo-uci.exe
 
       - name: Neural protocol smoke test (stdlib Python, real C++ binaries)
-        run: python python/tests/test_neural_protocol_smoke.py --selfplay build/Release/chessgo-selfplay.exe --match build/Release/chessgo-match.exe
+        run: python python/tests/test_neural_protocol_smoke.py --match build/Release/chessgo-match.exe

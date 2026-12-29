@@ -82,6 +82,9 @@ Useful launcher flags: `--model-a/--model-b` (initial checkpoints, ids 0/1),
   takeback, resign, board flip, FEN load (validated by C++), sounds, themes.
 - **Bot vs bot** — pick both models + per-side visits, watch one live game
   with pace control, pause/resume/stop, eval bar + per-ply eval graph.
+  Set a side to **MCTS only** (the preset buttons do this for White/candidate)
+  to run plain `chessgo-uci` material evaluation with no inference server,
+  e.g. MCTS-only vs model+MCTS; the batch-match tab accepts the same pick.
 - **Batch match** — runs `chessgo-match` headless via `match_runner.py` and
   shows W/D/L, score, 95% CI and Elo diff. Honest limitation: the match
   binary prints only at the end and its details file contains **no move

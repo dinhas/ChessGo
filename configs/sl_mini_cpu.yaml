@@ -1,4 +1,9 @@
 # CPU-optimized Mini (4x64) supervised-learning configuration.
+# Hyperparams aligned 2026-12-27 with the SL defaults in
+# docs/hyperparams-100m-sources.md / sl_kaggle_cpu.yaml (bs128 anchor:
+# AdamW lr 7e-4 -> 0, wd 0.01 = peak lr x wd 7e-6/step in the 1e-5..2e-5
+# pro bracket, value_weight 0.5, warmup 200, grad_clip 1.0). Fresh runs
+# only: strict resume rejects changed optimizer fields.
 # Run with:
 #   python python/scripts/train_sl.py --config configs/sl_mini_cpu.yaml --data-dir data/sl_v1
 # Benchmark thread/batch settings first with --benchmark-steps 20.
@@ -47,18 +52,18 @@ train:
   optimizer: adamw
   batch_size: 128
   gradient_accumulation_steps: 1
-  lr_max: 0.001
-  lr_min: 0.0001
+  lr_max: 0.0007
+  lr_min: 0.0
   warmup_steps: 200
   decay_steps: 0   # 0 = auto (epochs * steps_per_epoch)
-  weight_decay: 0.0001
+  weight_decay: 0.01
   momentum: 0.9
   nesterov: true
   adam_beta1: 0.9
   adam_beta2: 0.999
   adam_eps: 1.0e-8
   policy_weight: 1.0
-  value_weight: 1.0
+  value_weight: 0.5
   adjudicated_value_weight: 0.0
   grad_clip: 1.0
   amp: false

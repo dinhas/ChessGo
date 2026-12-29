@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from chessgo.config import config_from_dict
 from chessgo.constants import INPUT_PLANES, INVALID_POLICY_INDEX, REPLAY_MAX_LEGAL_MOVES
 from chessgo.match_runner import paired_candidate_scores, promotion_decision
 from chessgo.model import ChessNet, ModelConfig, gather_action_logits, model_config_for_size, parameter_count
@@ -45,8 +44,7 @@ def test_sprt_promotes_only_on_credible_evidence() -> None:
 
 
 def test_ci_promotion_requires_ci_clearing_half() -> None:
-    # Point score 0.875 over 4 games with the fake CI used in orchestrator
-    # tests clears 0.5; a modest edge over 20 games does not.
+    # Point score 0.875 over 4 games clears 0.5; a modest edge over 20 games does not.
     edge = promotion_decision(7, 6, 7, method="ci", promote_score=0.55, promote_min_games=16)
     assert edge["promoted"] is False  # CI [~0.28, ~0.72] straddles 0.5
     sweep = promotion_decision(6, 0, 0, method="ci", promote_score=0.6, promote_min_games=4)
@@ -73,24 +71,6 @@ def test_paired_scores_and_paired_ci() -> None:
     )
     assert decision["pairedCi95"] is not None and decision["pairedCi95"][0] > 0.5
     assert decision["promoted"] is True
-
-
-def test_promotion_config_validation() -> None:
-    with pytest.raises(ValueError):
-        config_from_dict({"eval": {"games_vs_champion": 10, "promote_min_games": 16}})
-    with pytest.raises(ValueError):
-        config_from_dict({"eval": {"promote_method": "point"}})
-    with pytest.raises(ValueError):
-        config_from_dict({"eval": {"promote_alpha": 0.6, "promote_beta": 0.6}})
-    with pytest.raises(ValueError):
-        config_from_dict({"eval": {"screening_visits": -1}})
-    with pytest.raises(ValueError):
-        config_from_dict({"selfplay": {"concurrent_games": 0}})
-    with pytest.raises(ValueError):
-        config_from_dict({"selfplay": {"fpu_reduction": -0.1}})
-    # SPEC-style SPRT aliases canonicalise onto promote_*.
-    aliased = config_from_dict({"eval": {"sprt_alpha": 0.1, "sprt_beta": 0.2}})
-    assert aliased.eval.promote_alpha == 0.1 and aliased.eval.promote_beta == 0.2
 
 
 # ------------------------------------------------------------------ trainer
@@ -160,10 +140,6 @@ def test_adamw_and_gradient_accumulation(tmp_path) -> None:
     for key in ("policy_loss", "weighted_policy_loss", "value_loss", "weighted_value_loss",
                 "policy_weight_used", "value_weight_used", "policy_mass_outside_target"):
         assert key in results[0], key
-    with pytest.raises(ValueError):
-        config_from_dict({"train": {"optimizer": "rmsprop"}})
-    with pytest.raises(ValueError):
-        config_from_dict({"train": {"gradient_accumulation_steps": 0}})
 
 
 def test_amp_scaler_skip_backs_off_then_retries_cleanly(tmp_path, monkeypatch) -> None:

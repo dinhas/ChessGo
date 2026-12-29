@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import torch
 
-from chessgo.config import config_from_dict
 from chessgo.constants import (
     ENCODED_BYTES,
     INPUT_PLANES,
@@ -588,7 +587,7 @@ def test_train_step_logs_adjudication_and_replay_generation_metadata() -> None:
         assert np.isfinite(metrics[key]), key
 
 
-def test_training_steps_for_generation_and_train_config_validation() -> None:
+def test_training_steps_for_generation_and_train_config_defaults() -> None:
     cfg = TrainConfig(batch_size=100, replay_ratio=3.0, min_train_steps_per_generation=2)
     assert training_steps_for_generation(0, cfg) == 0
     assert training_steps_for_generation(-5, cfg) == 0
@@ -601,41 +600,24 @@ def test_training_steps_for_generation_and_train_config_validation() -> None:
     assert training_steps_for_generation(1, cfg2) == 1
     assert training_steps_for_generation(96, cfg2) == 3
 
-    defaults = config_from_dict({"train": {}})
-    assert defaults.train.replay_ratio == 3.0
-    assert defaults.train.min_train_steps_per_generation == 1
-    assert defaults.train.recent_fraction == 0.6
-    assert defaults.train.recent_generations == 4
-    assert defaults.train.adjudicated_value_weight == 0.0
-    tuned = config_from_dict(
+    defaults = TrainConfig.from_dict({})
+    assert defaults.replay_ratio == 3.0
+    assert defaults.min_train_steps_per_generation == 1
+    assert defaults.recent_fraction == 0.6
+    assert defaults.recent_generations == 4
+    assert defaults.adjudicated_value_weight == 0.0
+    tuned = TrainConfig.from_dict(
         {
-            "train": {
-                "replay_ratio": 4.5,
-                "min_train_steps_per_generation": 2,
-                "recent_fraction": 0.5,
-                "recent_generations": 2,
-                "adjudicated_value_weight": 0.25,
-            }
+            "replay_ratio": 4.5,
+            "min_train_steps_per_generation": 2,
+            "recent_fraction": 0.5,
+            "recent_generations": 2,
+            "adjudicated_value_weight": 0.25,
         }
     )
-    assert tuned.train.replay_ratio == 4.5
-    assert tuned.train.min_train_steps_per_generation == 2
-    assert tuned.train.recent_fraction == 0.5
-    assert tuned.train.recent_generations == 2
-    assert tuned.train.adjudicated_value_weight == 0.25
+    assert tuned.replay_ratio == 4.5
+    assert tuned.min_train_steps_per_generation == 2
+    assert tuned.recent_fraction == 0.5
+    assert tuned.recent_generations == 2
+    assert tuned.adjudicated_value_weight == 0.25
 
-    invalid = [
-        {"train": {"train_steps_per_generation": 5}},
-        {"train": {"replay_ratio": 0}},
-        {"train": {"replay_ratio": -1.0}},
-        {"train": {"replay_ratio": float("nan")}},
-        {"train": {"min_train_steps_per_generation": 0}},
-        {"train": {"recent_fraction": -0.1}},
-        {"train": {"recent_fraction": 1.1}},
-        {"train": {"recent_generations": 0}},
-        {"train": {"adjudicated_value_weight": -0.01}},
-        {"train": {"adjudicated_value_weight": 1.01}},
-    ]
-    for payload in invalid:
-        with pytest.raises(ValueError):
-            config_from_dict(payload)

@@ -2,13 +2,13 @@
 """Stdlib-only C++ <-> Python neural protocol smoke test.
 
 Starts a tiny deterministic mock inference server (no torch, no numpy) and runs
-the real ``chessgo-selfplay`` and ``chessgo-match`` binaries against it. This
+the real ``chessgo-match`` binary against it. This
 proves the wire framing in ``cpp/src/neural_client.cpp`` matches the protocol
 documented in docs/inference-protocol.md and implemented by
 ``python/chessgo/protocol.py``, on every CI platform.
 
 Usage:
-    python python/tests/test_neural_protocol_smoke.py --selfplay PATH --match PATH
+    python python/tests/test_neural_protocol_smoke.py --match PATH
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import zlib
 from pathlib import Path
 
 MAGIC = 0x314E4743
@@ -190,42 +189,6 @@ class MockInferenceServer:
             return list(self.requests)
 
 
-def verify_replay_shard(shard_path: Path, sidecar: dict, *, generation: int, worker: int) -> int:
-    data = shard_path.read_bytes()
-    assert len(data) >= REPLAY_HEADER_SIZE
-    unpacked = REPLAY_HEADER.unpack_from(data, 0)
-    magic, version, header_size, record_size, flags, count, gen, worker_id, game_id, seed, crc = unpacked
-    assert magic == REPLAY_MAGIC and version == REPLAY_VERSION
-    assert header_size == REPLAY_HEADER_SIZE and record_size == REPLAY_RECORD_SIZE
-    assert flags == 0 and data[40:REPLAY_HEADER_SIZE] == b"\x00" * 24
-    assert gen == generation and worker_id == worker
-    assert seed == sidecar["seed"]
-    assert count == sidecar["records"] == sidecar["plies"]
-    assert game_id == sidecar["game"]
-    payload = data[REPLAY_HEADER_SIZE:]
-    assert len(payload) == count * REPLAY_RECORD_SIZE
-    assert (zlib.crc32(payload) & 0xFFFFFFFF) == crc == sidecar["crc32"]
-    # Every record carries its own CRC32 over the first 816 bytes and the
-    # legal-move fields at offsets 300..815 (v3 layout).
-    for index in range(count):
-        row = payload[index * REPLAY_RECORD_SIZE : (index + 1) * REPLAY_RECORD_SIZE]
-        stored = struct.unpack_from("<I", row, 816)[0]
-        assert (zlib.crc32(row[:816]) & 0xFFFFFFFF) == stored, index
-        legal_count = struct.unpack_from("<H", row, 300)[0]
-        reserved = struct.unpack_from("<H", row, 302)[0]
-        assert reserved == 0, index
-        assert 0 <= legal_count <= MAX_LEGAL, (index, legal_count)
-        legal = struct.unpack_from(f"<{MAX_LEGAL}H", row, REPLAY_LEGAL_OFFSET)
-        active = legal[:legal_count]
-        assert all(0 <= value <= MAX_POLICY_INDEX for value in active), index
-        assert len(set(active)) == legal_count, index
-        assert all(value == INVALID_POLICY_INDEX for value in legal[legal_count:]), index
-        policy_index = struct.unpack_from(f"<{REPLAY_TOPK}H", row, ENCODED_BYTES)
-        targets = {value for value in policy_index if value != INVALID_POLICY_INDEX}
-        assert targets <= set(active), index
-    return count
-
-
 def default_binary(name: str) -> Path | None:
     env_value = os.environ.get("CHESSGO_" + name.upper().replace("-", "_"))
     root = Path(__file__).resolve().parents[2]
@@ -246,66 +209,13 @@ def default_binary(name: str) -> Path | None:
     return None
 
 
-def run_smoke(selfplay: Path, match: Path) -> dict:
+def run_smoke(match: Path) -> dict:
     server = MockInferenceServer().start()
     work = Path(tempfile.mkdtemp(prefix="chessgo_protocol_smoke_"))
     try:
-        # 1. chessgo-selfplay with neural evaluator writes valid shards + sidecars.
-        output_dir = work / "selfplay"
-        output_dir.mkdir()
-        command = [
-            str(selfplay),
-            "--evaluator",
-            "neural",
-            "--games",
-            "1",
-            "--visits",
-            "4",
-            "--batch",
-            "2",
-            "--max-plies",
-            "12",
-            "--temperature-plies",
-            "4",
-            "--seed",
-            "7",
-            "--worker-id",
-            "1",
-            "--generation",
-            "3",
-            "--output-dir",
-            str(output_dir),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(server.port),
-            "--model-id",
-            "0",
-            "--timeout-ms",
-            "5000",
-        ]
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-        assert completed.returncode == 0, f"selfplay failed: {completed.stderr}\n{completed.stdout}"
-        summary = last_json_line(completed.stdout)
-        assert summary["games"] == 1
-        assert 1 <= summary["positions"] <= 12
-        assert summary["whiteWins"] + summary["blackWins"] + summary["draws"] == 1
-        sidecars = sorted(output_dir.glob("*.cgr.json"))
-        assert len(sidecars) == 1, sidecars
-        sidecar = json.loads(sidecars[0].read_text(encoding="utf-8"))
-        shard_path = output_dir / sidecar["file"]
-        assert shard_path.is_file()
-        records = verify_replay_shard(shard_path, sidecar, generation=3, worker=1)
-        assert records == summary["positions"]
-        assert sidecar["generation"] == 3 and sidecar["worker"] == 1
-        selfplay_requests = server.snapshot()
-        assert selfplay_requests, "self-play sent no requests"
-        assert all(r["model_id"] == 0 for r in selfplay_requests)
-        assert all(1 <= r["batch"] <= 2 for r in selfplay_requests)
-        assert sum(r["with_moves"] for r in selfplay_requests) > 0
-        print(f"[ok] chessgo-selfplay neural protocol ({records} positions, {len(selfplay_requests)} requests)")
+        before = len(server.snapshot())
 
-        # 2. chessgo-match: neural candidate (model_id 5) vs random opponent.
+        # 1. chessgo-match: neural candidate (model_id 5) vs random opponent.
         details_path = work / "match_details.jsonl"
         command = [
             str(match),
@@ -345,7 +255,7 @@ def run_smoke(selfplay: Path, match: Path) -> dict:
         lines = [json.loads(line) for line in details_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         assert len(lines) == 2
         assert lines[0]["candidateIsWhite"] is True and lines[1]["candidateIsWhite"] is False
-        match_requests = server.snapshot()[len(selfplay_requests) :]
+        match_requests = server.snapshot()[before:]
         assert match_requests, "match sent no neural requests"
         assert all(r["model_id"] == 5 for r in match_requests)
         assert all(1 <= r["batch"] <= 2 for r in match_requests)
@@ -353,7 +263,7 @@ def run_smoke(selfplay: Path, match: Path) -> dict:
         assert not server.errors, server.errors
         print(f"[ok] chessgo-match neural protocol ({len(match_requests)} requests, score {match_summary['score']})")
 
-        # 3. Mixed-featureset match: legacy 56-plane candidate vs current
+        # 2. Mixed-featureset match: legacy 56-plane candidate vs current
         # 20-plane opponent through one server (old model vs new model).
         before = len(server.snapshot())
         command = [
@@ -406,7 +316,7 @@ def run_smoke(selfplay: Path, match: Path) -> dict:
         assert not server.errors, server.errors
         print(f"[ok] chessgo-match mixed featuresets (56p vs 20p, {len(mixed_requests)} requests)")
         print("Neural protocol smoke test passed")
-        return {"selfplay": summary, "match": match_summary, "requests": len(server.snapshot())}
+        return {"match": match_summary, "requests": len(server.snapshot())}
     finally:
         server.stop()
         import shutil
@@ -416,19 +326,14 @@ def run_smoke(selfplay: Path, match: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--selfplay", type=Path, default=None)
     parser.add_argument("--match", type=Path, default=None)
     args = parser.parse_args(argv)
-    selfplay = args.selfplay or default_binary("chessgo-selfplay")
     match = args.match or default_binary("chessgo-match")
-    if selfplay is None or not selfplay.is_file():
-        print(f"error: chessgo-selfplay binary not found: {selfplay}", file=sys.stderr)
-        return 2
     if match is None or not match.is_file():
         print(f"error: chessgo-match binary not found: {match}", file=sys.stderr)
         return 2
     try:
-        run_smoke(selfplay, match)
+        run_smoke(match)
     except AssertionError as error:
         print(f"FAILED: {error}", file=sys.stderr)
         return 1

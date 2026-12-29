@@ -6,7 +6,6 @@ Reuses Chessgo's existing ``ChessNet``, ``Trainer``, checkpoint format
 Every saved checkpoint (``best.pt`` / ``last.pt``) can be used directly for:
   * Neural UCI play (``python python/scripts/play_uci.py --checkpoint best.pt``)
   * Match evaluation (``chessgo-match`` + ``serve_model.py``)
-  * RL warm-start (``run_session.py --set train.init_checkpoint=best.pt``)
 
 Example:
     python python/scripts/train_sl.py --config configs/sl_mini_cpu.yaml \

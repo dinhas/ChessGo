@@ -10,7 +10,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from chessgo.config import config_from_dict
 from chessgo.constants import (
     ENCODED_BYTES,
     INVALID_POLICY_INDEX,
@@ -20,7 +19,6 @@ from chessgo.constants import (
 )
 from chessgo.encoding import unpack_planes_batch, unpack_planes_batch_float32
 from chessgo.model import ModelConfig, gather_action_logits
-from chessgo.orchestrator import Binaries, SessionRunner
 from chessgo.replay import (
     ReplayFormatError,
     SLDataset,
@@ -28,7 +26,6 @@ from chessgo.replay import (
     read_replay_shard,
     write_replay_shard,
 )
-from chessgo.state import LocalStateStore
 from chessgo.trainer import (
     TrainConfig,
     Trainer,
@@ -347,54 +344,6 @@ def test_train_sl_cpu_smoke_resume_and_rl_warm_start(tmp_path: Path) -> None:
     sl_model = load_model_from_checkpoint(best_ckpt, "cpu")
     assert sl_model is not None
 
-    # Warm-start into a fresh RL SessionRunner resets optimizer/LR/global_step to 0
-    # while copying the exact SL model weights.
-    rl_state = tmp_path / "rl_state"
-    rl_work = tmp_path / "rl_work"
-    cfg = config_from_dict(
-        {
-            "name": "rl_warmstart_test",
-            "trainer_device": "cpu",
-            "inference_device": "cpu",
-            "model": {
-                "channels": 16,
-                "blocks": 1,
-                "embedding": 4,
-                "value_channels": 4,
-                "value_hidden": 16,
-                "groups": 4,
-            },
-            "train": {
-                "optimizer": "sgd",
-                "lr_max": 0.005,
-                "lr_min": 0.0005,
-                "warmup_steps": 10,
-                "decay_steps": 100,
-                "init_checkpoint": str(best_ckpt),
-            },
-            "state": {"backend": "local", "local_dir": str(rl_state)},
-        }
-    )
-    runner = SessionRunner(cfg, Binaries(selfplay="unused", match="unused"), LocalStateStore(rl_state), rl_work)
-    runner._restore_or_initialise()
-    assert runner.trainer is not None
-    assert runner.trainer.global_step == 0
-    assert len(runner.trainer.optimizer.state) == 0
-    init_ckpt_path = rl_work / "checkpoints" / "gen_000000_init.pt"
-    init_meta = read_checkpoint_metadata(init_ckpt_path)
-    assert init_meta["extra"]["init_checkpoint"] == str(best_ckpt)
-    assert init_meta["extra"]["init_source_global_step"] > 0
-
-    for k, v in sl_model.state_dict().items():
-        assert torch.allclose(runner.trainer.model.state_dict()[k], v)
-
-    # Resuming an existing RL run ignores train.init_checkpoint safely.
-    runner.trainer.global_step = 5
-    runner.trainer.save_checkpoint(init_ckpt_path, generation=0, extra={"kind": "resumed_test"})
-    runner2 = SessionRunner(cfg, Binaries(selfplay="unused", match="unused"), LocalStateStore(rl_state), tmp_path / "rl_work2")
-    runner2._restore_or_initialise()
-    assert runner2.trainer is not None
-    assert runner2.trainer.global_step == 0  # init_ckpt_path on remote was published before step=5
     # Verify mismatched model_config is rejected cleanly by load_weights_only.
     wrong = Trainer(ModelConfig(channels=8, blocks=1, embedding=4), TrainConfig(amp=False), device="cpu")
     with pytest.raises(ValueError, match="model_config"):

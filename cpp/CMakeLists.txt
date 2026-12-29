@@ -33,7 +33,7 @@ function(chessgo_set_warnings target)
     endif()
 endfunction()
 
-# Rules, game wrapper, evaluator interface, MCTS, encoding, replay, self-play,
+# Rules, game wrapper, evaluator interface, MCTS, encoding, replay,
 # neural bridge, match runner and the UCI front end.
 add_library(chessgo_core STATIC
     src/game.cpp
@@ -42,7 +42,6 @@ add_library(chessgo_core STATIC
     src/encoding.cpp
     src/replay.cpp
     src/slimport.cpp
-    src/selfplay.cpp
     src/neural_client.cpp
     src/match.cpp
     src/mcts.cpp
@@ -85,11 +84,6 @@ add_executable(chessgo-uci src/uci_main.cpp)
 target_link_libraries(chessgo-uci PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-uci)
 chessgo_set_arch(chessgo-uci)
-
-add_executable(chessgo-selfplay src/selfplay_main.cpp)
-target_link_libraries(chessgo-selfplay PRIVATE chessgo_core)
-chessgo_set_warnings(chessgo-selfplay)
-chessgo_set_arch(chessgo-selfplay)
 
 add_executable(chessgo-match src/match_main.cpp)
 target_link_libraries(chessgo-match PRIVATE chessgo_core)
@@ -138,7 +132,6 @@ if(Python3_Interpreter_FOUND)
     add_test(
         NAME neural_protocol_smoke
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tests/test_neural_protocol_smoke.py"
-                --selfplay "$<TARGET_FILE:chessgo-selfplay>"
                 --match "$<TARGET_FILE:chessgo-match>"
     )
     set_tests_properties(neural_protocol_smoke PROPERTIES TIMEOUT 240)
@@ -146,4 +139,4 @@ else()
     message(WARNING "Python 3 not found; the uci_smoke and neural_protocol_smoke tests are disabled")
 endif()
 
-install(TARGETS chessgo-uci chessgo-selfplay chessgo-match chessgo-slimport chessgo-sim RUNTIME DESTINATION bin)
+install(TARGETS chessgo-uci chessgo-match chessgo-slimport chessgo-sim RUNTIME DESTINATION bin)

@@ -21,6 +21,7 @@
 #else
 #include <cerrno>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -176,6 +177,10 @@ void NeuralClient::connect() {
         setsockopt(candidate, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(candidate, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 #endif
+        // Small leaf batches are latency-sensitive: disable Nagle so a request
+        // is never delayed waiting for a piggybacked ACK (output unchanged).
+        const int noDelay = 1;
+        setsockopt(candidate, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
 
         if (::connect(candidate, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0) {
             connected = candidate;

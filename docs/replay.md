@@ -171,3 +171,16 @@ The orchestrator keeps a window bounded by `state.max_replay_positions`
 - Shard metadata (records, crc32, generation, result, reason, adjudicated,
   plies) is carried into the manifest so a restore can detect mismatches
   between the manifest and the actual files.
+
+## 6. root_q sidecar (`<shard>.cgr.q`, RL only)
+
+The frozen 820-byte v3 record has no room for the search root value, so
+`chessgo-selfplay` writes one beside each shard: one little-endian float16
+per record, in record order — the MCTS root mean value (side-to-move
+perspective, clamped to [-1, 1]) captured after search and before the tree
+advance (NaN when unavailable). `ReplayBuffer` loads it when present (count
+must equal the shard record count, else a loud format error) and
+`sample_batch` always emits a float32 `root_q` array, NaN-filled for
+shards without a sidecar. The trainer blends it into the value target only
+when `train.q_value_ratio > 0`; without it (all SL shards) training is
+exactly the legacy outcome-only loss.

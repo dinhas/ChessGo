@@ -20,7 +20,11 @@
 * Value loss: 3-way cross-entropy against the stored WDL target (game outcome
   for PGN imports; engine cp-threshold WDL for FEN imports) for regular
   positions; adjudicated ``max_plies`` records are excluded/downweighted by
-  ``adjudicated_value_weight``.
+  ``adjudicated_value_weight``. When the batch carries ``root_q`` (search
+  root mean values) and ``train.q_value_ratio > 0``, the hard outcome target
+  is blended toward the soft WDL distribution implied by ``root_q``
+  (CrazyAra's 0.85*outcome + 0.15*Q target, expressed for the WDL head);
+  see ``TrainConfig.q_value_ratio`` and ``Trainer.blended_wdl_targets``.
 * Training steps per generation are dynamic: ``replay_ratio`` presentations of
   each newly generated position (using the effective batch size
   ``batch_size * gradient_accumulation_steps``, clamped to at least
@@ -116,6 +120,15 @@ class TrainConfig:
     # ``sl_value_weight`` multiplies the value loss of SL-source rows
     # (source 1/2) so reservoir rows train policy only when set to 0.
     sl_value_weight: float = 1.0
+    # CrazyAra-style Q-blended value target: when a batch carries ``root_q``
+    # (search root mean value per row, side-to-move perspective in [-1, 1]),
+    # the value target is (1-q_value_ratio)*onehot(outcome) +
+    # q_value_ratio*WDL(root_q) instead of the hard outcome one-hot. The
+    # thesis RL run used 0.15 (85% Monte-Carlo outcome + 15% bootstrap).
+    # Default 0.0 — and batches without ``root_q`` (all current SL shards) —
+    # keeps the legacy hard-outcome WDL loss exactly. Deliberately outside
+    # OPTIMIZER_CONFIG_FIELDS (a target-weighting choice, not dynamics).
+    q_value_ratio: float = 0.0
     # Planes zeroed at inference for checkpoints trained under this config
     # (recorded in checkpoint ``extra`` by save_checkpoint; metadata takes
     # precedence over the legacy filename/source mask rule).
@@ -164,6 +177,11 @@ class TrainConfig:
         if self.quota_rl is None:
             self.quota_rl = {}
         self.quota_rl = {str(key): float(value) for key, value in dict(self.quota_rl).items()}
+        if isinstance(self.q_value_ratio, bool) or not math.isfinite(float(self.q_value_ratio)):
+            raise ValueError("q_value_ratio must be a finite number in [0, 1]")
+        self.q_value_ratio = float(self.q_value_ratio)
+        if not 0.0 <= self.q_value_ratio <= 1.0:
+            raise ValueError("q_value_ratio must be a finite number in [0, 1]")
         if self.memory_format not in ("contiguous", "channels_last"):
             raise ValueError(
                 f"memory_format must be 'contiguous' or 'channels_last', got {self.memory_format!r}"
@@ -305,7 +323,7 @@ class Trainer:
                 f"memory_format must be 'contiguous' or 'channels_last', got {effective_memory_format!r}"
             )
         self.memory_format = effective_memory_format
-        self.use_channels_last = memory_format == "channels_last"
+        self.use_channels_last = effective_memory_format == "channels_last"
         if model is not None:
             self.model = model
         else:
@@ -449,6 +467,48 @@ class Trainer:
 
     # -------------------------------------------------------------------- losses
     @staticmethod
+    def blended_wdl_targets(
+        value: torch.Tensor,
+        root_q: torch.Tensor,
+        q_value_ratio: float,
+    ) -> torch.Tensor:
+        """Soft WDL targets blending outcome with the search root value.
+
+        ``value`` is the stored outcome per row in {-1, 0, +1} (side-to-move
+        perspective); ``root_q`` is the search root mean value for the same
+        position, also side-to-move perspective, in [-1, 1] (NaN = missing,
+        that row falls back to the outcome one-hot). Returns (B, 3) targets
+        in the model's [loss, draw, win] logit order:
+
+            t = (1 - r) * onehot(outcome) + r * WDL(root_q),
+            WDL(q) = (max(-q, 0), 1 - |q|, max(q, 0))
+
+        with r = ``q_value_ratio`` (CrazyAra's RL runs used r = 0.15: mostly
+        the Monte-Carlo game outcome, a little bootstrapped search value).
+        r = 0 returns the plain outcome one-hot, i.e. the legacy hard
+        cross-entropy loss below is recovered exactly.
+        """
+        ratio = float(q_value_ratio)
+        if not (math.isfinite(ratio) and 0.0 <= ratio <= 1.0):
+            raise ValueError("q_value_ratio must be finite and in [0, 1]")
+        target_class = (value.long() + 1).clamp(0, 2)
+        outcome = F.one_hot(target_class, num_classes=3).float()
+        if ratio == 0.0:
+            return outcome
+        q = root_q.float().to(outcome.device)
+        if q.shape != value.shape:
+            raise ValueError(
+                f"root_q shape {tuple(q.shape)} must match value shape {tuple(value.shape)}"
+            )
+        finite = torch.isfinite(q)
+        q = torch.nan_to_num(q, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+        q_wdl = torch.stack(
+            [(-q).clamp_min(0.0), 1.0 - q.abs(), q.clamp_min(0.0)], dim=-1
+        )
+        row_ratio = ratio * finite.float().unsqueeze(-1)
+        return (1.0 - row_ratio) * outcome + row_ratio * q_wdl
+
+    @staticmethod
     def compute_losses(
         output: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         policy_index: torch.Tensor,
@@ -463,6 +523,8 @@ class Trainer:
         value_weight: float = 1.0,
         adjudicated_value_weight: float = 0.0,
         sl_value_weight: float = 1.0,
+        root_q: torch.Tensor | None = None,
+        q_value_ratio: float = 0.0,
         compute_diagnostics: bool = True,
     ) -> dict[str, torch.Tensor]:
         base_logits, promo_bias, wdl_logits = output
@@ -564,7 +626,18 @@ class Trainer:
                 policy_mass_outside_target = outside_target.sum(dim=-1).mean()
 
         target_class = (value.long() + 1).clamp(0, 2)
-        per_row_value = F.cross_entropy(wdl_logits, target_class, reduction="none")
+        if not (math.isfinite(float(q_value_ratio)) and 0.0 <= float(q_value_ratio) <= 1.0):
+            raise ValueError("q_value_ratio must be finite and in [0, 1]")
+        if root_q is not None and float(q_value_ratio) > 0.0:
+            # Soft-target CE against the Q-blended WDL target (see
+            # blended_wdl_targets); row weighting/normalisation below is
+            # unchanged, and value_accuracy still scores the hard outcome.
+            value_target = Trainer.blended_wdl_targets(value, root_q, q_value_ratio)
+            per_row_value = -(
+                value_target * F.log_softmax(wdl_logits, dim=-1)
+            ).sum(dim=-1)
+        else:
+            per_row_value = F.cross_entropy(wdl_logits, target_class, reduction="none")
         if flags is not None:
             adjudicated = (flags.long() & 2) != 0
             adjudicated_weight = torch.full_like(per_row_value, float(adjudicated_value_weight))
@@ -642,6 +715,11 @@ class Trainer:
                 else None
             ),
             "value": torch.from_numpy(np.ascontiguousarray(batch["value"], dtype=np.int64)).to(self.device),
+            "root_q": (
+                torch.from_numpy(np.ascontiguousarray(batch["root_q"], dtype=np.float32)).to(self.device)
+                if batch.get("root_q") is not None
+                else None
+            ),
         }
 
     def _forward_losses(
@@ -663,6 +741,8 @@ class Trainer:
                 value_weight=cfg.value_weight,
                 adjudicated_value_weight=cfg.adjudicated_value_weight,
                 sl_value_weight=float(getattr(cfg, "sl_value_weight", 1.0)),
+                root_q=tensors.get("root_q"),
+                q_value_ratio=float(getattr(cfg, "q_value_ratio", 0.0)),
                 compute_diagnostics=compute_diagnostics,
             )
 

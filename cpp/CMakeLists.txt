@@ -45,6 +45,7 @@ add_library(chessgo_core STATIC
     src/neural_client.cpp
     src/match.cpp
     src/mcts.cpp
+    src/selfplay.cpp
     src/uci_engine.cpp
     src/simulator.cpp
 )
@@ -89,6 +90,11 @@ add_executable(chessgo-match src/match_main.cpp)
 target_link_libraries(chessgo-match PRIVATE chessgo_core)
 chessgo_set_warnings(chessgo-match)
 chessgo_set_arch(chessgo-match)
+
+add_executable(chessgo-selfplay src/selfplay_main.cpp)
+target_link_libraries(chessgo-selfplay PRIVATE chessgo_core)
+chessgo_set_warnings(chessgo-selfplay)
+chessgo_set_arch(chessgo-selfplay)
 
 add_executable(chessgo-slimport src/slimport_main.cpp)
 target_link_libraries(chessgo-slimport PRIVATE chessgo_core)
@@ -139,4 +145,4 @@ else()
     message(WARNING "Python 3 not found; the uci_smoke and neural_protocol_smoke tests are disabled")
 endif()
 
-install(TARGETS chessgo-uci chessgo-match chessgo-slimport chessgo-sim RUNTIME DESTINATION bin)
+install(TARGETS chessgo-uci chessgo-match chessgo-selfplay chessgo-slimport chessgo-sim RUNTIME DESTINATION bin)

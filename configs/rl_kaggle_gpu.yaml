@@ -1,0 +1,100 @@
+# Kaggle GPU (free 2xT4) RL self-play fine-tuning of models/dec27.pt.
+#
+# Layout: GPU 0 = trainer, GPU 1 = self-play/gate inference (the loop is
+# sequential per generation in v1; the generation net is model_id 0 on the
+# inference server, the frozen champion is model_id 2). Both GPUs are used
+# every generation - inference during generation/gate, training between.
+#
+# Reward/targets (frozen): terminal outcome only (mate +/-1, other terminals
+# and ply-cap adjudications 0 with value loss excluded), pi = normalized MCTS
+# root visits (sparse top-32), root_q = search root mean value blended at
+# train.q_value_ratio=0.15 (see Trainer.blended_wdl_targets). Generation:
+# 256 visits, tau=0.8 decaying x0.93 every 2 plies, Dirichlet alpha=0.2/eps=0.25.
+# Speed comes from worker parallelism + server coalescing only - never from
+# cutting visits or model size.
+#
+# Warm start: dec27 (128ch x10) weights only, fresh optimizer at RL lr below;
+# history_unmask zeroes the untrained planes 17-19 stem slices so RL learns
+# halfmove/repetition history from real games; RL checkpoints declare
+# inference_zero_planes [].
+#
+# Build first (this laptop has no C++ toolchain):
+#   cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release -DCHESSGO_WERROR=ON \
+#       -DCHESSGO_PEXT=ON -DCHESSGO_NATIVE=ON && cmake --build build --parallel
+# Run:
+#   python python/scripts/run_rl_session.py --config configs/rl_kaggle_gpu.yaml
+# Resume after a stopped session (strict, same config):
+#   python python/scripts/run_rl_session.py --config configs/rl_kaggle_gpu.yaml --resume
+name: rl_kaggle_gpu
+seed: 20261219
+init_checkpoint: models/dec27.pt
+work_dir: runs/rl_kaggle_gpu
+trainer_device: cuda:0
+inference_device: cuda:1
+inference_amp: true
+max_forward_batch: 256
+coalesce_ms: 1.0
+eval_cache_size: 250000
+use_compile: false
+channels_last: true
+generations: 1
+max_minutes: 480.0
+max_replay_positions: 4000000
+
+selfplay:
+  workers: 4
+  games_per_worker: 16
+  visits: 256
+  batch_size: 4
+  temperature: 0.8
+  temperature_decay: 0.93
+  dirichlet_alpha: 0.2
+  dirichlet_epsilon: 0.25
+  c_puct: 1.5
+  fpu_reduction: 0.15
+  fpu_value: 0.0
+  max_plies: 512
+  shard_size: 10000
+
+gate:
+  enabled: true
+  games: 100
+  promote_min_games: 100
+  visits: 256
+  batch_size: 4
+  max_plies: 512
+  method: sprt
+  promote_score: 0.55
+  promote_alpha: 0.05
+  promote_beta: 0.05
+  opening_plies: 4
+  timeout_seconds: 1800.0
+
+train:
+  optimizer: adamw
+  batch_size: 512
+  gradient_accumulation_steps: 1
+  lr_max: 0.0003
+  lr_min: 0.00003
+  warmup_steps: 200
+  decay_steps: 60000
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.0001
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  policy_weight: 1.0
+  value_weight: 1.0
+  grad_clip: 1.0
+  amp: true
+  replay_ratio: 3.0
+  min_train_steps_per_generation: 1
+  recent_fraction: 0.6
+  recent_generations: 4
+  adjudicated_value_weight: 0.0
+  q_value_ratio: 0.15
+  inference_zero_planes: []
+  history_unmask: true
+  compile_model: false
+  memory_format: channels_last

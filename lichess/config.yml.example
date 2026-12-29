@@ -24,7 +24,7 @@ engine:
   name: "chessgo_engine.py"         # wrapper: inference server + real chessgo-uci
   interpreter: "python"
   # interpreter_options come BEFORE the engine name, so leave empty (the
-  # wrapper defaults to models/dec23.pt, 20-plane, with input planes
+  # wrapper defaults to models/dec27.pt, 20-plane, with input planes
   # 17,18,19 masked exactly as in the play UI; override via env vars
   # CHESSGO_CHECKPOINT / CHESSGO_UCI / CHESSGO_DEVICE / CHESSGO_ZERO_PLANES).
   protocol: "uci"

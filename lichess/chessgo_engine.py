@@ -9,9 +9,9 @@ server with the checkpoint and proxies stdio to the real chessgo-uci binary
 (all logs go to stderr, stdout stays pure UCI).
 
 Defaults (override with env vars, no paid anything involved):
-  checkpoint : $CHESSGO_CHECKPOINT or <repo>/models/dec23.pt
-               (20-plane nohistory20 model; the old 56-plane models/best.pt
-               is no longer the default — set CHESSGO_CHECKPOINT to use it)
+  checkpoint : $CHESSGO_CHECKPOINT or <repo>/models/dec27.pt
+               (20-plane model, 128ch x10 blocks; the old 56-plane models/best.pt
+               is not the default — set CHESSGO_CHECKPOINT to use it)
   engine     : $CHESSGO_UCI or <repo>/build/Release/chessgo-uci.exe
                (falls back to play_uci.py's normal discovery if that file
                does not exist)
@@ -19,9 +19,9 @@ Defaults (override with env vars, no paid anything involved):
   zero_planes: $CHESSGO_ZERO_PLANES, else resolved from the checkpoint with
                chessgo.checkpoint_mask.mask_for_checkpoint — the same
                shared rule the play UI applies in
-               ui_server.zero_planes_for_checkpoint. For dec23.pt (20-plane,
-               trained on Lichess/chess-position-evaluations FENs with
-               counters fixed at "0 1", no declared inference_zero_planes)
+               ui_server.zero_planes_for_checkpoint. For dec27.pt (20-plane,
+               declares inference_zero_planes [17,18,19]: trained on
+               Stockfish labels with untrained history planes)
                that is planes 17,18,19 forced to zero, exactly as in the
                UI. Set CHESSGO_ZERO_PLANES="" to serve unmasked instead.
                The resolved mask is passed explicitly as
@@ -49,7 +49,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_CHECKPOINT = REPO_ROOT / "models" / "dec23.pt"
+_DEFAULT_CHECKPOINT = REPO_ROOT / "models" / "dec27.pt"
 _UNSET = object()
 
 
@@ -63,7 +63,7 @@ def resolve_zero_planes(checkpoint: str) -> str | None:
 
     $CHESSGO_ZERO_PLANES wins verbatim ("" = explicitly unmasked).
     Otherwise the shared checkpoint_mask rule (identical to the play UI's
-    zero_planes_for_checkpoint) decides; for dec23.pt that is "17,18,19".
+    zero_planes_for_checkpoint) decides; for dec27.pt that is "17,18,19".
     """
     override = os.environ.get("CHESSGO_ZERO_PLANES")
     if override is not None:

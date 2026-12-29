@@ -470,6 +470,40 @@ def write_replay_shard(
     )
 
 
+def root_q_sidecar_path(shard_path: str | os.PathLike[str]) -> Path:
+    """Path of the float16 root_q sidecar for a shard (``<shard>.cgr.q``)."""
+    return Path(f"{shard_path}.q")
+
+
+def load_root_q_sidecar(shard_path: str | os.PathLike[str], record_count: int) -> np.ndarray | None:
+    """Load the per-record float16 root_q sidecar written by chessgo-selfplay.
+
+    The 820-byte replay-v3 record stays frozen, so the search root mean value
+    (side-to-move perspective in [-1, 1]) travels in this sidecar: one
+    little-endian float16 per record in record order. Returns None when no
+    sidecar exists (legacy SL shards); callers then emit NaN root_q so the
+    trainer falls back to the outcome-only value target. A present sidecar
+    whose byte length disagrees with the shard is corruption and fails loudly.
+    """
+    sidecar = root_q_sidecar_path(shard_path)
+    if not sidecar.is_file():
+        return None
+    expected_records = int(record_count)
+    expected_bytes = expected_records * 2
+    actual_bytes = sidecar.stat().st_size
+    if actual_bytes != expected_bytes:
+        raise ReplayFormatError(
+            f"root_q sidecar {sidecar} has {actual_bytes} bytes, expected {expected_bytes} "
+            f"for {expected_records} records"
+        )
+    values = np.fromfile(sidecar, dtype="<f2")
+    if values.size != expected_records:
+        raise ReplayFormatError(
+            f"root_q sidecar {sidecar} has {values.size} values, shard has {expected_records} records"
+        )
+    return values.astype(np.float32)
+
+
 def load_sidecar_entries(replay_dir: str | os.PathLike[str]) -> list[dict[str, Any]]:
     """Load and cross-check `*.cgr.json` sidecars written by C++ self-play."""
     directory = Path(replay_dir)
@@ -537,10 +571,22 @@ class ReplayBuffer:
         self.recent_fraction = float(recent_fraction)
         self.recent_generations = int(recent_generations)
         self.mmap = bool(mmap)
-        self._shards: list[tuple[Path, ShardInfo, np.ndarray]] = []
+        # (path, info, records, root_q float32 array or None when no sidecar)
+        self._shards: list[tuple[Path, ShardInfo, np.ndarray, np.ndarray | None]] = []
         self._paths: set[Path] = set()
 
+    @staticmethod
+    def _close_mmap(records: np.ndarray) -> None:
+        mm = getattr(records, "_mmap", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+
     def clear(self) -> None:
+        for _, _, records, _ in self._shards:
+            self._close_mmap(records)
         self._shards.clear()
         self._paths.clear()
 
@@ -553,12 +599,13 @@ class ReplayBuffer:
     ) -> ShardInfo:
         resolved = Path(path).resolve()
         if resolved in self._paths:
-            existing = next(info for p, info, _ in self._shards if p == resolved)
+            existing = next(info for p, info, _, _ in self._shards if p == resolved)
             return existing
         use_mmap = self.mmap if mmap is None else bool(mmap)
         info, records = read_replay_shard(resolved, verify_records=verify_records, mmap=use_mmap)
         info.file = resolved.name
-        self._shards.append((resolved, info, records))
+        root_q = load_root_q_sidecar(resolved, info.record_count)
+        self._shards.append((resolved, info, records, root_q))
         self._paths.add(resolved)
         self._trim()
         return info
@@ -586,23 +633,24 @@ class ReplayBuffer:
     def _trim(self) -> None:
         if self.max_positions is None or self.max_positions < 0:
             return
-        total = sum(info.record_count for _, info, _ in self._shards)
+        total = sum(info.record_count for _, info, _, _ in self._shards)
         while len(self._shards) > 1 and total > self.max_positions:
-            removed_path, info, _ = self._shards.pop(0)
+            removed_path, info, records, _ = self._shards.pop(0)
+            self._close_mmap(records)
             self._paths.discard(removed_path)
             total -= info.record_count
 
     @property
     def total_positions(self) -> int:
-        return sum(info.record_count for _, info, _ in self._shards)
+        return sum(info.record_count for _, info, _, _ in self._shards)
 
     @property
     def shard_infos(self) -> list[ShardInfo]:
-        return [info for _, info, _ in self._shards]
+        return [info for _, info, _, _ in self._shards]
 
     @property
     def shard_paths(self) -> list[Path]:
-        return [path for path, _, _ in self._shards]
+        return [path for path, _, _, _ in self._shards]
 
     def stats(self) -> dict[str, Any]:
         infos = self.shard_infos
@@ -610,13 +658,17 @@ class ReplayBuffer:
         # Adjudicated fraction over the loaded window (records are already
         # in memory; this is a cheap vectorised scan when called).
         adjudicated_positions = 0
-        for _, _, records in self._shards:
+        for _, _, records, _ in self._shards:
             if records.size:
                 adjudicated_positions += int(np.count_nonzero((records["flags"] & 2) != 0))
         total = self.total_positions
+        root_q_positions = sum(
+            int(root_q.size) for *_, root_q in self._shards if root_q is not None
+        )
         return {
             "shards": len(infos),
             "positions": total,
+            "rootQPositions": root_q_positions,
             "generations": generations,
             "generationMin": generations[0] if generations else None,
             "generationMax": generations[-1] if generations else None,
@@ -628,13 +680,13 @@ class ReplayBuffer:
         """Return flattened global indices for (recent, older) positions."""
         if not self._shards:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-        counts = np.asarray([info.record_count for _, info, _ in self._shards], dtype=np.int64)
+        counts = np.asarray([info.record_count for _, info, _, _ in self._shards], dtype=np.int64)
         starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
-        max_generation = max(info.generation for _, info, _ in self._shards)
+        max_generation = max(info.generation for _, info, _, _ in self._shards)
         min_recent = max_generation - self.recent_generations + 1
         recent_parts: list[np.ndarray] = []
         older_parts: list[np.ndarray] = []
-        for (_, info, _), start, count in zip(self._shards, starts, counts):
+        for (_, info, _, _), start, count in zip(self._shards, starts, counts):
             if count <= 0:
                 continue
             pool = np.arange(int(start), int(start + count), dtype=np.int64)
@@ -693,20 +745,28 @@ class ReplayBuffer:
         else:
             selected = older[self._sample_pool(int(older.size), batch_size, rng)]
 
-        counts = np.asarray([info.record_count for _, info, _ in self._shards], dtype=np.int64)
+        counts = np.asarray([info.record_count for _, info, _, _ in self._shards], dtype=np.int64)
         cumulative = np.cumsum(counts)
         shard_indices = np.searchsorted(cumulative, selected, side="right")
         offsets = np.concatenate(([0], cumulative[:-1]))
         local_indices = selected - offsets[shard_indices]
 
         batch = np.empty(batch_size, dtype=RECORD_DTYPE)
+        # NaN where a shard has no root_q sidecar: the trainer's Q-blend then
+        # falls back to the outcome-only target for those rows (and batches
+        # without root_q at all keep the exact legacy loss).
+        root_q = np.full(batch_size, np.nan, dtype=np.float32)
         for shard_index in np.unique(shard_indices):
             mask = shard_indices == shard_index
-            batch[mask] = self._shards[int(shard_index)][2][local_indices[mask]]
+            shard = self._shards[int(shard_index)]
+            batch[mask] = shard[2][local_indices[mask]]
+            if shard[3] is not None:
+                root_q[mask] = shard[3][local_indices[mask]]
 
         probabilities = batch["policy_probability"].astype(np.float32) * np.float32(1.0 / 65535.0)
         return {
             "planes": unpack_planes_batch_float32(batch["planes"]),
+            "root_q": root_q,
             "policy_index": batch["policy_index"].astype(np.int64),
             "policy_probability": probabilities,
             "legal_move_count": batch["legal_move_count"].astype(np.int64),

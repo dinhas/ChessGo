@@ -311,6 +311,7 @@ def test_replay_buffer_sampling_and_trimming(tmp_path) -> None:
     assert buffer.stats() == {
         "shards": 2,
         "positions": 22,
+        "rootQPositions": 0,
         "generations": [0, 1],
         "generationMin": 0,
         "generationMax": 1,
@@ -388,3 +389,47 @@ def test_replay_buffer_recency_mixture_metadata_and_no_replacement(tmp_path) -> 
         recent_only.add_shard_file(path)
     recent_batch = recent_only.sample_batch(8, rng=np.random.default_rng(5))
     assert set(recent_batch["generation"].tolist()) == {5}
+
+
+def test_replay_buffer_root_q_sidecar_and_nan_fallback(tmp_path) -> None:
+    plain = tmp_path / "plain.cgr"
+    with_q = tmp_path / "with_q.cgr"
+    make_synthetic_shard(plain, 10, seed=11, generation=0)
+    make_synthetic_shard(with_q, 12, seed=12, generation=1)
+    expected_q = np.linspace(-1.0, 1.0, 12, dtype=np.float32)
+    expected_q[3] = np.nan
+    expected_q.astype("<f2").tofile(tmp_path / "with_q.cgr.q")
+
+    buffer = ReplayBuffer(recent_fraction=0.5, recent_generations=1)
+    buffer.add_shard_file(plain)
+    buffer.add_shard_file(with_q)
+    assert buffer.stats()["rootQPositions"] == 12
+
+    batch = buffer.sample_batch(22, rng=np.random.default_rng(1))
+    assert batch["root_q"].shape == (22,)
+    assert batch["root_q"].dtype == np.float32
+    plain_rows = batch["generation"] == 0
+    q_rows = batch["generation"] == 1
+    assert int(plain_rows.sum()) == 10
+    assert int(q_rows.sum()) == 12
+    # No sidecar -> NaN root_q (trainer falls back to outcome-only target).
+    assert np.all(np.isnan(batch["root_q"][plain_rows]))
+    sampled_q = np.sort(batch["root_q"][q_rows][np.isfinite(batch["root_q"][q_rows])])
+    expected_sorted = np.sort(expected_q[np.isfinite(expected_q)]).astype("<f2").astype(np.float32)
+    np.testing.assert_allclose(sampled_q, expected_sorted, rtol=0, atol=1e-3)
+    assert int(np.isnan(batch["root_q"][q_rows]).sum()) == 1
+
+    # A present sidecar with the wrong record count is loud corruption.
+    corrupt = tmp_path / "corrupt.cgr"
+    make_synthetic_shard(corrupt, 4, seed=13, generation=2)
+    np.zeros(3, dtype="<f2").tofile(tmp_path / "corrupt.cgr.q")
+    with pytest.raises(ReplayFormatError):
+        ReplayBuffer().add_shard_file(corrupt)
+
+    # A present sidecar with a trailing odd byte must also fail loudly
+    # (np.fromfile would silently truncate the extra byte).
+    odd_byte = tmp_path / "odd_byte.cgr"
+    make_synthetic_shard(odd_byte, 4, seed=14, generation=3)
+    (tmp_path / "odd_byte.cgr.q").write_bytes(b"\x00" * (4 * 2 + 1))
+    with pytest.raises(ReplayFormatError):
+        ReplayBuffer().add_shard_file(odd_byte)

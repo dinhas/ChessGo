@@ -760,3 +760,45 @@ snapshots added little beyond that.
   stateless NNUE evaluators.
 - Re-adding history later (e.g. an 8-ply ablation) is again a versioned
   format change across encoding/replay/CGN1/model/tests/docs.
+
+## ADR-012: RL self-play re-added as fresh lean loop on dec27 (2026-12-29)
+
+### Context
+
+v2 removed the RL loop (commit `b871d34`, ADR-009's SL-first stage). The
+learning core survived (MCTS, replay v3, trainer warm-start, coalescing
+inference, SPRT gate); only generation/orchestration was deleted.
+
+### Decision
+
+1. **Fresh lean RL layer, no restore of the deleted orchestrator.** New
+   `chessgo-selfplay` binary (workers with per-thread NeuralClient/MCTS,
+   server-side coalescing for GPU batching) plus a minimal session runner
+   (`rl_session.py`): generate -> train -> SPRT gate vs champion -> promote
+   or discard. Typed start pools/quota sampler/probe are deferred.
+2. **Reward/targets (frozen by the user 2026-12-29).** Terminal outcome only
+   (+1/-1 mate, 0 other terminals/adjudicated ply-cap, no shaping, no
+   discount, no resign); pi = normalized MCTS root visits; root_q = search
+   root mean value, blended into the value target at
+   `train.q_value_ratio=0.15` (0.85 outcome + 0.15 WDL(root_q)). Generation:
+   256 visits default, tau=0.8 decaying x0.93 every 2 plies, Dirichlet
+   alpha=0.2/epsilon=0.25.
+3. **root_q travels in a sidecar.** The 820-byte replay-v3 record stays
+   frozen; `chessgo-selfplay` writes `<shard>.cgr.q` (one little-endian
+   float16 per record). Missing sidecar -> NaN root_q -> outcome-only loss
+   (exact legacy behaviour).
+4. **Base checkpoint dec27.pt (128ch x10)**, warm-started weights-only with
+   planes 17-19 stem zero-init (`history_unmask`); RL checkpoints declare
+   `inference_zero_planes=[]`. Frozen SL checkpoint remains the initial
+   champion/promotion baseline per ADR-009.
+5. **Speed without quality loss:** parallelism/batching only (workers,
+   concurrent leaf batches coalesced server-side, eval cache, PEXT/native
+   builds, FP16/channels_last on T4). Visit budgets and model size are
+   quality knobs and are never traded for throughput.
+
+### Consequences
+
+- Self-play data is the only source of real halfmove/repetition history for
+  planes 17-19; eval/match games never enter training shards (ADR-009).
+- A future format change for root_q (if ever) remains a separate
+  clean-break decision; the sidecar keeps v3 readers/writers untouched.

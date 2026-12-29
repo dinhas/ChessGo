@@ -14,6 +14,7 @@
 #include "../src/slimport.cpp"
 #include "../src/neural_client.cpp"
 #include "../src/match.cpp"
+#include "../src/selfplay.cpp"
 #include "../src/uci_engine.cpp"
 #include "../src/simulator.cpp"
 
@@ -28,6 +29,7 @@
 #include "test_slimport.cpp"
 #include "test_batch_mcts.cpp"
 #include "test_match.cpp"
+#include "test_selfplay.cpp"
 #include "test_uci.cpp"
 #include "test_simulator.cpp"
 

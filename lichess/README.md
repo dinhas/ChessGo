@@ -3,8 +3,8 @@
 No paid hosting, no rented GPU, no paid APIs. Everything below is free:
 a throwaway Lichess **bot account** + the external [`lichess-bot`](https://github.com/lichess-bot-devs/lichess-bot)
 driver running on **this laptop**, playing casual (unrated) games against
-your main account. The bot plays with `models/dec23.pt` (20-plane
-`nohistory20`, the same checkpoint the play UI masks planes 17, 18, 19 for)
+your main account. The bot plays with `models/dec27.pt` (20-plane,
+128ch x10 blocks, which masks planes 17, 18, 19 at inference)
 through the real `chessgo-uci` engine
 (`chessgo_engine.py` → `play_uci.py` → inference server).
 
@@ -68,7 +68,7 @@ python lichess/lichess-bot/lichess-bot.py --config lichess/config.yml
 Leave it running (laptop on + online). Then from your **main** Lichess
 account, open the bot's profile and send a **casual** challenge
 (e.g. 15+10 rapid). The bot accepts, greets you, and plays with
-`models/dec23.pt`. Ctrl+C stops it (in-flight game gets aborted — finish or
+`models/dec27.pt`. Ctrl+C stops it (in-flight game gets aborted — finish or
 resign the game first if you care about the record; it's casual anyway).
 
 ## Notes / gotchas
@@ -95,9 +95,9 @@ resign the game first if you care about the record; it's casual anyway).
   virtual loss keeps batch leaves diverse), and the inference server's
   exact position-evaluation cache (transpositions and re-searched subtree
   positions skip the forward pass - bit-identical results). Defaults:
-  `models/dec23.pt` (20-plane), `build/Release/chessgo-uci.exe`, CPU,
-  zero planes `17,18,19` — the exact mask the play UI applies to this
-  checkpoint (`ui_server.zero_planes_for_checkpoint` →
+  `models/dec27.pt` (20-plane), `build/Release/chessgo-uci.exe`, CPU,
+  zero planes `17,18,19` — declared by the checkpoint metadata and applied
+  to this checkpoint (`ui_server.zero_planes_for_checkpoint` →
   `checkpoint_mask.mask_for_checkpoint`); `play_uci.py` derives the
   `--featureset` (20 vs 56 planes) from the loaded model, so both
   generations play through the Lichess bot.

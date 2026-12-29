@@ -110,6 +110,7 @@ jobs:
           path: |
             build/Release/chessgo-uci.exe
             build/Release/chessgo-match.exe
+            build/Release/chessgo-selfplay.exe
             build/Release/chessgo-slimport.exe
           if-no-files-found: error
           retention-days: 30

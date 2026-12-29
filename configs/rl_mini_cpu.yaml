@@ -1,0 +1,78 @@
+# CPU/mini RL smoke config: tiny net from scratch (no init checkpoint),
+# 2 self-play games at 8 visits -> a few optimizer steps -> tiny gate.
+# Exercises the full generate -> train -> gate loop on a laptop.
+# Requires built chessgo-selfplay/chessgo-match binaries (Kaggle/CI normally;
+# this laptop has no C++ toolchain, so the smoke runs where they are built).
+name: rl_mini_cpu
+seed: 7
+init_checkpoint: ""
+work_dir: runs/rl_mini_cpu
+trainer_device: cpu
+inference_device: cpu
+inference_amp: false
+max_forward_batch: 64
+coalesce_ms: 0.0
+eval_cache_size: 10000
+use_compile: false
+channels_last: false
+generations: 1
+max_minutes: null
+max_replay_positions: 100000
+
+model:
+  input_planes: 20
+  channels: 64
+  blocks: 4
+  embedding: 16
+  value_channels: 32
+  value_hidden: 128
+  groups: 8
+  use_se: false
+
+selfplay:
+  workers: 1
+  games_per_worker: 2
+  visits: 8
+  batch_size: 2
+  temperature: 0.8
+  temperature_decay: 0.93
+  dirichlet_alpha: 0.2
+  dirichlet_epsilon: 0.25
+  max_plies: 64
+  shard_size: 10000
+
+gate:
+  enabled: true
+  games: 4
+  promote_min_games: 4
+  visits: 8
+  batch_size: 2
+  max_plies: 64
+  method: ci
+  promote_score: 0.5
+  opening_plies: 2
+  timeout_seconds: 600.0
+
+train:
+  optimizer: adamw
+  batch_size: 32
+  gradient_accumulation_steps: 1
+  lr_max: 0.001
+  lr_min: 0.0001
+  warmup_steps: 1
+  decay_steps: 1000
+  weight_decay: 0.0001
+  policy_weight: 1.0
+  value_weight: 1.0
+  grad_clip: 1.0
+  amp: false
+  replay_ratio: 3.0
+  min_train_steps_per_generation: 1
+  recent_fraction: 0.6
+  recent_generations: 4
+  adjudicated_value_weight: 0.0
+  q_value_ratio: 0.15
+  inference_zero_planes: []
+  history_unmask: false
+  compile_model: false
+  memory_format: contiguous

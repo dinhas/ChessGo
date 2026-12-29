@@ -22,7 +22,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { api, connectEvents, MATERIAL, modelPayload } from './api';
+import { api, connectEvents, MATERIAL, MCTS_ONLY, modelPayload } from './api';
 import type { GameState, MatchJob } from './api';
 
 // ---------------------------------------------------------------------------
@@ -182,9 +182,9 @@ export default function App() {
 
   // New-game form state
   const [humanColor, setHumanColor] = useState<'white' | 'black'>('white');
-  const [botModel, setBotModel] = useState<string>(MATERIAL);
-  const [whiteModel, setWhiteModel] = useState<string>(MATERIAL);
-  const [blackModel, setBlackModel] = useState<string>(MATERIAL);
+  const [botModel, setBotModel] = useState<string>(MCTS_ONLY);
+  const [whiteModel, setWhiteModel] = useState<string>(MCTS_ONLY);
+  const [blackModel, setBlackModel] = useState<string>(MCTS_ONLY);
   const [visits, setVisits] = useState(200);
   const [visitsWhite, setVisitsWhite] = useState(200);
   const [visitsBlack, setVisitsBlack] = useState(200);
@@ -238,13 +238,15 @@ export default function App() {
     return disconnect;
   }, [refreshAll]);
 
-  // Default model selections once checkpoints are known.
+  // Default model selections once checkpoints are known. Runs only when the
+  // checkpoint list arrives, so re-picking "MCTS only" afterwards sticks.
   useEffect(() => {
     if (checkpoints.length === 0) return;
+    const isNoModel = (v: string) => v === MATERIAL || v === MCTS_ONLY;
     const first = checkpoints[0].path;
-    setBotModel((v) => (v === MATERIAL ? first : v));
-    setWhiteModel((v) => (v === MATERIAL ? first : v));
-    setBlackModel((v) => (v === MATERIAL ? checkpoints[1]?.path ?? first : v));
+    setBotModel((v) => (isNoModel(v) ? first : v));
+    setWhiteModel((v) => (isNoModel(v) ? first : v));
+    setBlackModel((v) => (isNoModel(v) ? checkpoints[1]?.path ?? first : v));
   }, [checkpoints]);
 
   // Poll batch-match progress (the match binary reports only at the end, so
@@ -446,6 +448,16 @@ export default function App() {
       }),
     );
 
+  // Head-to-head preset: White/candidate plays MCTS only (material
+  // evaluator, no inference), Black/opponent plays the current neural pick.
+  const applyMctsOnlyVsModel = () => {
+    const isNoModel = (v: string) => v === MATERIAL || v === MCTS_ONLY;
+    const neuralPick =
+      [blackModel, whiteModel, botModel].find((v) => !isNoModel(v)) ?? checkpoints[0]?.path ?? MCTS_ONLY;
+    setWhiteModel(MCTS_ONLY);
+    setBlackModel(neuralPick);
+  };
+
   const startMatch = async () => {
     setError(null);
     try {
@@ -481,7 +493,7 @@ export default function App() {
     <label className="field">
       <span>{label}</span>
       <select value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value={MATERIAL}>Material placeholder (not trained — weak toy)</option>
+        <option value={MCTS_ONLY}>MCTS only — material evaluator, no neural net (weak toy)</option>
         {checkpoints.map((c) => (
           <option key={c.path} value={c.path}>
             {c.label}
@@ -725,7 +737,7 @@ export default function App() {
                 <p className="hint">
                   No checkpoints found under <code>runs/</code>, <code>state/</code>, <code>checkpoints/</code>, <code>models/</code> or <code>outputs/</code> yet.
                   Train one (e.g. <code>train_sl.py</code>) or relaunch with <code>--model-a path/to/best.pt</code> —
-                  until then the bot uses the weak material placeholder.
+                  until then the bot uses MCTS only (material evaluator).
                 </p>
               )}
               <p className="hint">Click a piece or drag it — the dots/rings are the legal moves your C++ engine reports.</p>
@@ -737,6 +749,9 @@ export default function App() {
               <h3>Watch two models fight</h3>
               {modelOptions(whiteModel, setWhiteModel, 'White model')}
               {modelOptions(blackModel, setBlackModel, 'Black model')}
+              <button className="btn" onClick={applyMctsOnlyVsModel}>
+                Preset: White = MCTS only, Black = model + MCTS
+              </button>
               <div className="row">
                 <label className="field">
                   <span>White visits: {visitsWhite}</span>
@@ -791,6 +806,9 @@ export default function App() {
               )}
               {modelOptions(whiteModel, setWhiteModel, 'Candidate (White in odd games)')}
               {modelOptions(blackModel, setBlackModel, 'Opponent')}
+              <button className="btn" onClick={applyMctsOnlyVsModel}>
+                Preset: candidate = MCTS only, opponent = model + MCTS
+              </button>
               <div className="row">
                 <label className="field">
                   <span>Games</span>

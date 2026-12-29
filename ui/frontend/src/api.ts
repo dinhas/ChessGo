@@ -71,11 +71,13 @@ export interface NewGameConfig {
   speed_ms?: number;
 }
 
-/** Sentinel select value for the material placeholder evaluator. */
+/** Sentinel select value for the MCTS-only (material evaluator, no neural net) side. */
+export const MCTS_ONLY = 'mcts_only';
+/** Legacy spelling of the no-model sentinel; the backend accepts both. */
 export const MATERIAL = 'material';
 
 export function modelPayload(value: string): string | null {
-  return value === MATERIAL || value === '' ? null : value;
+  return value === MCTS_ONLY || value === MATERIAL || value === '' ? null : value;
 }
 
 async function request<T>(path: string, body?: unknown): Promise<T> {

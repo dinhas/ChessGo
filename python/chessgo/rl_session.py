@@ -163,6 +163,7 @@ def _load_or_init_training_log(
             "work_dir": config.work_dir,
             "trainer_device": config.trainer_device,
             "inference_device": config.inference_device,
+            "inference_devices": config.generation_devices,
             "inference_amp": bool(config.inference_amp),
             "max_forward_batch": int(config.max_forward_batch),
             "coalesce_ms": float(config.coalesce_ms),
@@ -258,6 +259,11 @@ class RLSessionConfig:
     log_file: str = ""
     trainer_device: str = "cuda:0"
     inference_device: str = "cuda:1"
+    # Optional extra inference devices for generation-phase parallelism
+    # (e.g. ["cuda:0", "cuda:1"]): one inference server and one concurrent
+    # self-play subprocess per device, with summaries/stats merged. Empty =
+    # legacy single server on inference_device.
+    inference_devices: list[str] = field(default_factory=list)
     inference_amp: bool = True
     max_forward_batch: int = 256
     coalesce_ms: float = 1.0
@@ -299,6 +305,11 @@ class RLSessionConfig:
             )
         config = cls(**known, selfplay=selfplay, gate=gate)
         return config
+
+    @property
+    def generation_devices(self) -> list[str]:
+        devices = list(dict.fromkeys(str(d) for d in (self.inference_devices or []) if str(d)))
+        return devices or [str(self.inference_device)]
 
     @property
     def train_config(self) -> TrainConfig:
@@ -346,16 +357,57 @@ def _featureset_name(checkpoint: str | Path) -> tuple[str, int]:
     return name, planes
 
 
+def _split_workers(total: int, parts: int) -> list[int]:
+    base, extra = divmod(int(total), max(1, int(parts)))
+    return [base + (1 if i < extra else 0) for i in range(max(1, int(parts)))]
+
+
+def _merge_generation_summaries(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(summaries) == 1:
+        return summaries[0]
+    merged: dict[str, Any] = dict(summaries[0])
+    summed = (
+        "games", "positions", "whiteWins", "blackWins", "draws", "adjudicated",
+        "checkmates", "stalemates", "insufficientMaterial", "fiftyMoveRule",
+        "threefoldRepetition", "workers",
+    )
+    for key in summed:
+        merged[key] = sum(int(s.get(key, 0) or 0) for s in summaries)
+    merged["elapsedMs"] = max(float(s.get("elapsedMs", 0) or 0) for s in summaries)
+    merged["devices"] = len(summaries)
+    return merged
+
+
+def _combined_stats(servers: list[InferenceServer]) -> dict[str, Any]:
+    totals: dict[str, Any] = {}
+    for srv in servers:
+        for key, value in srv.stats().items():
+            if isinstance(value, (int, float)):
+                totals[key] = totals.get(key, 0) + value
+            else:
+                totals[key] = value
+    return totals
+
+
 def _run_selfplay_binary(
-    binary: str, config: RLSessionConfig, generation: int, output_dir: Path, port: int, featureset: str
+    binary: str,
+    config: RLSessionConfig,
+    generation: int,
+    output_dir: Path,
+    port: int,
+    featureset: str,
+    *,
+    workers: int | None = None,
+    seed_offset: int = 0,
 ) -> dict[str, Any]:
     sp = config.selfplay
-    gen_seed = int(config.seed) + int(generation) * 1_000_003
+    run_workers = int(workers) if workers else int(sp.workers)
+    gen_seed = int(config.seed) + int(generation) * 1_000_003 + int(seed_offset)
     command = [
         binary,
         "--output-dir", str(output_dir),
-        "--games", str(sp.games),
-        "--workers", str(sp.workers),
+        "--games", str(run_workers * int(sp.games_per_worker)),
+        "--workers", str(run_workers),
         "--visits", str(sp.visits),
         "--batch", str(sp.batch_size),
         "--temperature", repr(float(sp.temperature)),
@@ -474,6 +526,8 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
         # never enter the replay buffer before self-play finishes cleanly.
         if (gen_dir / _GEN_COMPLETE_MARKER).is_file():
             replay.add_directory(gen_dir)
+            for subdir in sorted(p for p in gen_dir.iterdir() if p.is_dir() and p.name.startswith("device")):
+                replay.add_directory(subdir)
 
     generation_featureset, generation_planes = _featureset_name(champion_path)
     champion_mask = mask_for_checkpoint(champion_path)
@@ -499,29 +553,37 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
         f"loaded_replay={replay.total_positions:,} pos"
     )
 
-    server = InferenceServer(
-        host="127.0.0.1",
-        port=0,
-        device=config.inference_device,
-        amp=bool(config.inference_amp),
-        max_forward_batch=int(config.max_forward_batch),
-        coalesce_seconds=float(config.coalesce_ms) / 1000.0,
-        use_compile=bool(config.use_compile),
-        channels_last=bool(config.channels_last),
-        eval_cache_size=int(config.eval_cache_size),
-    )
+    devices = config.generation_devices
+    servers = [
+        InferenceServer(
+            host="127.0.0.1",
+            port=0,
+            device=device,
+            amp=bool(config.inference_amp),
+            max_forward_batch=int(config.max_forward_batch),
+            coalesce_seconds=float(config.coalesce_ms) / 1000.0,
+            use_compile=bool(config.use_compile),
+            channels_last=bool(config.channels_last),
+            eval_cache_size=int(config.eval_cache_size),
+        )
+        for device in devices
+    ]
+    server = servers[0]  # primary server (gate / candidate registration)
     reports: list[dict[str, Any]] = []
     started = time.monotonic()
     final_status = "completed"
     try:
-        _register(server, GENERATION_MODEL_ID, champion_path)
-        _register(server, CHAMPION_MODEL_ID, champion_path)
-        server.start()
+        for srv in servers:
+            _register(srv, GENERATION_MODEL_ID, champion_path)
+            _register(srv, CHAMPION_MODEL_ID, champion_path)
+        for srv in servers:
+            srv.start()
         selfplay_binary = find_binary(config.selfplay_binary, "chessgo-selfplay")
         match_binary = find_binary(config.match_binary, "chessgo-match")
         _log(
-            f"inference server listening on 127.0.0.1:{server.port}; "
-            f"binaries: selfplay={selfplay_binary}, match={match_binary}"
+            "inference servers listening on "
+            + ", ".join(f"{srv.device}@127.0.0.1:{srv.port}" for srv in servers)
+            + f"; binaries: selfplay={selfplay_binary}, match={match_binary}"
         )
 
         for offset in range(int(config.generations)):
@@ -537,10 +599,10 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
                     final_status = "stopped_max_minutes"
                     break
             gen_dir = replay_root / f"gen_{generation:06d}"
-            stats_before = server.stats()
+            stats_before = _combined_stats(servers)
             wall_before = time.monotonic()
             complete_marker = gen_dir / _GEN_COMPLETE_MARKER
-            existing_shards = sorted(gen_dir.glob("*.cgr")) if gen_dir.is_dir() else []
+            existing_shards = sorted(gen_dir.rglob("*.cgr")) if gen_dir.is_dir() else []
             resumed_generation = complete_marker.is_file() and bool(existing_shards)
             if resumed_generation:
                 generation_summary = {"resumed_existing_shards": True, "shards": len(existing_shards)}
@@ -558,11 +620,39 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
                     f"decay={sp.temperature_decay}, dirichlet={sp.dirichlet_alpha}/{sp.dirichlet_epsilon}, "
                     f"max_plies={sp.max_plies})"
                 )
-                generation_summary = _run_selfplay_binary(
-                    selfplay_binary, config, generation, gen_dir, server.port, generation_featureset
-                )
+                if len(servers) == 1:
+                    generation_summary = _run_selfplay_binary(
+                        selfplay_binary, config, generation, gen_dir, server.port, generation_featureset
+                    )
+                else:
+                    # One concurrent self-play subprocess per inference device,
+                    # each with its own shard subdirectory and seed offset.
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    splits = [w for w in _split_workers(sp.workers, len(servers)) if w > 0]
+                    tasks: list[tuple[Path, int, int, int]] = []
+                    for index, (srv, run_workers) in enumerate(zip(servers, splits)):
+                        subdir = gen_dir / f"device{index}"
+                        subdir.mkdir(parents=True, exist_ok=True)
+                        tasks.append((subdir, srv.port, run_workers, index * 999_983))
+                    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                        futures = [
+                            pool.submit(
+                                _run_selfplay_binary,
+                                selfplay_binary,
+                                config,
+                                generation,
+                                subdir,
+                                port,
+                                generation_featureset,
+                                workers=run_workers,
+                                seed_offset=seed_offset,
+                            )
+                            for subdir, port, run_workers, seed_offset in tasks
+                        ]
+                        generation_summary = _merge_generation_summaries([f.result() for f in futures])
             generation_seconds = max(time.monotonic() - wall_before, 1e-9)
-            stats_after = server.stats()
+            stats_after = _combined_stats(servers)
             positions_evaluated = int(stats_after["positions"]) - int(stats_before["positions"])
             cache_hits_delta = int(stats_after["cache_hits"]) - int(stats_before["cache_hits"])
             batches_delta = int(stats_after["batches"]) - int(stats_before["batches"])
@@ -574,10 +664,17 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
             # Verify newly generated shards (header/record CRCs and legal sets)
             # before marking the generation complete.
             ingest_started = time.monotonic()
-            replay.add_directory(gen_dir, verify_records=not resumed_generation)
+            shard_dirs = (
+                [gen_dir]
+                if len(servers) == 1
+                else [gen_dir / f"device{index}" for index in range(len(servers))]
+            )
+            for shard_dir in shard_dirs:
+                if shard_dir.is_dir():
+                    replay.add_directory(shard_dir, verify_records=not resumed_generation)
             # Size this generation's training from its own shard headers so
             # resumed generations (already inside the buffer) count correctly.
-            gen_shards = sorted(gen_dir.glob("*.cgr"))
+            gen_shards = sorted(gen_dir.rglob("*.cgr"))
             new_positions = sum(read_replay_header(p).record_count for p in gen_shards)
             if new_positions <= 0:
                 raise RuntimeError(f"generation {generation} produced no new positions in {gen_dir}")
@@ -747,8 +844,9 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
                     if promoted:
                         _atomic_copy(candidate_path, champion_path)
                         generation_featureset, generation_planes = _featureset_name(candidate_path)
-                        _register(server, GENERATION_MODEL_ID, candidate_path)
-                        _register(server, CHAMPION_MODEL_ID, candidate_path)
+                        for srv in servers:
+                            _register(srv, GENERATION_MODEL_ID, candidate_path)
+                            _register(srv, CHAMPION_MODEL_ID, candidate_path)
                         _log(f"gen {generation}: PROMOTED {candidate_path.name} -> {champion_path.name}")
                 finally:
                     server.remove_model(CANDIDATE_MODEL_ID)
@@ -835,5 +933,6 @@ def run_session(config: RLSessionConfig, *, resume: bool = False) -> list[dict[s
             f"elapsed={(time.monotonic() - started) / 60.0:.2f} min, log={log_path})"
         )
     finally:
-        server.stop()
+        for srv in servers:
+            srv.stop()
     return reports

@@ -633,14 +633,22 @@ class InferenceServer:
         planes = self._unpack_planes(raw, input_planes)
         if zero_planes:
             planes[:, list(zero_planes), :, :] = 0
-        max_legal = max((len(legal) for legal in miss_legals), default=0)
-        width = max(1, max_legal)
+        lengths = np.fromiter(
+            (len(legal) for legal in miss_legals), dtype=np.int64, count=miss_batch
+        )
+        width = max(1, int(lengths.max()) if miss_batch else 0)
         index_np = np.zeros((miss_batch, width), dtype=np.int64)
         mask_np = np.zeros((miss_batch, width), dtype=bool)
-        for row, legal in enumerate(miss_legals):
-            if legal:
-                index_np[row, : len(legal)] = legal
-                mask_np[row, : len(legal)] = True
+        total_legal = int(lengths.sum()) if miss_batch else 0
+        if total_legal:
+            flat_legal = np.concatenate(
+                [np.asarray(legal, dtype=np.int64) for legal in miss_legals if legal]
+            )
+            starts = np.cumsum(lengths) - lengths
+            rows = np.repeat(np.arange(miss_batch), lengths)
+            cols = np.arange(total_legal) - np.repeat(starts, lengths)
+            index_np[rows, cols] = flat_legal
+            mask_np[rows, cols] = True
 
         values_np = np.zeros(0, dtype=np.float32)
         probabilities_np = np.zeros((0, 0), dtype=np.float32)
@@ -699,6 +707,14 @@ class InferenceServer:
                 self._stats["inference_seconds"] += elapsed
             self._stats["cache_hits"] += cache_hits
 
+        # Cache-off fast path: one C-loop tolist() for the whole batch instead
+        # of per-row NumPy scalar/slice conversions in the assembly loop below.
+        values_list: list[float] = []
+        prob_rows: list[list[float]] = []
+        if self.eval_cache_size <= 0 and miss_batch > 0:
+            values_list = values_np.tolist()
+            prob_rows = probabilities_np.tolist()
+
         responses_per_job: list[list[EvalResponse]] = []
         offset = 0
         for job in jobs:
@@ -710,9 +726,9 @@ class InferenceServer:
                     value, policy = computed[key]
                     job_responses.append(EvalResponse(value=value, policy=policy.tolist()))
                 else:
-                    value = float(values_np[offset])
-                    policy_list = probabilities_np[offset, :count].tolist() if count else []
-                    job_responses.append(EvalResponse(value=value, policy=policy_list))
+                    job_responses.append(
+                        EvalResponse(value=values_list[offset], policy=prob_rows[offset][:count])
+                    )
                 offset += 1
             responses_per_job.append(job_responses)
         return responses_per_job
